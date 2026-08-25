@@ -30,7 +30,10 @@ pub trait ByteSource {
     /// The most bytes one indexed read, such as the summary section, may take from this source,
     /// or `None` when it is unlimited. Readers check it before fetching.
     fn indexed_read_budget(&self) -> Option<u64>;
+    fn is_remote(&self) -> bool;
     fn display_name(&self) -> String;
+    /// Whether random access is available.
+    fn is_seekable(&self) -> bool;
 
     /// Describes a failure to read the summary section for the user. The default is the error
     /// as it is. A remote source names the file and what is wrong with it, which can take
@@ -151,8 +154,16 @@ impl ByteSource for LocalFileSource {
         None
     }
 
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn display_name(&self) -> String {
         self.path.display().to_string()
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -272,6 +283,10 @@ impl ByteSource for RemoteRangeSource {
         self.indexed_read_budget
     }
 
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> String {
         self.inner.display_url().to_string()
     }
@@ -283,6 +298,10 @@ impl ByteSource for RemoteRangeSource {
             return err;
         }
         self.inner.summary_read_error(err)
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -356,8 +375,16 @@ impl<R: Read> ByteSource for SequentialSource<R> {
         None
     }
 
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn display_name(&self) -> String {
         self.name.clone()
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -421,8 +448,16 @@ impl ByteSource for MemorySource {
         self.indexed_read_budget
     }
 
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn display_name(&self) -> String {
         "<memory>".to_string()
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -549,8 +584,16 @@ impl<F: FnMut(u64, &[u8]) -> Result<()>> ByteSource for InstrumentedSource<F> {
         self.inner.indexed_read_budget()
     }
 
+    fn is_remote(&self) -> bool {
+        self.inner.is_remote()
+    }
+
     fn display_name(&self) -> String {
         self.inner.display_name()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -835,5 +878,46 @@ mod tests {
             )),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn local_file_source_matches_memory_summary() {
+        let bytes = write_summary_mcap();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("demo.mcap");
+        std::fs::write(&path, &bytes).expect("write fixture");
+
+        let mut local = LocalFileSource::open_path(&path).expect("open local");
+        assert!(local.is_seekable());
+        assert!(!local.is_remote());
+        assert_eq!(local.size(), Some(bytes.len() as u64));
+
+        let summary = read_summary(&mut local)
+            .expect("summary read")
+            .expect("summary should exist");
+        assert!(summary.channels.values().any(|ch| ch.topic == "/demo"));
+    }
+
+    #[test]
+    fn service_indexed_chunk_feeds_messages() {
+        let bytes = write_summary_mcap();
+        let mut source = MemorySource::new(bytes);
+        let summary = read_summary(&mut source)
+            .expect("summary read")
+            .expect("summary should exist");
+        let mut reader = mcap::sans_io::IndexedReader::new(&summary).expect("indexed reader");
+        let mut messages = 0usize;
+        while let Some(event) = reader.next_event() {
+            match event.expect("indexed event") {
+                mcap::sans_io::IndexedReadEvent::ReadChunkRequest { offset, length } => {
+                    service_indexed_chunk(&mut reader, &mut source, offset, length)
+                        .expect("service chunk");
+                }
+                mcap::sans_io::IndexedReadEvent::Message { .. } => {
+                    messages += 1;
+                }
+            }
+        }
+        assert_eq!(messages, 1);
     }
 }
