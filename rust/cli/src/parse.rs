@@ -142,6 +142,66 @@ fn read_summary_indexes(
     }
 }
 
+/// Convert a library [`mcap::Summary`] (from [`SummaryReader`] / [`ByteSource`]) into [`ParsedMcap`].
+pub(crate) fn parsed_mcap_from_library_summary(
+    header: Option<records::Header>,
+    summary: &mcap::Summary,
+) -> ParsedMcap {
+    let mut out = ParsedMcap {
+        header,
+        summary_available: true,
+        statistics: summary.stats.clone(),
+        chunk_indexes: summary.chunk_indexes.clone(),
+        attachment_indexes: summary.attachment_indexes.clone(),
+        metadata_indexes: summary.metadata_indexes.clone(),
+        ..ParsedMcap::default()
+    };
+    for schema in summary.schemas.values() {
+        out.schemas.insert(
+            schema.id,
+            ParsedSchema {
+                header: records::SchemaHeader {
+                    id: schema.id,
+                    name: schema.name.clone(),
+                    encoding: schema.encoding.clone(),
+                },
+                data: schema.data.clone().into_owned(),
+            },
+        );
+    }
+    for channel in summary.channels.values() {
+        out.channels.insert(
+            channel.id,
+            records::Channel {
+                id: channel.id,
+                schema_id: channel.schema.as_ref().map(|s| s.id).unwrap_or(0),
+                topic: channel.topic.clone(),
+                message_encoding: channel.message_encoding.clone(),
+                metadata: channel.metadata.clone(),
+            },
+        );
+    }
+    out
+}
+
+/// Prefer [`SummaryReader`]; on [`mcap::McapError::UnknownSchema`] fall back to parsing the raw
+/// summary section (channels/schemas as records, without resolving Arc links).
+pub(crate) fn try_parsed_mcap_from_summary(
+    source: &mut dyn crate::byte_source::ByteSource,
+    header: Option<records::Header>,
+) -> Result<Option<ParsedMcap>> {
+    match crate::byte_source::read_summary(source) {
+        Ok(Some(summary)) => Ok(Some(parsed_mcap_from_library_summary(header, &summary))),
+        Ok(None) => Ok(None),
+        Err(err) if is_unknown_schema_error(&err) => {
+            crate::byte_source::read_summary_section(source)?
+                .map(|bytes| parsed_mcap_from_summary_section(header, &bytes))
+                .transpose()
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// The index record of a top-level record kind: an attachment or a metadata record.
 pub(crate) trait TopLevelIndex: Sized {
     /// The record kind, as warnings name it.
@@ -269,6 +329,17 @@ fn scan_for_indexes<T: TopLevelIndex>(
     T::scan(source, chunk_indexes)
 }
 
+/// Parses the raw summary section with the CLI's own parser (see [`parse_summary_section`]),
+/// for a summary the crate reader rejects because a channel's schema is defined only inside a
+/// chunk. Returns `Ok(None)` when the file has no summary section.
+pub(crate) fn read_parsed_summary(
+    source: &mut dyn crate::byte_source::ByteSource,
+) -> Result<Option<ParsedSummary>> {
+    crate::byte_source::read_summary_section(source)?
+        .map(|bytes| parse_summary_section(&bytes))
+        .transpose()
+}
+
 pub(crate) fn is_unknown_schema_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -327,6 +398,81 @@ fn collect_metadata_indexes_from_byte_source(
         },
     )?;
     Ok(indexes)
+}
+
+pub(crate) fn parse_mcap_linear_from_byte_source(
+    source: &mut dyn crate::byte_source::ByteSource,
+    header: Option<records::Header>,
+) -> Result<ParsedMcap> {
+    let mut out = ParsedMcap {
+        header,
+        message_count: Some(0),
+        attachment_count: Some(0),
+        metadata_count: Some(0),
+        ..ParsedMcap::default()
+    };
+    scan_top_level_records_from_byte_source(source, |record, offset, length| {
+        if let Record::Chunk { header, data } = record {
+            for nested_record in mcap::read::ChunkReader::new(header, data.as_ref())? {
+                collect_record(&mut out, nested_record?, None)?;
+            }
+        } else {
+            collect_record(&mut out, record, Some((offset, length)))?;
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_top_level_records_from_byte_source<F>(
+    source: &mut dyn crate::byte_source::ByteSource,
+    mut process: F,
+) -> Result<()>
+where
+    F: FnMut(Record<'_>, u64, u64) -> Result<()>,
+{
+    use mcap::sans_io::{LinearReadEvent, LinearReader, LinearReaderOptions};
+
+    if !source.is_seekable() {
+        bail!("linear MCAP scan requires a seekable byte source");
+    }
+
+    let record_limit = source
+        .size()
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(usize::MAX);
+    let mut reader = LinearReader::new_with_options(
+        LinearReaderOptions::default()
+            .with_emit_chunks(true)
+            .with_record_length_limit(record_limit),
+    );
+    let mut pos = 0u64;
+    let mut next_record_offset = mcap::MAGIC.len() as u64;
+
+    while let Some(event) = reader.next_event() {
+        match event? {
+            LinearReadEvent::ReadRequest(need) => {
+                let data = source.read_at(pos, need)?;
+                let buf = reader.insert(need);
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                reader.notify_read(n);
+                pos = pos.saturating_add(n as u64);
+            }
+            LinearReadEvent::Record { opcode, data } => {
+                let record_offset = next_record_offset;
+                let record_length =
+                    crate::byte_source::RECORD_PREFIX_LEN as u64 + data.len() as u64;
+                next_record_offset += record_length;
+                process(
+                    mcap::parse_record(opcode, data)?,
+                    record_offset,
+                    record_length,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_mcap_linear(mcap: &[u8], header: Option<records::Header>) -> Result<ParsedMcap> {
@@ -669,6 +815,7 @@ impl<'c> ChunkDefinitions<'c> {
     }
 
     /// Collects from the chunk that `index` locates within an in-memory file.
+    #[allow(dead_code)] // Slice convenience; ByteSource callers use collect_from_record_bytes.
     pub(crate) fn collect_from_mcap(
         &mut self,
         mcap: &[u8],
