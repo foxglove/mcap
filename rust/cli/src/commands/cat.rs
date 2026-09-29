@@ -2470,6 +2470,10 @@ mod tests {
             self.inner.size()
         }
 
+        fn indexed_read_budget(&self) -> Option<u64> {
+            None
+        }
+
         fn is_remote(&self) -> bool {
             false
         }
