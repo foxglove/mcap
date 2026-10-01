@@ -17,6 +17,7 @@ from .data_stream import ReadDataStream
 from .exceptions import (
     EndOfFile,
     InvalidMagic,
+    McapError,
     RecordLengthLimitExceeded,
     UnsupportedCompressionError,
 )
@@ -66,6 +67,25 @@ class CRCValidationError(ValueError):
         )
 
 
+class _BorrowedBufferedReader(BufferedReader):
+    """Buffers reads from a raw stream that belongs to the caller. A BufferedReader
+    closes its raw stream when it is garbage collected; this one lets go of it, and
+    leaves a seekable stream positioned after the last byte that was read from the
+    buffer. The bytes buffered from a stream that cannot seek are dropped."""
+
+    def __del__(self) -> None:
+        try:
+            position = self.tell()
+        except Exception:
+            position = None
+        try:
+            raw = self.detach()
+            if position is not None:
+                raw.seek(position)
+        except Exception:
+            pass
+
+
 def breakup_chunk(chunk: Chunk, validate_crc: bool = False) -> List[McapRecord]:
     """Parses the records inside a chunk."""
     return _parse_chunk_records(_get_chunk_data(chunk, validate_crc=validate_crc))
@@ -89,6 +109,8 @@ def _parse_chunk_records(data: bytes) -> List[McapRecord]:
         if record_end > end:
             raise EndOfFile()
         if opcode == _OPCODE_MESSAGE:
+            if length < MESSAGE_FIELDS_SIZE:
+                raise McapError("record exceeds its declared length")
             channel_id, sequence, log_time, publish_time = fields_unpack(data, pos)
             append(
                 Message(
@@ -99,10 +121,17 @@ def _parse_chunk_records(data: bytes) -> List[McapRecord]:
                     sequence,
                 )
             )
-        elif opcode == _OPCODE_CHANNEL:
-            append(Channel.read(ReadDataStream(BytesIO(data[pos:record_end]))))
-        elif opcode == _OPCODE_SCHEMA:
-            append(Schema.read(ReadDataStream(BytesIO(data[pos:record_end]))))
+        elif opcode == _OPCODE_CHANNEL or opcode == _OPCODE_SCHEMA:
+            # Parsed from a slice of the record, so a field that claims more bytes
+            # than the record holds runs out of data.
+            body = ReadDataStream(BytesIO(data[pos:record_end]))
+            try:
+                if opcode == _OPCODE_CHANNEL:
+                    append(Channel.read(body))
+                else:
+                    append(Schema.read(body))
+            except EndOfFile:
+                raise McapError("record exceeds its declared length") from None
         # Unknown chunk record types are skipped.
         pos = record_end
 
@@ -180,7 +209,7 @@ class StreamReader:
             )
         elif isinstance(input, RawIOBase):
             self._stream = ReadDataStream(
-                BufferedReader(input), calculate_crc=validate_crcs
+                _BorrowedBufferedReader(input), calculate_crc=validate_crcs
             )
         else:
             self._stream = ReadDataStream(input, calculate_crc=validate_crcs)
@@ -227,6 +256,8 @@ class StreamReader:
             padding = length - (self._stream.count - count)
             if padding > 0:
                 self._stream.read(padding)
+            elif padding < 0:
+                raise McapError("record exceeds its declared length")
             if isinstance(record, Chunk) and not self._emit_chunks:
                 chunk_records = breakup_chunk(record, validate_crc=self._validate_crcs)
                 for chunk_record in chunk_records:
@@ -240,9 +271,9 @@ class StreamReader:
     def _read_record(self, opcode: int, length: int) -> Optional[McapRecord]:
         # Messages first: in an unchunked file they are almost every record.
         if opcode == _OPCODE_MESSAGE:
+            if length < MESSAGE_FIELDS_SIZE:
+                raise McapError("record exceeds its declared length")
             body = self._stream.read(length)
-            if len(body) < MESSAGE_FIELDS_SIZE:
-                raise EndOfFile()
             channel_id, sequence, log_time, publish_time = MESSAGE_FIELDS.unpack_from(
                 body
             )
