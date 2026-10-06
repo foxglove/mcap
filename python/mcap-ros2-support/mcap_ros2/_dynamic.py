@@ -16,7 +16,7 @@ from ._vendor.rosidl_adapter.parser import (
     parse_message_string,
 )
 
-# cSpell:words ftype wstring msgdefs typecode tobytes
+# cSpell:words ftype wstring msgdefs typecode tobytes tolist
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
@@ -43,6 +43,15 @@ def _is_array_like(obj: Any) -> bool:
         and not isinstance(obj, (str, bytes, bytearray, memoryview, Mapping))
         and getattr(obj, "ndim", 1) == 1
     )
+
+
+def _to_list(array: Any) -> List[Any]:
+    """Copy a one-dimensional array-like into a new list."""
+    # numpy arrays and array.array convert much faster via tolist(), which also
+    # yields Python scalars instead of numpy scalars
+    tolist = getattr(array, "tolist", None)
+    result = tolist() if callable(tolist) else None
+    return result if isinstance(result, list) else list(array)
 
 
 def _as_uint8_bytes(array: Any) -> Optional[bytes]:
@@ -609,7 +618,7 @@ def _write_complex_type(
                     if ftype.is_fixed_size_array() and ftype.array_size is not None:
                         # Fixed length array, pad or truncate a copy to the correct
                         # length without mutating the caller's array
-                        list_array = list(array)
+                        list_array = _to_list(array)
                         if len(list_array) < ftype.array_size:
                             list_array += [None] * (ftype.array_size - len(list_array))
                         elif len(list_array) > ftype.array_size:
@@ -626,9 +635,8 @@ def _write_complex_type(
                         ):
                             array = array[: ftype.array_size]
 
-                        array = (
-                            list(array) if isinstance(array, py_array.array) else array
-                        )
+                        if not isinstance(array, (list, tuple)):
+                            array = _to_list(array)
                         array = _coerce_values(array, ftype.type)
 
                         # Dynamic length array, write a uint32 prefix
@@ -728,8 +736,23 @@ def _coerce_value(
 def _coerce_values(
     values: Union[List[Any], Tuple[Any]], type_name: str
 ) -> List[PrimitiveValue]:
-    # An array field's default is the whole array, not a value for each element
-    return [_coerce_value(value, type_name, None) for value in values]
+    # An array field's default is the whole array, not a value for each element, so
+    # a missing element gets the zero value of its type. The type is resolved once
+    # for the whole array.
+    convert: Callable[[Any], PrimitiveValue]
+    fallback: PrimitiveValue
+    if type_name in STRING_TYPES:
+        convert, fallback = str, ""
+    elif type_name in FLOAT_TYPES:
+        convert, fallback = float, 0.0
+    elif type_name in INT_TYPES:
+        convert, fallback = int, 0
+    elif type_name == "bool":
+        convert, fallback = bool, False
+    else:
+        raise NotImplementedError(f'coercion for type "{type_name}" is not implemented')
+
+    return [convert(value) if value is not None else fallback for value in values]
 
 
 def __repr__(self: Any) -> str:
