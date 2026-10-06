@@ -382,58 +382,47 @@ class CdrWriter:
 
     def write_boolean_array(self, values: List[bool]):
         """Write an array of booleans."""
-        for value in values:
-            self.write_boolean(value)
+        self._pack_array("?", values, size=1)
 
     def write_int8_array(self, values: List[int]):
         """Write an array of signed 8-bit integers."""
-        for value in values:
-            self.write_int8(value)
+        self._pack_array("b", values, size=1)
 
     def write_uint8_array(self, values: List[int]):
         """Write an array of unsigned 8-bit integers."""
-        for value in values:
-            self.write_uint8(value)
+        self._pack_array("B", values, size=1)
 
     def write_int16_array(self, values: List[int]):
         """Write an array of signed 16-bit integers."""
-        for value in values:
-            self.write_int16(value)
+        self._pack_array("h", values, size=2)
 
     def write_uint16_array(self, values: List[int]):
         """Write an array of unsigned 16-bit integers."""
-        for value in values:
-            self.write_uint16(value)
+        self._pack_array("H", values, size=2)
 
     def write_int32_array(self, values: List[int]):
         """Write an array of signed 32-bit integers."""
-        for value in values:
-            self.write_int32(value)
+        self._pack_array("i", values, size=4)
 
     def write_uint32_array(self, values: List[int]):
         """Write an array of unsigned 32-bit integers."""
-        for value in values:
-            self.write_uint32(value)
+        self._pack_array("I", values, size=4)
 
     def write_int64_array(self, values: List[int]):
         """Write an array of signed 64-bit integers."""
-        for value in values:
-            self.write_int64(value)
+        self._pack_array("q", values, size=8)
 
     def write_uint64_array(self, values: List[int]):
         """Write an array of unsigned 64-bit integers."""
-        for value in values:
-            self.write_uint64(value)
+        self._pack_array("Q", values, size=8)
 
     def write_float32_array(self, values: List[float]):
         """Write an array of 32-bit floating point numbers."""
-        for value in values:
-            self.write_float32(value)
+        self._pack_array("f", values, size=4)
 
     def write_float64_array(self, values: List[float]):
         """Write an array of 64-bit floating point numbers."""
-        for value in values:
-            self.write_float64(value)
+        self._pack_array("d", values, size=8)
 
     def write_string_array(self, values: List[str]):
         """Write an array of strings, each prefixed with their 32-bit length."""
@@ -445,6 +434,18 @@ class CdrWriter:
             self._align(size)
         self.output.write(fn(value))
         self.offset += size
+
+    def _pack_array(self, fmt: str, values: List[Any], size: int):
+        # Pack the whole array in a single call; once the first element is aligned,
+        # every subsequent element is too, so this matches per-element packing
+        count = len(values)
+        if count == 0:
+            return
+        if size > 1:
+            self._align(size)
+        byte_order = "<" if self.little_endian else ">"
+        self.output.write(struct.pack(f"{byte_order}{count}{fmt}", *values))
+        self.offset += count * size
 
     def _align(self, size: int):
         # The four byte header is not considered for alignment
