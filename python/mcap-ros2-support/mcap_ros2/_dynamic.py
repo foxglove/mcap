@@ -2,6 +2,7 @@
 
 import array as py_array
 import re
+import sys
 from collections.abc import Mapping
 from io import BytesIO
 from numbers import Number
@@ -65,6 +66,67 @@ def _as_uint8_bytes(array: Any) -> Optional[bytes]:
     if view.ndim != 1 or view.format != "B":
         return None
     return view.tobytes()
+
+
+# Buffer format characters and item size that can be copied directly into each
+# primitive array type. bool is deliberately absent: a raw buffer may hold bytes
+# other than 0 and 1, so bool arrays always go through value coercion. uint8, byte
+# and char arrays are written by the uint8 path instead.
+_RAW_ARRAY_FORMATS: Dict[str, Tuple[str, int]] = {
+    "int8": ("bhilq", 1),
+    "int16": ("bhilq", 2),
+    "int32": ("bhilq", 4),
+    "int64": ("bhilq", 8),
+    "uint16": ("BHILQ", 2),
+    "uint32": ("BHILQ", 4),
+    "uint64": ("BHILQ", 8),
+    "float32": ("fd", 4),
+    "float64": ("fd", 8),
+}
+
+_NATIVE_LITTLE_ENDIAN = sys.byteorder == "little"
+
+
+def _as_raw_array(
+    array: Any, ftype_type: str, little_endian: bool
+) -> Optional[memoryview]:
+    """Return a one-dimensional buffer whose memory is already the CDR encoding of
+    a ftype_type[] array (e.g. a native-endian numpy float64 array for float64[]),
+    or None if the value must go through element-by-element coercion instead."""
+    expected = _RAW_ARRAY_FORMATS.get(ftype_type)
+    if expected is None:
+        return None
+    try:
+        view = memoryview(array)
+    except TypeError:
+        return None
+    if view.ndim != 1:
+        return None
+
+    fmt = view.format
+    if len(fmt) == 2 and fmt[0] in "@=<>!":
+        byte_order, fmt = fmt[0], fmt[1]
+    else:
+        byte_order = "@"
+    if len(fmt) != 1 or fmt not in expected[0] or view.itemsize != expected[1]:
+        return None
+
+    view_little_endian = (
+        _NATIVE_LITTLE_ENDIAN if byte_order in "@=" else byte_order == "<"
+    )
+    if expected[1] > 1 and view_little_endian != little_endian:
+        return None
+    return view
+
+
+def _use_raw_array(raw_array: memoryview, ftype: Type) -> bool:
+    """Whether a raw buffer can be written as-is for this field. Fixed-size arrays
+    shorter than the field size need padding, which the coercion path handles."""
+    return (
+        not ftype.is_fixed_size_array()
+        or ftype.array_size is None
+        or len(raw_array) >= ftype.array_size
+    )
 
 
 def _parseWstring(reader: CdrReader) -> str:
@@ -580,6 +642,13 @@ def _write_complex_type(
                     or isinstance(array, (bytes, bytearray, memoryview, py_array.array))
                     else None
                 )
+                # Buffers of other element types (e.g. a numpy float64 array for a
+                # float64[] field) may already hold the CDR encoding of the array
+                raw_array = (
+                    None
+                    if uint8_bytes is not None or isinstance(array, (list, tuple))
+                    else _as_raw_array(array, ftype.type, writer.little_endian)
+                )
                 if uint8_bytes is not None:
                     byte_array: bytes = uint8_bytes
                     if not is_uint8_field:
@@ -608,6 +677,22 @@ def _write_complex_type(
                         writer.write_uint32(len(byte_array))
                         # Write the byte array values
                         writer.write_bytes(byte_array)
+                elif raw_array is not None and _use_raw_array(raw_array, ftype):
+                    # Buffers already in the CDR encoding (e.g. native-endian numpy
+                    # arrays of the field's type) are copied without per-element
+                    # coercion. Short fixed-size arrays fall through to the padding
+                    # logic below.
+                    item_size = raw_array.itemsize
+                    if ftype.is_fixed_size_array() and ftype.array_size is not None:
+                        raw_array = raw_array[: ftype.array_size]
+                    else:
+                        # Limit the array to the upper bound length, if present
+                        if ftype.is_upper_bound and ftype.array_size is not None:
+                            raw_array = raw_array[: ftype.array_size]
+
+                        # Dynamic length array, write a uint32 prefix
+                        writer.write_uint32(len(raw_array))
+                    writer.write_aligned_bytes(raw_array.tobytes(), item_size)
                 else:
                     array_writer_fn = ARRAY_WRITERS.get(ftype.type)
                     if array_writer_fn is None:
