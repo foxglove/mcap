@@ -529,7 +529,7 @@ def _write_complex_type(
             if nested_definition is None:
                 raise ValueError(
                     f'Message definition not found for field "{field.name}" with '
-                    'type "{ftype.type}"'
+                    f'type "{ftype.type}"'
                 )
 
             if ftype.is_array:
