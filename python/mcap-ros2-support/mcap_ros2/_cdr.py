@@ -380,6 +380,15 @@ class CdrWriter:
         self.output.write(value)
         self.offset += len(value)
 
+    def write_aligned_bytes(self, value: bytes, size: int):
+        """Write raw bytes that encode an array of size-byte elements, aligning to
+        size first (nothing is written for an empty array)."""
+        if not value:
+            return
+        if size > 1:
+            self._align(size)
+        self.write_bytes(value)
+
     def write_boolean_array(self, values: List[bool]):
         """Write an array of booleans."""
         self._pack_array("?", values, size=1)
