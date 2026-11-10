@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::byte_source::{self, ByteSource};
-use crate::source::{self, SourceOptions};
+use crate::source;
 
 /// Output encoding for a rewritten MCAP. Both the single-input and merge pipelines build one of
 /// these and hand it to [`create_writer`] so the writer is configured identically.
@@ -293,11 +293,8 @@ fn message_index_count(prefix: &[u8], offset: u64, size: Option<u64>) -> Option<
 
 /// Errors when a remote source would read message-chunk payloads without `--allow-remote-scan`.
 /// Summary and named-record reads do not need the flag.
-pub(crate) fn require_remote_scan_for_chunks(
-    source: &dyn ByteSource,
-    options: SourceOptions,
-) -> Result<()> {
-    if source.is_remote() && !options.allow_remote_scan {
+pub(crate) fn require_remote_scan_for_chunks(source: &dyn ByteSource) -> Result<()> {
+    if !source.scan_allowed() {
         bail!(
             "{}: reading remote message chunks requires opt-in; {}",
             source.display_name(),

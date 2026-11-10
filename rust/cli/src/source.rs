@@ -1420,7 +1420,7 @@ pub(crate) fn require_remote_scan_for_linear(
     source: &dyn crate::byte_source::ByteSource,
     reason: &str,
 ) -> Result<()> {
-    if source.indexed_read_budget().is_some() {
+    if !source.scan_allowed() {
         bail!(
             "{}: {reason}; remote file requires a full scan; {}",
             source.display_name(),
@@ -3419,6 +3419,74 @@ mod tests {
             "expected about {minimum} window fills for {} bytes, got {scan_requests}",
             body.len()
         );
+    }
+
+    /// Minimal [`ByteSource`] whose only behavior is reporting its indexed-read budget.
+    struct FakeSource {
+        indexed_read_budget: Option<u64>,
+    }
+
+    impl crate::byte_source::ByteSource for FakeSource {
+        fn size(&self) -> Option<u64> {
+            Some(0)
+        }
+
+        fn indexed_read_budget(&self) -> Option<u64> {
+            self.indexed_read_budget
+        }
+
+        fn display_name(&self) -> String {
+            "fake://fixture.mcap".into()
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn read_into(&mut self, _offset: u64, _dest: &mut [u8]) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn indexed_read_budget_only_caps_sources_with_a_budget() {
+        use super::{require_remote_indexed_read_budget, MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN};
+
+        let over_cap = MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN + 1;
+        let local = FakeSource {
+            indexed_read_budget: None,
+        };
+        let remote = FakeSource {
+            indexed_read_budget: super::remote_indexed_read_budget(super::SourceOptions::new(
+                false,
+            )),
+        };
+        let remote_with_opt_in = FakeSource {
+            indexed_read_budget: super::remote_indexed_read_budget(super::SourceOptions::new(true)),
+        };
+
+        require_remote_indexed_read_budget(&local, over_cap, "attachment record")
+            .expect("local reads are never capped");
+        require_remote_indexed_read_budget(
+            &remote,
+            MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN,
+            "remote attachment record",
+        )
+        .expect("remote reads at the cap need no opt-in");
+        let err = require_remote_indexed_read_budget(&remote, over_cap, "remote attachment record")
+            .expect_err("remote reads over the cap need opt-in");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("remote attachment record would read"),
+            "{message}"
+        );
+        assert!(message.contains("--allow-remote-scan"), "{message}");
+        require_remote_indexed_read_budget(
+            &remote_with_opt_in,
+            over_cap,
+            "remote attachment record",
+        )
+        .expect("--allow-remote-scan lifts the cap");
     }
 
     #[test]

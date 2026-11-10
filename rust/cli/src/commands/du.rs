@@ -115,9 +115,9 @@ fn collect_usage_approximate_batched(
 ) -> Result<Option<Usage>> {
     let summary = match byte_source::read_summary(source) {
         Ok(Some(summary)) => summary,
-        // A remote input without opt-in cannot fall back to the exact scan; surface the summary
-        // error (e.g. the summary-size cap) rather than a misleading scan refusal.
-        Err(err) if source.indexed_read_budget().is_some() => return Err(err),
+        // An input that may not be scanned cannot fall back to the exact scan; surface the
+        // summary error (e.g. the summary-size cap) rather than a misleading scan refusal.
+        Err(err) if !source.scan_allowed() => return Err(err),
         Ok(None) | Err(_) => return Ok(None),
     };
 
@@ -833,10 +833,6 @@ mod tests {
 
         fn indexed_read_budget(&self) -> Option<u64> {
             self.indexed_read_budget
-        }
-
-        fn is_remote(&self) -> bool {
-            self.indexed_read_budget.is_some()
         }
 
         fn display_name(&self) -> String {
