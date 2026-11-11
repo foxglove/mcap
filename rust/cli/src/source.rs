@@ -1414,13 +1414,19 @@ pub(crate) fn require_remote_scan_allowed(path: &Path, options: SourceOptions) -
     );
 }
 
+/// Whether a reader may scan the whole of `source` or read its message chunks. A source with an
+/// indexed-read budget was opened without `--allow-remote-scan`, so it may not.
+pub(crate) fn scan_allowed(source: &dyn crate::byte_source::ByteSource) -> bool {
+    source.indexed_read_budget().is_none()
+}
+
 /// Errors when `source` may not be scanned: it has an indexed-read budget, so it is a remote
 /// opened without `--allow-remote-scan`. `reason` says why the scan is needed.
 pub(crate) fn require_remote_scan_for_linear(
     source: &dyn crate::byte_source::ByteSource,
     reason: &str,
 ) -> Result<()> {
-    if !source.scan_allowed() {
+    if !scan_allowed(source) {
         bail!(
             "{}: {reason}; remote file requires a full scan; {}",
             source.display_name(),
