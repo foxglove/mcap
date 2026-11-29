@@ -1,6 +1,8 @@
+import struct
 from io import BytesIO
 from math import inf
 
+import pytest
 from mcap_ros2._cdr import CdrReader, CdrWriter, EncapsulationKind
 
 tf2_msg__TFMessage = (
@@ -95,6 +97,18 @@ def test_read_big_endian():
     assert reader.uint16BE() == 0x1234
     assert reader.uint32BE() == 0x56789ABC
     assert reader.uint64BE() == 0xDEF0000000000000
+
+
+def test_truncated_uint8_array_and_string():
+    reader = CdrReader(b"\x00\x01\x00\x00\x01\x02")
+    with pytest.raises(struct.error):
+        reader.uint8_array(4)
+    assert reader.uint8_array(2) == b"\x01\x02"
+
+    # Length 6 claims "abcde\0" but only "ab" is present
+    reader = CdrReader(b"\x00\x01\x00\x00\x06\x00\x00\x00ab")
+    with pytest.raises(struct.error):
+        reader.string()
 
 
 def test_seeking():

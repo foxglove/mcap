@@ -188,8 +188,15 @@ class CdrReader:
 
     def uint8_array(self, length: int) -> bytes:
         """Read a byte array of the given length."""
-        data = self.data[self.offset : self.offset + length]
-        self.offset += length
+        end = self.offset + length
+        if end > len(self.data):
+            # Match the struct.error the other readers raise on truncated data
+            raise struct.error(
+                f"uint8_array requires a buffer of at least {end} bytes "
+                f"(actual buffer size is {len(self.data)})"
+            )
+        data = self.data[self.offset : end]
+        self.offset = end
         return data
 
     def int16_array(self, length: int) -> List[int]:

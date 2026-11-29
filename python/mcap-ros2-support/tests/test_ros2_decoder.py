@@ -1,3 +1,6 @@
+import struct
+
+import pytest
 from mcap_ros2.decoder import DecoderFactory
 
 from mcap.reader import make_reader
@@ -38,6 +41,19 @@ def test_ros2_decoder_msg_eq():
         assert msg1.data == "string message 1"
         assert msg0 == msg0 and msg1 == msg1
         assert msg0 != msg1 and msg1 != msg0
+
+
+def test_ros2_decoder_rejects_sequence_longer_than_payload():
+    schema = Schema(
+        id=1,
+        name="test_msgs/msg/Items",
+        encoding="ros2msg",
+        data=b"Item[] items\n" + b"=" * 80 + b"\nMSG: test_msgs/Item\nuint8[2] b",
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    # Claims 2**32 - 1 items with no item data; this used to loop instead of raising
+    with pytest.raises(struct.error):
+        decoder(b"\x00\x01\x00\x00\xff\xff\xff\xff")
 
 
 def test_ros2_decoder_char_is_unsigned():
