@@ -1,6 +1,8 @@
+import struct
 from io import BytesIO
 from math import inf
 
+import pytest
 from mcap_ros2._cdr import CdrReader, CdrWriter, EncapsulationKind
 
 tf2_msg__TFMessage = (
@@ -159,3 +161,27 @@ def test_arrays():
         assert reader.sequence_length() == len(array)
         assert getattr(reader, read_fn)(len(array)) == output
         assert reader.decoded_bytes() == len(data)
+
+
+@pytest.mark.parametrize("kind,order", [(b"\x01", "<"), (b"\x00", ">")])
+def test_arrays_alignment(kind: bytes, order: str):
+    data = (
+        b"\x00"
+        + kind
+        + b"\x00\x00"
+        + struct.pack(f"{order}B x 2h 2x 2d", 7, -2, 3, 1.5, -0.25)
+        + b"\x09\x00\x00\x00"
+        + struct.pack(f"{order}i", -5)
+    )
+    reader = CdrReader(data)
+    assert reader.uint8() == 7
+    assert reader.int16_array(2) == [-2, 3]
+    assert reader.float64_array(2) == [1.5, -0.25]
+    assert reader.uint8() == 9
+    # An empty array reads nothing, so it does not align either
+    assert reader.float64_array(0) == []
+    assert reader.decoded_bytes() == 29
+    assert reader.int32_array(1) == [-5]
+    assert reader.decoded_bytes() == len(data)
+    with pytest.raises(struct.error):
+        reader.float64_array(1)
