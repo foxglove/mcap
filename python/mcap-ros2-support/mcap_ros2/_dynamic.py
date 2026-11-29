@@ -4,7 +4,7 @@ import array as py_array
 import re
 from io import BytesIO
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ._cdr import CdrReader, CdrWriter
 from ._vendor.rosidl_adapter.parser import (
@@ -18,6 +18,8 @@ from ._vendor.rosidl_adapter.parser import (
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
+MessageReader = Callable[[CdrReader], DecodedMessage]
+FieldReader = Callable[[CdrReader], Any]
 EncoderFunction = Callable[[Any], bytes]
 PrimitiveValue = Union[bool, int, float, str]
 DefaultValue = Union[PrimitiveValue, List[PrimitiveValue]]
@@ -208,20 +210,19 @@ def read_message(
     :param data: The message payload to deserialize.
     :return: The deserialized message.
     """
-    return _read_message(schema_name, msgdefs, data, {})
+    return _schema_reader(schema_name, msgdefs, {}, {})(CdrReader(data))
 
 
-def _read_message(
+def _schema_reader(
     schema_name: str,
     msgdefs: Dict[str, MessageSpecification],
-    data: bytes,
     class_cache: Dict[str, type],
-) -> DecodedMessage:
+    reader_cache: Dict[str, MessageReader],
+) -> MessageReader:
     msgdef = msgdefs.get(schema_name)
     if msgdef is None:
         raise ValueError(f'Message definition not found for "{schema_name}"')
-    reader = CdrReader(data)
-    return _read_complex_type(msgdef, msgdefs, reader, class_cache)
+    return _message_reader(msgdef, msgdefs, class_cache, reader_cache, set())
 
 
 def encode_message(
@@ -248,9 +249,19 @@ def encode_message(
 def _make_read_message(
     schema_name: str, msgdefs: Dict[str, MessageSpecification]
 ) -> DecoderFunction:
-    # Reuse generated classes for this decoder's lifetime.
+    # Reuse generated classes and readers for this decoder's lifetime.
     class_cache: Dict[str, type] = {}
-    return lambda data: _read_message(schema_name, msgdefs, data, class_cache)
+    reader_cache: Dict[str, MessageReader] = {}
+    read: Optional[MessageReader] = None
+
+    def decode(data: bytes) -> DecodedMessage:
+        nonlocal read
+        if read is None:
+            # Compiled on first use: nested msgdefs are registered after this decoder
+            read = _schema_reader(schema_name, msgdefs, class_cache, reader_cache)
+        return read(CdrReader(data))
+
+    return decode
 
 
 def _make_encode_message(
@@ -283,84 +294,113 @@ def _message_class(msgdef: MessageSpecification, class_cache: Dict[str, type]) -
     return cls
 
 
-def _read_complex_type(
+def _message_reader(
     msgdef: MessageSpecification,
     msgdefs: Dict[str, MessageSpecification],
-    reader: CdrReader,
     class_cache: Dict[str, type],
-) -> DecodedMessage:
-    Msg = _message_class(msgdef, class_cache)
-    msg = Msg()
+    reader_cache: Dict[str, MessageReader],
+    compiling: Set[str],
+) -> MessageReader:
+    """Return the cached reader for a message definition, compiling it if needed.
 
+    The schema is walked once here instead of on every message. Errors for unknown
+    types are deferred to the reader so they still surface while decoding the field.
+    """
+    key = str(msgdef.base_type)
+    cached = reader_cache.get(key)
+    if cached is not None:
+        return cached
+    if key in compiling:
+        # Self-referencing type: resolve at call time, once compilation has finished
+        return lambda reader: reader_cache[key](reader)
+
+    Msg = _message_class(msgdef, class_cache)
     if len(msgdef.fields) == 0:
         # In case a message definition definition is empty, ROS 2 adds a
         # `uint8 structure_needs_at_least_one_member` field when converting to IDL,
         # to satisfy the requirement from IDL of not being empty.
         # See also https://design.ros2.org/articles/legacy_interface_definition.html
-        reader.uint8()
+        def read(reader: CdrReader) -> DecodedMessage:
+            reader.uint8()
+            return Msg()
 
-    for field in msgdef.fields:
-        ftype = field.type
-        if not ftype.is_primitive_type():
-            # Complex type
-            nested_definition = msgdefs.get(f"{ftype.pkg_name}/{ftype.type}")
-            if nested_definition is None:
-                raise ValueError(
-                    f'Message definition not found for field "{field.name}" with '
-                    'type "{ftype.type}"'
-                )
+    else:
+        compiling.add(key)
+        fields = [
+            (
+                field.name,
+                _field_reader(field, msgdefs, class_cache, reader_cache, compiling),
+            )
+            for field in msgdef.fields
+        ]
+        compiling.discard(key)
 
-            if ftype.is_array:
-                # For dynamic length arrays we need to read a uint32 prefix
-                array_length = (
-                    ftype.array_size
-                    if ftype.is_fixed_size_array() and ftype.array_size is not None
-                    else reader.uint32()
-                )
-                array = [
-                    _read_complex_type(
-                        nested_definition,
-                        msgdefs,
-                        reader,
-                        class_cache,
-                    )
-                    for _ in range(array_length)
-                ]
-                setattr(msg, field.name, array)
-            else:
-                value = _read_complex_type(
-                    nested_definition,
-                    msgdefs,
-                    reader,
-                    class_cache,
-                )
-                setattr(msg, field.name, value)
-        else:
-            # Primitive type
-            if ftype.is_array:
-                array_parser_fn = ARRAY_PARSERS.get(ftype.type)
-                if array_parser_fn is None:
-                    raise NotImplementedError(
-                        f"Parsing for type {ftype.type}[] is not implemented"
-                    )
-                # For dynamic length arrays we need to read a uint32 prefix
-                array_length = (
-                    ftype.array_size
-                    if ftype.is_fixed_size_array() and ftype.array_size is not None
-                    else reader.sequence_length()
-                )
-                value = array_parser_fn(reader, array_length)
-                setattr(msg, field.name, value)
-            else:
-                parser_fn = FIELD_PARSERS.get(ftype.type)
-                if parser_fn is None:
-                    raise NotImplementedError(
-                        f"Parsing for type {ftype.type} is not implemented"
-                    )
-                value = parser_fn(reader)
-                setattr(msg, field.name, value)
+        def read(reader: CdrReader) -> DecodedMessage:
+            msg = Msg()
+            for name, read_field in fields:
+                setattr(msg, name, read_field(reader))
+            return msg
 
-    return msg
+    return reader_cache.setdefault(key, read)
+
+
+def _field_reader(
+    field: Field,
+    msgdefs: Dict[str, MessageSpecification],
+    class_cache: Dict[str, type],
+    reader_cache: Dict[str, MessageReader],
+    compiling: Set[str],
+) -> FieldReader:
+    ftype = field.type
+    array_size = (
+        ftype.array_size
+        if ftype.is_fixed_size_array() and ftype.array_size is not None
+        else None
+    )
+    if ftype.is_primitive_type():
+        if not ftype.is_array:
+            parser_fn = FIELD_PARSERS.get(ftype.type)
+            if parser_fn is None:
+                return _failing_reader(
+                    NotImplementedError,
+                    f"Parsing for type {ftype.type} is not implemented",
+                )
+            return parser_fn
+
+        array_parser_fn = ARRAY_PARSERS.get(ftype.type)
+        if array_parser_fn is None:
+            return _failing_reader(
+                NotImplementedError,
+                f"Parsing for type {ftype.type}[] is not implemented",
+            )
+        if array_size is not None:
+            return lambda reader: array_parser_fn(reader, array_size)
+        # For dynamic length arrays we need to read a uint32 prefix
+        return lambda reader: array_parser_fn(reader, reader.sequence_length())
+
+    nested_definition = msgdefs.get(f"{ftype.pkg_name}/{ftype.type}")
+    if nested_definition is None:
+        return _failing_reader(
+            ValueError,
+            f'Message definition not found for field "{field.name}" with '
+            'type "{ftype.type}"',
+        )
+    read_nested = _message_reader(
+        nested_definition, msgdefs, class_cache, reader_cache, compiling
+    )
+    if not ftype.is_array:
+        return read_nested
+    if array_size is not None:
+        return lambda reader: [read_nested(reader) for _ in range(array_size)]
+    # For dynamic length arrays we need to read a uint32 prefix
+    return lambda reader: [read_nested(reader) for _ in range(reader.uint32())]
+
+
+def _failing_reader(error: type, message: str) -> FieldReader:
+    def read(reader: CdrReader) -> Any:
+        raise error(message)
+
+    return read
 
 
 def _write_complex_type(
