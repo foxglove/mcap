@@ -180,11 +180,11 @@ class CdrReader:
 
     def boolean_array(self, length: int) -> List[bool]:
         """Read an array of booleans of the given length."""
-        return [self.uint8() != 0 for _ in range(length)]
+        return self._unpack_array("?", 1, length)
 
     def int8_array(self, length: int) -> List[int]:
         """Read an array of signed 8-bit integers of the given length."""
-        return [self.int8() for _ in range(length)]
+        return self._unpack_array("b", 1, length)
 
     def uint8_array(self, length: int) -> bytes:
         """Read a byte array of the given length."""
@@ -194,35 +194,35 @@ class CdrReader:
 
     def int16_array(self, length: int) -> List[int]:
         """Read an array of signed 16-bit integers of the given length."""
-        return [self.int16() for _ in range(length)]
+        return self._unpack_array("h", 2, length)
 
     def uint16_array(self, length: int) -> List[int]:
         """Read an array of unsigned 16-bit integers of the given length."""
-        return [self.uint16() for _ in range(length)]
+        return self._unpack_array("H", 2, length)
 
     def int32_array(self, length: int) -> List[int]:
         """Read an array of signed 32-bit integers of the given length."""
-        return [self.int32() for _ in range(length)]
+        return self._unpack_array("i", 4, length)
 
     def uint32_array(self, length: int) -> List[int]:
         """Read an array of unsigned 32-bit integers of the given length."""
-        return [self.uint32() for _ in range(length)]
+        return self._unpack_array("I", 4, length)
 
     def int64_array(self, length: int) -> List[int]:
         """Read an array of signed 64-bit integers of the given length."""
-        return [self.int64() for _ in range(length)]
+        return self._unpack_array("q", 8, length)
 
     def uint64_array(self, length: int) -> List[int]:
         """Read an array of unsigned 64-bit integers of the given length."""
-        return [self.uint64() for _ in range(length)]
+        return self._unpack_array("Q", 8, length)
 
     def float32_array(self, length: int) -> List[float]:
         """Read an array of 32-bit floating point numbers of the given length."""
-        return [self.float32() for _ in range(length)]
+        return self._unpack_array("f", 4, length)
 
     def float64_array(self, length: int) -> List[float]:
         """Read an array of 64-bit floating point numbers of the given length."""
-        return [self.float64() for _ in range(length)]
+        return self._unpack_array("d", 8, length)
 
     def string_array(self, length: int) -> List[str]:
         """Read an array of strings of the given length."""
@@ -256,6 +256,20 @@ class CdrReader:
         value = fn(self.data, self.offset)[0]
         self.offset += size
         return value
+
+    def _unpack_array(self, code: str, size: int, length: int) -> List[Any]:
+        # Once the first element is aligned the rest are too; an empty array is not aligned
+        if length <= 0:
+            return []
+        if size > 1:
+            self._align(size)
+        values = struct.unpack_from(
+            f"{'<' if self.little_endian else '>'}{length}{code}",
+            self.data,
+            self.offset,
+        )
+        self.offset += size * length
+        return list(values)
 
 
 class CdrWriter:
