@@ -13,13 +13,14 @@ clap parses arguments, `dispatch` (in `commands.rs`) routes to a per-command han
 
 A few modules carry more than their name implies:
 
-| Module       | Responsibility                                                                                                                                                         |
-| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cli.rs`     | clap `Args`/`Command` definitions, plus shared value parsers — reuse these for new args instead of rolling your own.                                                   |
-| `source.rs`  | Input abstraction over local files (memory-mapped) and remote object stores. Owns summary/index range reads, remote materialization, and `--allow-remote-scan` gating. |
-| `parse.rs`   | `ParsedMcap` plus summary-first / linear-scan parsing and the exact-record parsers used by remote range reads.                                                         |
-| `context.rs` | `CommandContext`, the global options (verbosity, color, `allow_remote_scan`, `time_format`) threaded into every handler.                                               |
-| `build.rs`   | Resolves commit sha (git rev-parse or export-subst) into `GIT_SHORT_SHA` env var.                                                                                      |
+| Module           | Responsibility                                                                                                                                                         |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cli.rs`         | clap `Args`/`Command` definitions, plus shared value parsers — reuse these for new args instead of rolling your own.                                                   |
+| `byte_source.rs` | `ByteSource` trait, its local, stdin, and remote range implementations, and the `byte_source::drivers` sans-io helpers. The input path for new commands.               |
+| `source.rs`      | Input abstraction over local files (memory-mapped) and remote object stores. Owns summary/index range reads, remote materialization, and `--allow-remote-scan` gating. |
+| `parse.rs`       | `ParsedMcap` plus summary-first / linear-scan parsing and the exact-record parsers used by remote range reads.                                                         |
+| `context.rs`     | `CommandContext`, the global options (verbosity, color, `allow_remote_scan`, `time_format`) threaded into every handler.                                               |
+| `build.rs`       | Resolves commit sha (git rev-parse or export-subst) into `GIT_SHORT_SHA` env var.                                                                                      |
 
 ## Conventions
 
@@ -35,6 +36,13 @@ When adding a command that can complete despite losing data, return `CommandOutc
 ### Remote inputs
 
 Remote inputs (HTTP(S) and object-store URLs: `s3://`, `gs://`, and Azure `az://`/`abfs://`) are handled in `source.rs` via `object_store`. Bounded, indexed reads — a summary-section read, or a single attachment/metadata range read under the no-opt-in caps — are allowed without a flag. Any command that would scan or download an entire remote file requires the global `--allow-remote-scan` flag; gate new whole-file remote reads behind `SourceOptions::allow_remote_scan` accordingly.
+
+### Bounded-memory reads
+
+CLI-specific reading choices, on top of the root `AGENTS.md` principle:
+
+- Open inputs as a `ByteSource` (`byte_source.rs`) and read them with the `byte_source::drivers` helpers, which drive `mcap::sans_io` (`LinearReader`, `IndexedReader`, `SummaryReader`) — one code path for every input: local file (seek + read), stdin, and remote range reads.
+- Spooling to a temp file is the CLI's alone (the libraries never do it); use it when an operation needs random access over a non-seekable or reordered stream, e.g. sorting into an order the file isn't stored in. Spools are created in the system temp dir (`$TMPDIR`, else `/tmp`); where that is a tmpfs the spool is RAM/swap-backed and stays in memory, so point `TMPDIR` at a disk-backed directory for large inputs.
 
 ### Output and logging
 
