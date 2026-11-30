@@ -47,3 +47,18 @@ def test_ros2_decoder_char_is_unsigned():
     )
     decoder = DecoderFactory().decoder_for("cdr", schema)
     assert decoder(b"\x00\x01\x00\x00\xc8").data == 200
+
+
+def test_ros2_decoder_recursive_type():
+    schema = Schema(
+        id=1,
+        name="test_msgs/msg/Node",
+        encoding="ros2msg",
+        data=b"Node[] children\nint32 value",
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    # value=1 with one child (value=2, no children)
+    msg = decoder(bytes.fromhex("00010000" "01000000" "00000000" "02000000" "01000000"))
+    assert msg.value == 1
+    assert [child.value for child in msg.children] == [2]
+    assert msg.children[0].children == []
