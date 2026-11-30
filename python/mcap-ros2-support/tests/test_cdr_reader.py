@@ -99,6 +99,26 @@ def test_read_big_endian():
     assert reader.uint64BE() == 0xDEF0000000000000
 
 
+def test_truncated_uint8_array_and_string():
+    reader = CdrReader(b"\x00\x01\x00\x00\x01\x02")
+    with pytest.raises(struct.error):
+        reader.uint8_array(4)
+    assert reader.uint8_array(2) == b"\x01\x02"
+
+    # Length 6 claims "abcde\0" but only "ab" is present
+    reader = CdrReader(b"\x00\x01\x00\x00\x06\x00\x00\x00ab")
+    with pytest.raises(struct.error):
+        reader.string()
+
+    # Length 3 claims "ab\0" but the null terminator is missing
+    reader = CdrReader(b"\x00\x01\x00\x00\x03\x00\x00\x00ab")
+    with pytest.raises(struct.error):
+        reader.string()
+    reader = CdrReader(b"\x00\x01\x00\x00\x03\x00\x00\x00ab\x00")
+    assert reader.string() == "ab"
+    assert reader.decoded_bytes() == 11
+
+
 def test_seeking():
     data = bytes.fromhex(tf2_msg__TFMessage)
     reader = CdrReader(data)
