@@ -383,7 +383,7 @@ def _field_reader(
         return _failing_reader(
             ValueError,
             f'Message definition not found for field "{field.name}" with '
-            'type "{ftype.type}"',
+            f'type "{ftype.type}"',
         )
     read_nested = _message_reader(
         nested_definition, msgdefs, class_cache, reader_cache, compiling
