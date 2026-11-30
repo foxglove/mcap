@@ -1704,7 +1704,7 @@ TEST_CASE("zstd compression", "[reader][writer]") {
 }
 #endif
 
-// The decompressors size their output from decompressed bytes, so a chunk's declared
+// The zstd and LZ4 readers size their output from decompressed bytes, so a chunk's declared
 // uncompressed size is only ever checked, never allocated.
 #ifndef MCAP_COMPRESSION_NO_ZSTD
 TEST_CASE("ZStdReader::DecompressAll()", "[reader]") {
@@ -1758,6 +1758,41 @@ TEST_CASE("ZStdReader::DecompressAll()", "[reader]") {
     REQUIRE(status.code == mcap::StatusCode::DecompressionFailed);
     REQUIRE(output.empty());
   }
+
+  SECTION("reuses one reader and buffer across chunks") {
+    mcap::ZStdReader reader;
+    requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
+    REQUIRE(output == plain);
+    // The buffer's capacity now spans the sizes declared below, so each of these chunks is
+    // decompressed in a single call.
+    REQUIRE(output.capacity() > plain.size());
+    requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
+    REQUIRE(output == plain);
+    auto status =
+      reader.decompressAll(compressed.data(), compressedSize - 1, plain.size(), &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionFailed);
+    REQUIRE(output.empty());
+    status = reader.decompressAll(compressed.data(), compressedSize, plain.size() - 1, &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+    REQUIRE(output.empty());
+    status = reader.decompressAll(compressed.data(), compressedSize, plain.size() + 1, &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+    REQUIRE(output.empty());
+    requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
+    REQUIRE(output == plain);
+  }
+
+  SECTION("starts a new frame after input that ended early") {
+    // Each call is given an empty buffer, so each one streams the chunk, and the first leaves
+    // a frame unfinished in the reader's decompression context.
+    mcap::ZStdReader reader;
+    mcap::ByteArray truncated;
+    const auto status =
+      reader.decompressAll(compressed.data(), compressedSize - 1, plain.size(), &truncated);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionFailed);
+    requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
+    REQUIRE(output == plain);
+  }
 }
 #endif
 
@@ -1769,8 +1804,8 @@ TEST_CASE("LZ4Reader::decompressAll()", "[reader]") {
     plain[i] = std::byte(i / 4096);
   }
   std::vector<std::byte> compressed(LZ4F_compressFrameBound(plain.size(), nullptr));
-  const size_t compressedSize = LZ4F_compressFrame(compressed.data(), compressed.size(),
-                                                   plain.data(), plain.size(), nullptr);
+  const size_t compressedSize =
+    LZ4F_compressFrame(compressed.data(), compressed.size(), plain.data(), plain.size(), nullptr);
   REQUIRE(!LZ4F_isError(compressedSize));
   compressed.resize(compressedSize);
   mcap::LZ4Reader reader;
@@ -1794,14 +1829,17 @@ TEST_CASE("LZ4Reader::decompressAll()", "[reader]") {
       const auto status =
         reader.decompressAll(compressed.data(), compressedSize, declared, &output);
       REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+      REQUIRE(status.message.find("did not finish within that size") != std::string::npos);
       REQUIRE(output.empty());
     }
   }
 
   SECTION("rejects input that ends before the frame does") {
+    // All of the output is decoded by the time the input runs out inside the frame's end mark.
     const auto status =
       reader.decompressAll(compressed.data(), compressedSize - 1, plain.size(), &output);
     REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+    REQUIRE(status.message.find("incomplete") != std::string::npos);
     REQUIRE(output.empty());
   }
 }
