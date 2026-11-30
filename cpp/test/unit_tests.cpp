@@ -1646,6 +1646,109 @@ TEST_CASE("zstd compression", "[reader][writer]") {
 }
 #endif
 
+// The decompressors size their output from decompressed bytes, so a chunk's declared
+// uncompressed size is only ever checked, never allocated.
+#ifndef MCAP_COMPRESSION_NO_ZSTD
+TEST_CASE("ZStdReader::DecompressAll()", "[reader]") {
+  // Compresses about 4000:1, so the output buffer has to grow many times over.
+  std::vector<std::byte> plain(1024 * 1024);
+  for (size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = std::byte(i / 4096);
+  }
+  std::vector<std::byte> compressed(ZSTD_compressBound(plain.size()));
+  const size_t compressedSize =
+    ZSTD_compress(compressed.data(), compressed.size(), plain.data(), plain.size(), 1);
+  REQUIRE(!ZSTD_isError(compressedSize));
+  compressed.resize(compressedSize);
+  mcap::ByteArray output;
+
+  SECTION("decompresses into a buffer that starts empty") {
+    requireOk(
+      mcap::ZStdReader::DecompressAll(compressed.data(), compressedSize, plain.size(), &output));
+    REQUIRE(output == plain);
+  }
+
+  SECTION("decompresses concatenated frames") {
+    auto twice = compressed;
+    twice.insert(twice.end(), compressed.begin(), compressed.end());
+    requireOk(
+      mcap::ZStdReader::DecompressAll(twice.data(), twice.size(), plain.size() * 2, &output));
+    REQUIRE(output.size() == plain.size() * 2);
+    REQUIRE(std::equal(plain.begin(), plain.end(), output.begin() + plain.size()));
+  }
+
+  SECTION("rejects a declared size far larger than the data without allocating it") {
+    const auto status =
+      mcap::ZStdReader::DecompressAll(compressed.data(), compressedSize, 1ull << 60, &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+    REQUIRE(output.empty());
+    REQUIRE(output.capacity() <= plain.size() * 2 + 64);
+  }
+
+  SECTION("rejects a declared size smaller than the data") {
+    for (const uint64_t declared : {uint64_t(0), uint64_t(plain.size() - 1)}) {
+      const auto status =
+        mcap::ZStdReader::DecompressAll(compressed.data(), compressedSize, declared, &output);
+      REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+      REQUIRE(output.empty());
+    }
+  }
+
+  SECTION("rejects input that ends before the frame does") {
+    const auto status =
+      mcap::ZStdReader::DecompressAll(compressed.data(), compressedSize - 1, plain.size(), &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionFailed);
+    REQUIRE(output.empty());
+  }
+}
+#endif
+
+#ifndef MCAP_COMPRESSION_NO_LZ4
+TEST_CASE("LZ4Reader::decompressAll()", "[reader]") {
+  // Compresses about 250:1, so the output buffer has to grow several times over.
+  std::vector<std::byte> plain(1024 * 1024);
+  for (size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = std::byte(i / 4096);
+  }
+  std::vector<std::byte> compressed(LZ4F_compressFrameBound(plain.size(), nullptr));
+  const size_t compressedSize = LZ4F_compressFrame(compressed.data(), compressed.size(),
+                                                   plain.data(), plain.size(), nullptr);
+  REQUIRE(!LZ4F_isError(compressedSize));
+  compressed.resize(compressedSize);
+  mcap::LZ4Reader reader;
+  mcap::ByteArray output;
+
+  SECTION("decompresses into a buffer that starts empty") {
+    requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
+    REQUIRE(output == plain);
+  }
+
+  SECTION("rejects a declared size far larger than the data without allocating it") {
+    const auto status =
+      reader.decompressAll(compressed.data(), compressedSize, 1ull << 60, &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+    REQUIRE(output.empty());
+    REQUIRE(output.capacity() <= plain.size() * 2 + 64);
+  }
+
+  SECTION("rejects a declared size smaller than the data") {
+    for (const uint64_t declared : {uint64_t(0), uint64_t(plain.size() - 1)}) {
+      const auto status =
+        reader.decompressAll(compressed.data(), compressedSize, declared, &output);
+      REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+      REQUIRE(output.empty());
+    }
+  }
+
+  SECTION("rejects input that ends before the frame does") {
+    const auto status =
+      reader.decompressAll(compressed.data(), compressedSize - 1, plain.size(), &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionSizeMismatch);
+    REQUIRE(output.empty());
+  }
+}
+#endif
+
 TEST_CASE("Read Order", "[reader][writer]") {
   SECTION("Roundtrip two topics") {
     Buffer buffer;
