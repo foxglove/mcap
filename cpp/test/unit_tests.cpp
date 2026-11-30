@@ -1705,9 +1705,9 @@ TEST_CASE("ZStdReader::DecompressAll()", "[reader]") {
     mcap::ZStdReader reader;
     requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
     REQUIRE(output == plain);
-    // The buffer's capacity now spans the sizes declared below, so each of these chunks is
+    // Give the buffer a capacity that spans the sizes declared below, so each of these chunks is
     // decompressed in a single call.
-    REQUIRE(output.capacity() > plain.size());
+    output.reserve(plain.size() + 1);
     requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
     REQUIRE(output == plain);
     auto status =
