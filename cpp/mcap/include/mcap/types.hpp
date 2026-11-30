@@ -221,22 +221,22 @@ struct MCAP_PUBLIC Message {
  * @brief A single Message published to a Channel, excluding its payload.
  */
 struct MCAP_PUBLIC MessageHeader {
-  ChannelId channelId;
+  ChannelId channelId = 0;
   /**
    * @brief An optional sequence number. If non-zero, sequence numbers should be
    * unique per channel and increasing over time.
    */
-  uint32_t sequence;
+  uint32_t sequence = 0;
   /**
    * @brief Nanosecond timestamp when this message was recorded or received for
    * recording.
    */
-  Timestamp logTime;
+  Timestamp logTime = 0;
   /**
    * @brief Nanosecond timestamp when this message was initially published. If
    * not available, this should be set to `logTime`.
    */
-  Timestamp publishTime;
+  Timestamp publishTime = 0;
 };
 
 /**
