@@ -249,9 +249,10 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
     if (grown != output->size()) {
       output->resize(grown);
     } else if (dstStep == 0 && srcStep == 0) {
-      // The frame is unfinished and nothing moved: it needs more output than the declared size
-      // allows, or the input ends before the frame does.
-      tooLarge = dstSize == output->size();
+      // The frame is unfinished and nothing moved. A frame ends with an end mark, so input that
+      // is used up ends before the frame does; otherwise the frame needs more output than the
+      // declared size allows.
+      tooLarge = dstSize == output->size() && srcSize < compressedSize;
       break;
     }
   }
