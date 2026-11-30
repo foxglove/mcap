@@ -110,6 +110,14 @@ def test_truncated_uint8_array_and_string():
     with pytest.raises(struct.error):
         reader.string()
 
+    # Length 3 claims "ab\0" but the null terminator is missing
+    reader = CdrReader(b"\x00\x01\x00\x00\x03\x00\x00\x00ab")
+    with pytest.raises(struct.error):
+        reader.string()
+    reader = CdrReader(b"\x00\x01\x00\x00\x03\x00\x00\x00ab\x00")
+    assert reader.string() == "ab"
+    assert reader.decoded_bytes() == 11
+
 
 def test_seeking():
     data = bytes.fromhex(tf2_msg__TFMessage)

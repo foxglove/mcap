@@ -164,9 +164,9 @@ class CdrReader:
             # empty strings are length 0 or 1
             self.offset += length
             return ""
-        value = self.string_raw(length - 1)
-        self.offset += 1  # Skip null terminator
-        return value
+        # The length includes the null terminator, which must be present
+        data = self.uint8_array(length)
+        return data[:-1].decode("utf-8")
 
     def string_raw(self, length: int) -> str:
         """Read a string of the given length."""
