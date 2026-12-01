@@ -21,6 +21,33 @@ class McapROS1DecodeError(McapError):
     pass
 
 
+def _check_type_name(type_name: str) -> None:
+    """Raise unless genpy can turn type_name into a Python class name.
+
+    genpy formats message type names into the Python source it generates and imports, both as
+    the class name ``_pkg__Name`` and inside string literals. A name that makes a valid
+    identifier has no quotes, backslashes or newlines, so it cannot inject code in either place.
+    """
+    parts = type_name.split("/")
+    if len(parts) == 1:
+        parts.insert(0, "")
+    if len(parts) != 2 or not f"_{parts[0]}__{parts[1]}".isidentifier():
+        raise McapROS1DecodeError(f"invalid ROS 1 message type name: {type_name!r}")
+
+
+def _check_type_names(core_type: str, msg_cat: str) -> None:
+    """Check the schema name and every ``MSG:`` dependency name that genpy will generate code for.
+
+    The parsing matches ``genpy.dynamic.generate_dynamic()``.
+    """
+    _check_type_name(core_type)
+    msg_cat = msg_cat.replace("roslib/Header", "std_msgs/Header")
+    for dep_msg in msg_cat.split("\n" + "=" * 80 + "\n")[1:]:
+        msg_line = dep_msg[: dep_msg.find("\n")]
+        if msg_line.startswith("MSG: "):
+            _check_type_name(msg_line[5:].strip())
+
+
 class DecoderFactory(McapDecoderFactory):
     """Provides functionality to an :py:class:`~mcap.reader.McapReader` to decode ROS 1 messages.
     Requires a valid `ros1msg` schema to decode messages.
@@ -40,8 +67,10 @@ class DecoderFactory(McapDecoderFactory):
             return None
         generated_type = self._types.get(schema.id)
         if generated_type is None:
+            msg_cat = schema.data.decode()
+            _check_type_names(schema.name, msg_cat)
             type_dict: Dict[str, Type[Any]] = dynamic.generate_dynamic(  # type: ignore
-                schema.name, schema.data.decode()
+                schema.name, msg_cat
             )
             generated_type = type_dict[schema.name]
             self._types[schema.id] = generated_type
