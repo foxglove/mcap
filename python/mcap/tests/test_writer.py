@@ -12,7 +12,7 @@ import pytest
 
 from mcap.opcode import Opcode
 from mcap.reader import make_reader
-from mcap.records import Chunk, ChunkIndex, Header, Statistics
+from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
 from mcap.stream_reader import StreamReader
 from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
 
@@ -193,3 +193,52 @@ def test_unchunked_data_section_crc_without_any_message():
     writer.finish()
     stored, actual = _data_section_crc(output.getvalue())
     assert stored == actual
+
+
+def _data_section_record_types(data: bytes) -> List[str]:
+    types: List[str] = []
+    for record in StreamReader(BytesIO(data), skip_magic=False).records:
+        if isinstance(record, DataEnd):
+            break
+        types.append(type(record).__name__)
+    return types
+
+
+@pytest.mark.parametrize("repeat", [True, False])
+def test_chunked_schema_and_channel_without_messages_are_in_data_section(
+    repeat: bool,
+):
+    output = BytesIO()
+    writer = Writer(output, repeat_schemas=repeat, repeat_channels=repeat)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    writer.register_channel(topic="/a", message_encoding="json", schema_id=schema_id)
+    writer.finish()
+    data = output.getvalue()
+    assert _data_section_record_types(data) == ["Header", "Schema", "Channel"]
+    summary = make_reader(BytesIO(data)).get_summary()
+    assert summary is not None and summary.statistics is not None
+    stats = summary.statistics
+    assert (stats.schema_count, stats.channel_count) == (1, 1)
+
+
+def test_chunked_schema_and_channel_after_a_full_chunk_are_in_data_section():
+    output = BytesIO()
+    writer = Writer(output, chunk_size=1, enable_data_crcs=True)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    channel_id = writer.register_channel(
+        topic="/a", message_encoding="json", schema_id=schema_id
+    )
+    writer.add_message(channel_id, log_time=1, data=b"{}", publish_time=1)
+    # The message above filled the chunk, so no later chunk holds these.
+    schema_id = writer.register_schema(name="t", encoding="jsonschema", data=b"{}")
+    writer.register_channel(topic="/b", message_encoding="json", schema_id=schema_id)
+    writer.finish()
+    data = output.getvalue()
+    types = _data_section_record_types(data)
+    assert (types.count("Schema"), types.count("Channel")) == (2, 2)
+    stored, actual = _data_section_crc(data)
+    assert stored == actual
+    reader = make_reader(BytesIO(data))
+    assert [c.topic for _, c, _ in reader.iter_messages()] == ["/a"]

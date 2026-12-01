@@ -261,6 +261,12 @@ class Writer:
         # Unchunked channels and schemas are buffered until the next flush. Write them first so
         # they are part of the data section CRC stored in the DataEnd record.
         self.__flush()
+        # Schemas and channels registered since the last chunk was written have no message to
+        # share a chunk with, and a chunk with no messages is not written. Write them to the
+        # data section directly, so that they are not left out of it.
+        if self.__chunk_builder and self.__chunk_builder.count:
+            self.__write_data(self.__chunk_builder.end())
+            self.__chunk_builder.reset()
 
         DataEnd(self.__data_section_crc).write(self.__record_builder)
         self.__flush()
