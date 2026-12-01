@@ -102,10 +102,11 @@ jobs:
 
   # The CMake project without Conan: install against system lz4 and zstd,
   # build a consumer against the installed config, and build the benchmarks,
-  # which use add_subdirectory. On this runner lz4 has only a pkg-config file
-  # and zstd has a CMake config, so both discovery paths run.
+  # which use add_subdirectory. The consumer is built twice: once finding lz4
+  # and zstd through their CMake package configs, and once with those configs
+  # disabled so that discovery falls back to pkg-config.
   cpp-cmake:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
         with:
@@ -116,6 +117,9 @@ jobs:
       - run: cmake -S cpp/test_package -B /tmp/mcap-consumer -DCMAKE_PREFIX_PATH=/tmp/mcap-prefix
       - run: cmake --build /tmp/mcap-consumer
       - run: /tmp/mcap-consumer/test_package
+      - run: cmake -S cpp/test_package -B /tmp/mcap-consumer-pc -DCMAKE_PREFIX_PATH=/tmp/mcap-prefix -DCMAKE_DISABLE_FIND_PACKAGE_lz4=ON -DCMAKE_DISABLE_FIND_PACKAGE_zstd=ON
+      - run: cmake --build /tmp/mcap-consumer-pc
+      - run: /tmp/mcap-consumer-pc/test_package
       - run: make -C benchmarking cpp_bench
 
   go:
