@@ -442,11 +442,27 @@ func (w *Writer) WriteDataEnd(e *DataEnd) error {
 }
 
 // WriteChunkWithIndexes writes a chunk record with the associated message indexes to the output.
+// The chunk's message time range is folded into the statistics, so chunks copied from another
+// file without decompressing them keep their range.
 func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex) error {
 	if c.UncompressedSize == 0 {
 		return nil
 	}
+	if err := w.writeChunkWithIndexes(c, messageIndexes); err != nil {
+		return err
+	}
+	if w.Statistics.MessageStartTime == 0 || c.MessageStartTime < w.Statistics.MessageStartTime {
+		w.Statistics.MessageStartTime = c.MessageStartTime
+	}
+	if c.MessageEndTime > w.Statistics.MessageEndTime {
+		w.Statistics.MessageEndTime = c.MessageEndTime
+	}
+	return nil
+}
 
+// writeChunkWithIndexes writes the chunk and its indexes and counts the chunk in the statistics.
+// It leaves the statistics time range alone.
+func (w *Writer) writeChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex) error {
 	compressedlen := len(c.Records)
 	uncompressedlen := c.UncompressedSize
 
@@ -512,13 +528,6 @@ func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex)
 
 	w.Statistics.ChunkCount++
 
-	if w.Statistics.MessageStartTime == 0 || c.MessageStartTime < w.Statistics.MessageStartTime {
-		w.Statistics.MessageStartTime = c.MessageStartTime
-	}
-	if c.MessageEndTime > w.Statistics.MessageEndTime {
-		w.Statistics.MessageEndTime = c.MessageEndTime
-	}
-
 	return nil
 }
 
@@ -563,7 +572,7 @@ func (w *Writer) flushActiveChunk() error {
 		}
 	}
 
-	err = w.WriteChunkWithIndexes(&chunk, messageIndexes)
+	err = w.writeChunkWithIndexes(&chunk, messageIndexes)
 	if err != nil {
 		return err
 	}

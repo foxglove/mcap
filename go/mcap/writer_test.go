@@ -3,6 +3,7 @@ package mcap
 import (
 	"bytes"
 	"crypto/md5"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"testing"
@@ -843,6 +844,114 @@ func BenchmarkManyWriterAllocs(b *testing.B) {
 				elapsed := time.Since(t0)
 				b.ReportMetric(float64(c.messageCount)/elapsed.Seconds(), "messages/sec")
 			}
+		})
+	}
+}
+
+func TestStatisticsMessageTimeRange(t *testing.T) {
+	cases := []struct {
+		name         string
+		chunked      bool
+		chunkSize    int64
+		logTimes     []uint64
+		trailingChan bool
+		start, end   uint64
+	}{
+		{"unchunked", false, 0, []uint64{5, 10}, false, 5, 10},
+		{"one chunk", true, 1 << 20, []uint64{5, 10}, false, 5, 10},
+		{"time zero then later chunk", true, 1, []uint64{0, 10, 20}, false, 0, 20},
+		{"chunk per message", true, 1, []uint64{5, 10, 20}, false, 5, 20},
+		{"out of order across chunks", true, 1, []uint64{10, 20, 5}, false, 5, 20},
+		{"channel after last message", true, 1 << 20, []uint64{5, 10}, true, 5, 10},
+		{"channel after last chunk", true, 1, []uint64{5, 10}, true, 5, 10},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			w, err := NewWriter(buf, &WriterOptions{
+				Chunked:         c.chunked,
+				ChunkSize:       c.chunkSize,
+				OverrideLibrary: true,
+			})
+			require.NoError(t, err)
+			require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+			require.NoError(t, w.WriteChannel(&Channel{ID: 1, Topic: "/a", MessageEncoding: "json"}))
+			for i, lt := range c.logTimes {
+				require.NoError(t, w.WriteMessage(&Message{
+					ChannelID: 1, Sequence: uint32(i), LogTime: lt, PublishTime: lt, Data: []byte("x"),
+				}))
+			}
+			if c.trailingChan {
+				require.NoError(t, w.WriteChannel(&Channel{ID: 2, Topic: "/b", MessageEncoding: "json"}))
+			}
+			require.NoError(t, w.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			info, err := reader.Info()
+			require.NoError(t, err)
+			assert.Equal(t, c.start, info.Statistics.MessageStartTime)
+			assert.Equal(t, c.end, info.Statistics.MessageEndTime)
+		})
+	}
+}
+
+func TestStatisticsTimeRangeOfCopiedChunks(t *testing.T) {
+	messageRecord := func(logTime uint64) []byte {
+		body := make([]byte, 0, 24)
+		body = append(body, 1, 0)                              // channel id
+		body = append(body, 0, 0, 0, 0)                        // sequence
+		body = binary.LittleEndian.AppendUint64(body, logTime) // log time
+		body = binary.LittleEndian.AppendUint64(body, logTime) // publish time
+		body = append(body, 'x')
+		rec := []byte{byte(OpMessage)}
+		rec = binary.LittleEndian.AppendUint64(rec, uint64(len(body)))
+		return append(rec, body...)
+	}
+	chunk := func(start, end uint64) *Chunk {
+		var records []byte
+		records = append(records, messageRecord(start)...)
+		records = append(records, messageRecord(end)...)
+		return &Chunk{
+			MessageStartTime: start,
+			MessageEndTime:   end,
+			UncompressedSize: uint64(len(records)),
+			Records:          records,
+		}
+	}
+	cases := []struct {
+		name        string
+		chunks      [][2]uint64
+		start, end  uint64
+		withChannel bool
+	}{
+		{"later start first", [][2]uint64{{7, 12}, {20, 30}}, 7, 30, false},
+		{"earlier start second", [][2]uint64{{20, 30}, {7, 12}}, 7, 30, false},
+		{"schema and channel in the final flush", [][2]uint64{{7, 12}, {20, 30}}, 7, 30, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			w, err := NewWriter(buf, &WriterOptions{Chunked: true, OverrideLibrary: true})
+			require.NoError(t, err)
+			require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+			if c.withChannel {
+				// The schema and channel records go out in a chunk of their own when the writer
+				// closes. That chunk has no messages and must not change the range.
+				require.NoError(t, w.WriteSchema(&Schema{ID: 1, Name: "s", Encoding: "jsonschema", Data: []byte("{}")}))
+				require.NoError(t, w.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/a", MessageEncoding: "json"}))
+			}
+			for _, r := range c.chunks {
+				require.NoError(t, w.WriteChunkWithIndexes(chunk(r[0], r[1]), nil))
+			}
+			require.NoError(t, w.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			info, err := reader.Info()
+			require.NoError(t, err)
+			assert.Equal(t, c.start, info.Statistics.MessageStartTime)
+			assert.Equal(t, c.end, info.Statistics.MessageEndTime)
 		})
 	}
 }
