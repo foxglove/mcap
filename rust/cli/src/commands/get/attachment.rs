@@ -1,4 +1,5 @@
 use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -35,8 +36,6 @@ pub fn run(ctx: &CommandContext, args: GetAttachmentCommand) -> Result<()> {
     };
     let start = AttachmentStart::read(input.as_mut(), index, COPY_BLOCK_BYTES)
         .with_context(read_context)?;
-    // Opened once the record's header has checked out, so a bad index leaves an existing output
-    // file as it was.
     let mut output = open_output(args.output.as_deref())?;
     start
         .copy_data(
@@ -47,30 +46,90 @@ pub fn run(ctx: &CommandContext, args: GetAttachmentCommand) -> Result<()> {
             &output.name,
         )
         .with_context(read_context)?;
-    Ok(())
+    output.finish()
 }
 
 /// Where the attachment data goes, and how to name it in a write error.
 struct Output {
     writer: Box<dyn std::io::Write>,
     name: String,
+    /// The temporary file `writer` fills and the path it is renamed to once the copy succeeds.
+    staged: Option<(tempfile::TempPath, PathBuf)>,
 }
 
-fn open_output(output: Option<&std::path::Path>) -> Result<Output> {
-    if let Some(path) = output {
-        let name = format!("'{}'", path.display());
+impl Output {
+    /// Moves a staged file into place. Call once the copy has succeeded.
+    fn finish(self) -> Result<()> {
+        drop(self.writer);
+        if let Some((temp_path, path)) = self.staged {
+            temp_path
+                .persist(path)
+                .with_context(|| format!("failed to write attachment to {}", self.name))?;
+        }
+        Ok(())
+    }
+}
+
+/// Opens the file at `path` for the attachment data. A new file, or one replacing a regular
+/// file, is written beside `path` and renamed over it by [`Output::finish`], so a failed copy
+/// leaves `path` as it was. Anything else, such as a device, a FIFO or a symlink, is written
+/// directly.
+fn open_output_file(path: &Path, name: String) -> Result<Output> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to write attachment to {name}"))
+        }
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|metadata| !metadata.is_file())
+    {
         let file = std::fs::File::create(path)
             .with_context(|| format!("failed to write attachment to {name}"))?;
-        Ok(Output {
+        return Ok(Output {
             writer: Box::new(file),
             name,
-        })
+            staged: None,
+        });
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    // A temporary file is private by default. Ask for what `File::create` would give a new file,
+    // which the umask then narrows.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let (file, temp_path) = builder
+        .tempfile_in(parent)
+        .with_context(|| format!("failed to write attachment to {name}"))?
+        .into_parts();
+    if let Some(existing) = existing {
+        std::fs::set_permissions(&temp_path, existing.permissions())
+            .with_context(|| format!("failed to write attachment to {name}"))?;
+    }
+    Ok(Output {
+        writer: Box::new(file),
+        name,
+        staged: Some((temp_path, path.to_path_buf())),
+    })
+}
+
+fn open_output(output: Option<&Path>) -> Result<Output> {
+    if let Some(path) = output {
+        open_output_file(path, format!("'{}'", path.display()))
     } else if std::io::stdout().is_terminal() {
         anyhow::bail!("{PLEASE_REDIRECT}");
     } else {
         Ok(Output {
             writer: Box::new(std::io::stdout().lock()),
             name: "stdout".to_string(),
+            staged: None,
         })
     }
 }
@@ -144,7 +203,7 @@ impl AttachmentStart {
 
     /// Writes the attachment's data to `output`, reading `block_bytes` of the record at a time,
     /// and then checks the record's CRC. The data is written before the CRC can be checked, so a
-    /// CRC failure leaves the damaged data in the output.
+    /// CRC failure leaves the damaged data in `output`.
     fn copy_data(
         self,
         source: &mut dyn ByteSource,
@@ -367,6 +426,44 @@ mod tests {
 
         assert!(err.to_string().contains("input and output paths"));
         assert_eq!(std::fs::read(&path).expect("read input"), input);
+    }
+
+    fn get_attachment_to(input: &std::path::Path, output: &std::path::Path) -> anyhow::Result<()> {
+        super::run(
+            &CommandContext::default(),
+            GetAttachmentCommand {
+                file: input.to_path_buf(),
+                name: "a".to_string(),
+                offset: None,
+                output: Some(output.to_path_buf()),
+            },
+        )
+    }
+
+    #[test]
+    fn run_replaces_the_output_file_only_when_the_copy_succeeds() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let good = dir.path().join("good.mcap");
+        let damaged = dir.path().join("damaged.mcap");
+        let output = dir.path().join("out.bin");
+        let mut mcap_bytes = mcap_with_attachment();
+        std::fs::write(&good, &mcap_bytes).expect("write input");
+        let at = mcap_bytes
+            .windows(7)
+            .position(|window| window == b"payload")
+            .expect("attachment data");
+        mcap_bytes[at] ^= 0xFF;
+        std::fs::write(&damaged, &mcap_bytes).expect("write input");
+        std::fs::write(&output, b"earlier contents").expect("write output");
+
+        get_attachment_to(&damaged, &output).expect_err("damaged data should fail");
+        assert_eq!(std::fs::read(&output).expect("output"), b"earlier contents");
+        // The two inputs and the output: the temporary file is gone.
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 3);
+
+        get_attachment_to(&good, &output).expect("attachment should copy");
+        assert_eq!(std::fs::read(&output).expect("output"), b"payload");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 3);
     }
 
     #[test]
