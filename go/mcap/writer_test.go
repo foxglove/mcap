@@ -899,8 +899,7 @@ func TestStatisticsMessageTimeRange(t *testing.T) {
 func TestStatisticsTimeRangeOfCopiedChunks(t *testing.T) {
 	messageRecord := func(logTime uint64) []byte {
 		body := make([]byte, 0, 24)
-		body = append(body, 1, 0)                              // channel id
-		body = append(body, 0, 0, 0, 0)                        // sequence
+		body = append(body, 1, 0, 0, 0, 0, 0)                  // channel id, sequence
 		body = binary.LittleEndian.AppendUint64(body, logTime) // log time
 		body = binary.LittleEndian.AppendUint64(body, logTime) // publish time
 		body = append(body, 'x')
