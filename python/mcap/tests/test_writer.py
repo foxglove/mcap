@@ -1,6 +1,7 @@
 import array
 import contextlib
 import json
+import struct
 import zlib
 from io import BytesIO
 from tempfile import TemporaryFile
@@ -9,6 +10,7 @@ from typing import List, cast
 import lz4.frame
 import pytest
 
+from mcap.opcode import Opcode
 from mcap.reader import make_reader
 from mcap.records import Chunk, ChunkIndex, Header, Statistics
 from mcap.stream_reader import StreamReader
@@ -147,3 +149,47 @@ def test_write_multi_byte_element_buffer(use_chunking: bool):
     output.seek(0)
     [(_, _, message)] = make_reader(output).iter_messages()
     assert message.data == payload.tobytes()  # cspell:disable-line
+
+
+def _data_section_crc(data: bytes):
+    """Returns (stored CRC, CRC of the bytes before the DataEnd record)."""
+    magic_size = 8
+    record_header_size = 9
+    offset = magic_size
+    while data[offset] != Opcode.DATA_END:
+        (length,) = struct.unpack_from("<Q", data, offset + 1)
+        offset += record_header_size + length
+    (stored,) = struct.unpack_from("<I", data, offset + record_header_size)
+    return stored, zlib.crc32(data[:offset])
+
+
+@pytest.mark.parametrize("trailing", ["schema", "channel", "both"])
+def test_unchunked_data_section_crc_covers_trailing_schema_and_channel(trailing: str):
+    output = BytesIO()
+    writer = Writer(output, use_chunking=False, enable_data_crcs=True)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    channel_id = writer.register_channel(
+        topic="/a", message_encoding="json", schema_id=schema_id
+    )
+    writer.add_message(channel_id, log_time=1, data=b"{}", publish_time=1)
+    # Registered after the last message, so nothing writes them out before finish().
+    if trailing in ("schema", "both"):
+        schema_id = writer.register_schema(name="t", encoding="jsonschema", data=b"{}")
+    if trailing in ("channel", "both"):
+        writer.register_channel(
+            topic="/b", message_encoding="json", schema_id=schema_id
+        )
+    writer.finish()
+    stored, actual = _data_section_crc(output.getvalue())
+    assert stored == actual
+
+
+def test_unchunked_data_section_crc_without_any_message():
+    output = BytesIO()
+    writer = Writer(output, use_chunking=False, enable_data_crcs=True)
+    writer.start()
+    writer.register_channel(topic="/a", message_encoding="json", schema_id=0)
+    writer.finish()
+    stored, actual = _data_section_crc(output.getvalue())
+    assert stored == actual
