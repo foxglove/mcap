@@ -258,6 +258,9 @@ class Writer:
         not close the underlying output stream.
         """
         self.__finalize_chunk()
+        # Unchunked channels and schemas are buffered until the next flush. Write them first so
+        # they are part of the data section CRC stored in the DataEnd record.
+        self.__flush()
 
         DataEnd(self.__data_section_crc).write(self.__record_builder)
         self.__flush()
