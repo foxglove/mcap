@@ -119,4 +119,29 @@ struct MCAPTests {
     let error = #expect(throws: MCAPReadError.self) { try streamedOpcodes(chunkRecords: records) }
     #expect(error == MCAPReadError.extraneousDataInChunk(length: 3))
   }
+
+  @Test
+  func writesSchemasAndChannelsWhenLastChunkHasNoMessages() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer, MCAPWriter.Options(repeatSchemas: false, repeatChannels: false, chunkSize: 1))
+    await writer.start(library: "", profile: "")
+    let schema = await writer.addSchema(name: "Example", encoding: "c", data: Data([4, 5, 6]))
+    let channel = await writer.addChannel(schemaID: schema, topic: "example", messageEncoding: "a", metadata: [:])
+    await writer.addMessage(Message(channelID: channel, sequence: 0, logTime: 1, publishTime: 1, data: Data([1])))
+    // The message above filled the chunk, so no later chunk holds these.
+    let lateSchema = await writer.addSchema(name: "Late", encoding: "c", data: Data())
+    _ = await writer.addChannel(schemaID: lateSchema, topic: "late", messageEncoding: "a", metadata: [:])
+    await writer.end()
+
+    let reader = MCAPStreamedReader()
+    reader.append(buffer.data)
+    var topics: [String] = []
+    var schemaNames: [String] = []
+    while let record = try reader.nextRecord() {
+      if let channel = record as? Channel { topics.append(channel.topic) }
+      if let schema = record as? Schema { schemaNames.append(schema.name) }
+    }
+    #expect(topics == ["example", "late"])
+    #expect(schemaNames == ["Example", "Late"])
+  }
 }
