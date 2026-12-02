@@ -280,7 +280,7 @@ wheels = [
 
 [[package]]
 name = "mcap"
-version = "1.6.0"
+version = "1.7.0"
 source = { editable = "mcap" }
 dependencies = [
     { name = "lz4" },
@@ -381,7 +381,7 @@ ulog2mcap-example = [
 
 [[package]]
 name = "mcap-ros1-support"
-version = "0.9.0"
+version = "0.9.1"
 source = { editable = "mcap-ros1-support" }
 dependencies = [
     { name = "mcap" },
@@ -396,7 +396,7 @@ requires-dist = [
 
 [[package]]
 name = "mcap-ros2-support"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "mcap-ros2-support" }
 dependencies = [
     { name = "mcap" },
