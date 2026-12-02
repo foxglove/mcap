@@ -653,9 +653,11 @@ pub fn footer(mcap: &[u8]) -> McapResult<records::Footer> {
 #[derive(Default, Eq, PartialEq, Clone)]
 pub struct Summary {
     pub stats: Option<records::Statistics>,
-    /// Maps channel IDs to their channel
+    /// Maps channel IDs to their channel. When the summary section does not repeat every
+    /// channel, the rest come from the data section.
     pub channels: HashMap<u16, Arc<Channel<'static>>>,
-    /// Maps schema IDs to their schema
+    /// Maps schema IDs to their schema. When the summary section does not repeat every schema,
+    /// the rest come from the data section.
     pub schemas: HashMap<u16, Arc<Schema<'static>>>,
     pub chunk_indexes: Vec<records::ChunkIndex>,
     pub attachment_indexes: Vec<records::AttachmentIndex>,
@@ -681,6 +683,25 @@ impl fmt::Debug for Summary {
 }
 
 impl Summary {
+    /// Whether the statistics or the chunk indexes name a channel or schema that
+    /// [`Self::channels`] and [`Self::schemas`] do not hold.
+    pub(crate) fn lacks_channels(&self) -> bool {
+        if let Some(stats) = &self.stats {
+            if stats.channel_count as usize > self.channels.len()
+                || stats.schema_count as usize > self.schemas.len()
+            {
+                return true;
+            }
+        }
+        // A channel links to its schema, so a channel that is present has its schema too.
+        self.chunk_indexes.iter().any(|index| {
+            index
+                .message_index_offsets
+                .keys()
+                .any(|channel_id| !self.channels.contains_key(channel_id))
+        })
+    }
+
     /// Read the summary section of the given mapped MCAP file, if it has one.
     pub fn read(mcap: &[u8]) -> McapResult<Option<Self>> {
         use std::io::{Read, Seek};

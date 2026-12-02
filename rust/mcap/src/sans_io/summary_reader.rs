@@ -2,7 +2,7 @@ use binrw::BinRead;
 
 use crate::{
     parse_record,
-    records::{Footer, Record},
+    records::{op, Footer, Record},
     sans_io::linear_reader::{LinearReadEvent, LinearReader, LinearReaderOptions},
     McapError, McapResult, Summary, MAGIC,
 };
@@ -36,10 +36,22 @@ enum State {
         reader: Box<LinearReader>,
         channeler: crate::read::ChannelAccumulator<'static>,
     },
+    /// The summary section does not repeat every schema and channel, so the rest are read from
+    /// the data section.
+    SeekingToData,
+    ReadingData {
+        reader: Box<LinearReader>,
+        channeler: crate::read::ChannelAccumulator<'static>,
+    },
+    Done,
 }
 
 /// Reads the summary section of an MCAP file, parsing records and producing a [`crate::Summary`]
 /// when done.
+///
+/// The summary section does not have to repeat the file's schemas and channels. When it leaves
+/// out the channel or schema of a message, this reader goes on to read them from the data
+/// section, which reads every chunk in the file.
 ///
 /// This struct does not perform any I/O on its own, instead it requests reads and seeks from the
 /// caller and allows them to use their own I/O primitives.
@@ -297,9 +309,65 @@ impl SummaryReader {
                     None => {
                         self.summary.schemas = channeler.schemas.clone();
                         self.summary.channels = channeler.channels.clone();
+                        if self.summary.lacks_channels() {
+                            self.state = State::SeekingToData;
+                            continue;
+                        }
+                        self.state = State::Done;
                         return Ok(None);
                     }
                 },
+                State::SeekingToData => {
+                    if self.pos != 0 {
+                        return Ok(Some(SummaryReadEvent::SeekRequest(SeekFrom::Start(0))));
+                    }
+                    let mut options = LinearReaderOptions::default();
+                    if let Some(limit) = compute_record_length_limit(
+                        self.pos,
+                        self.file_size,
+                        self.options.record_length_limit,
+                    ) {
+                        options = options.with_record_length_limit(limit);
+                    }
+                    self.state = State::ReadingData {
+                        reader: Box::new(LinearReader::new_with_options(options)),
+                        channeler: crate::read::ChannelAccumulator::from_summary(&self.summary),
+                    };
+                    continue;
+                }
+                State::ReadingData { reader, channeler } => {
+                    let finished = match reader.next_event() {
+                        Some(Ok(LinearReadEvent::Record { data, opcode })) => match opcode {
+                            op::SCHEMA | op::CHANNEL => {
+                                match parse_record(opcode, data)?.into_owned() {
+                                    Record::Channel(channel) => channeler.add_channel(channel)?,
+                                    Record::Schema { header, data } => {
+                                        channeler.add_schema(header, data)?;
+                                    }
+                                    _ => {}
+                                }
+                                false
+                            }
+                            op::DATA_END | op::FOOTER => true,
+                            _ => false,
+                        },
+                        Some(Ok(LinearReadEvent::ReadRequest(n))) => {
+                            let n = clamp_read_request(self.pos, self.file_size, n)?;
+                            return Ok(Some(SummaryReadEvent::ReadRequest(n)));
+                        }
+                        Some(Err(err)) => {
+                            return Err(err);
+                        }
+                        None => true,
+                    };
+                    if finished {
+                        self.summary.schemas = channeler.schemas.clone();
+                        self.summary.channels = channeler.channels.clone();
+                        self.state = State::Done;
+                        return Ok(None);
+                    }
+                }
+                State::Done => return Ok(None),
             }
         }
     }
@@ -317,7 +385,7 @@ impl SummaryReader {
                 );
                 *loaded_bytes += n;
             }
-            State::ReadingSummary { reader, .. } => {
+            State::ReadingSummary { reader, .. } | State::ReadingData { reader, .. } => {
                 reader.notify_read(n);
             }
             _ => {}
@@ -346,6 +414,9 @@ impl SummaryReader {
                     self.state = State::SeekingToSummary { summary_start };
                     self.summary = Summary::default();
                 }
+                State::ReadingData { .. } => {
+                    self.state = State::SeekingToData;
+                }
                 _ => {}
             }
         }
@@ -359,7 +430,9 @@ impl SummaryReader {
                 self.footer_buf.resize(*loaded_bytes + n, 0);
                 &mut self.footer_buf[*loaded_bytes..]
             }
-            State::ReadingSummary { reader, .. } => reader.insert(n),
+            State::ReadingSummary { reader, .. } | State::ReadingData { reader, .. } => {
+                reader.insert(n)
+            }
             _ => {
                 // we don't need data in any other state, but just for simplicity give the user a place
                 // to put their bogus data.
@@ -604,6 +677,59 @@ mod tests {
             }
         }
         (None, max_insert)
+    }
+
+    #[test]
+    fn test_summary_without_repeated_schemas_and_channels() {
+        use std::{borrow::Cow, sync::Arc};
+
+        let mut writer = crate::WriteOptions::new()
+            .repeat_schemas(false)
+            .repeat_channels(false)
+            .chunk_size(None)
+            .create(std::io::Cursor::new(Vec::new()))
+            .expect("could not make the writer");
+        let channel = Arc::new(crate::Channel {
+            id: 1,
+            topic: "topic".into(),
+            schema: Some(Arc::new(crate::Schema {
+                id: 1,
+                name: "schema".into(),
+                encoding: "jsonschema".into(),
+                data: Cow::Borrowed(b"{}"),
+            })),
+            message_encoding: "json".into(),
+            metadata: Default::default(),
+        });
+        // Two chunks, so the second holds no schema or channel.
+        for log_time in 0..2 {
+            writer
+                .write(&crate::Message {
+                    channel: channel.clone(),
+                    sequence: 0,
+                    log_time,
+                    publish_time: 0,
+                    data: Cow::Borrowed(&[1, 2, 3]),
+                })
+                .expect("failed write");
+            writer.flush().expect("failed to flush chunk");
+        }
+        writer.finish().expect("failed on finish");
+        let file = writer.into_inner().into_inner();
+
+        let summary = Summary::read(&file)
+            .expect("failed to read summary")
+            .expect("should have found a summary");
+        assert_eq!(summary.chunk_indexes.len(), 2);
+        assert_eq!(summary.channels.get(&1), Some(&channel));
+        assert_eq!(summary.schemas.get(&1), channel.schema.as_ref());
+        let messages = summary
+            .stream_chunk(&file, &summary.chunk_indexes[1])
+            .expect("failed to read chunk")
+            .collect::<McapResult<Vec<_>>>()
+            .expect("failed to read messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].channel, channel);
     }
 
     #[test]
