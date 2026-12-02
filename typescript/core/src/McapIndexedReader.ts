@@ -4,7 +4,7 @@ import { Heap } from "heap-js";
 import { CachedReadable } from "./CachedReadable.ts";
 import { ChunkCursor } from "./ChunkCursor.ts";
 import McapByteReader from "./McapByteReader.ts";
-import { MCAP_MAGIC } from "./constants.ts";
+import { MCAP_MAGIC, Opcode } from "./constants.ts";
 import { parseMagic, parseRecord } from "./parse.ts";
 import type { DecompressHandlers, IReadable, TypedMcapRecords } from "./types.ts";
 
@@ -15,8 +15,8 @@ type McapIndexedReaderArgs<TReadOptions = unknown> = {
   metadataIndexes: readonly TypedMcapRecords["MetadataIndex"][];
   statistics: TypedMcapRecords["Statistics"] | undefined;
   decompressHandlers?: DecompressHandlers;
-  channelsById: ReadonlyMap<number, TypedMcapRecords["Channel"]>;
-  schemasById: ReadonlyMap<number, TypedMcapRecords["Schema"]>;
+  channelsById: Map<number, TypedMcapRecords["Channel"]>;
+  schemasById: Map<number, TypedMcapRecords["Schema"]>;
   summaryOffsetsByOpcode: ReadonlyMap<number, TypedMcapRecords["SummaryOffset"]>;
   header: TypedMcapRecords["Header"];
   footer: TypedMcapRecords["Footer"];
@@ -37,7 +37,15 @@ export class McapIndexedReader<TReadOptions = unknown> {
   readonly chunkIndexes: readonly TypedMcapRecords["ChunkIndex"][];
   readonly attachmentIndexes: readonly TypedMcapRecords["AttachmentIndex"][];
   readonly metadataIndexes: readonly TypedMcapRecords["MetadataIndex"][] = [];
+  /**
+   * The channels in the summary section. When the summary section does not repeat every channel,
+   * `readMessages()` adds a channel from the data section before it yields a message on it.
+   */
   readonly channelsById: ReadonlyMap<number, TypedMcapRecords["Channel"]>;
+  /**
+   * The schemas in the summary section. When the summary section does not repeat every schema,
+   * `readMessages()` adds a schema from the data section before it yields a message that uses it.
+   */
   readonly schemasById: ReadonlyMap<number, TypedMcapRecords["Schema"]>;
   readonly statistics: TypedMcapRecords["Statistics"] | undefined;
   readonly summaryOffsetsByOpcode: ReadonlyMap<number, TypedMcapRecords["SummaryOffset"]>;
@@ -50,6 +58,11 @@ export class McapIndexedReader<TReadOptions = unknown> {
   #readable: IReadable<TReadOptions>;
   #messageIndexReadable: IReadable<TReadOptions>;
   #decompressHandlers?: DecompressHandlers;
+  #channelsById: Map<number, TypedMcapRecords["Channel"]>;
+  #schemasById: Map<number, TypedMcapRecords["Schema"]>;
+  /** Set once `channelsById` and `schemasById` are known to cover every indexed message. */
+  #hasAllChannels = false;
+  #dataSectionChannels: Promise<void> | undefined;
 
   #messageStartTime: bigint | undefined;
   #messageEndTime: bigint | undefined;
@@ -63,8 +76,8 @@ export class McapIndexedReader<TReadOptions = unknown> {
     this.metadataIndexes = args.metadataIndexes;
     this.statistics = args.statistics;
     this.#decompressHandlers = args.decompressHandlers;
-    this.channelsById = args.channelsById;
-    this.schemasById = args.schemasById;
+    this.channelsById = this.#channelsById = args.channelsById;
+    this.schemasById = this.#schemasById = args.schemasById;
     this.summaryOffsetsByOpcode = args.summaryOffsetsByOpcode;
     this.header = args.header;
     this.footer = args.footer;
@@ -412,6 +425,13 @@ export class McapIndexedReader<TReadOptions = unknown> {
       return;
     }
 
+    this.#hasAllChannels ||= !this.#summaryLacksChannels();
+    const scanOptions = { validateCrcs: validateCrcs ?? true, readOptions };
+    if (topics && !this.#hasAllChannels) {
+      // The topic of a channel that is not in the summary section is in the data section.
+      await this.#loadDataSectionChannels(scanOptions);
+    }
+
     let relevantChannels: Set<number> | undefined;
     if (topics) {
       relevantChannels = new Set();
@@ -469,6 +489,9 @@ export class McapIndexedReader<TReadOptions = unknown> {
           readOptions,
         });
         chunkViewCache.set(cursor.chunkIndex.chunkStartOffset, chunkView);
+        if (!this.#hasAllChannels) {
+          this.#addSchemasAndChannels(chunkReader, chunkView);
+        }
       }
 
       const [logTime, offset] = cursor.popMessage();
@@ -493,6 +516,10 @@ export class McapIndexedReader<TReadOptions = unknown> {
         throw this.#errorWithLibrary(
           `Message log time ${record.logTime} did not match message index entry (${logTime} at offset ${offset} in chunk at offset ${cursor.chunkIndex.chunkStartOffset})`,
         );
+      }
+      if (!this.#hasAllChannels && !this.#hasChannelAndSchema(record.channelId)) {
+        // The channel or schema is not in the summary section or in a chunk read so far.
+        await this.#loadDataSectionChannels(scanOptions);
       }
       yield record;
 
@@ -609,6 +636,99 @@ export class McapIndexedReader<TReadOptions = unknown> {
     }
   }
 
+  #hasChannelAndSchema(channelId: number): boolean {
+    const channel = this.#channelsById.get(channelId);
+    return (
+      channel != undefined && (channel.schemaId === 0 || this.#schemasById.has(channel.schemaId))
+    );
+  }
+
+  #summaryLacksChannels(): boolean {
+    for (const chunkIndex of this.chunkIndexes) {
+      for (const channelId of chunkIndex.messageIndexOffsets.keys()) {
+        if (!this.#hasChannelAndSchema(channelId)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Reads the schemas and channels in the data section, for a file whose summary section does not
+   * repeat all of them. This reads every chunk, and happens at most once unless it fails.
+   */
+  async #loadDataSectionChannels(options: {
+    validateCrcs: boolean;
+    readOptions?: TReadOptions;
+  }): Promise<void> {
+    this.#dataSectionChannels ??= this.#readDataSectionChannels(options);
+    try {
+      await this.#dataSectionChannels;
+    } catch (err) {
+      this.#dataSectionChannels = undefined;
+      throw err;
+    }
+    this.#hasAllChannels = true;
+  }
+
+  async #readDataSectionChannels({
+    validateCrcs,
+    readOptions,
+  }: {
+    validateCrcs: boolean;
+    readOptions?: TReadOptions;
+  }): Promise<void> {
+    const prefixLength = /* opcode */ 1n + /* record length */ 8n;
+    const reader = new McapByteReader(new DataView(new ArrayBuffer(0)));
+    let offset = BigInt(MCAP_MAGIC.length);
+    while (offset + prefixLength <= this.dataEndOffset) {
+      const prefix = await this.#readable.read(offset, prefixLength, readOptions);
+      const prefixView = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+      const opcode: Opcode = prefixView.getUint8(0);
+      const recordLength = prefixLength + prefixView.getBigUint64(1, true);
+      if (offset + recordLength > this.dataEndOffset) {
+        throw this.#errorWithLibrary(
+          `Record at offset ${offset} with length ${recordLength} extends past the data section`,
+        );
+      }
+      if (opcode === Opcode.SCHEMA || opcode === Opcode.CHANNEL || opcode === Opcode.CHUNK) {
+        const data = await this.#readable.read(offset, recordLength, readOptions);
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        if (opcode === Opcode.CHUNK) {
+          reader.reset(view);
+          const chunk = parseRecord(reader, validateCrcs);
+          if (chunk?.type !== "Chunk") {
+            throw this.#errorWithLibrary(`Unable to parse chunk record at offset ${offset}`);
+          }
+          this.#addSchemasAndChannels(reader, this.#decompressChunk(chunk, { validateCrcs }));
+        } else {
+          this.#addSchemasAndChannels(reader, view);
+        }
+      }
+      offset += recordLength;
+    }
+  }
+
+  /** Adds the Schema and Channel records in `view` to `schemasById` and `channelsById`. */
+  #addSchemasAndChannels(reader: McapByteReader, view: DataView): void {
+    const prefixLength = /* opcode */ 1 + /* record length */ 8;
+    for (let offset = 0; offset + prefixLength <= view.byteLength; ) {
+      const opcode: Opcode = view.getUint8(offset);
+      const recordLength = prefixLength + Number(view.getBigUint64(offset + 1, true));
+      if (opcode === Opcode.SCHEMA || opcode === Opcode.CHANNEL) {
+        reader.reset(view, offset);
+        const record = parseRecord(reader, true);
+        if (record?.type === "Schema" && !this.#schemasById.has(record.id)) {
+          this.#schemasById.set(record.id, record);
+        } else if (record?.type === "Channel" && !this.#channelsById.has(record.id)) {
+          this.#channelsById.set(record.id, record);
+        }
+      }
+      offset += recordLength;
+    }
+  }
+
   async #loadChunkData(
     chunkIndex: TypedMcapRecords["ChunkIndex"],
     options?: { validateCrcs: boolean; readOptions?: TReadOptions },
@@ -630,7 +750,14 @@ export class McapIndexedReader<TReadOptions = unknown> {
       );
     }
 
-    const chunk = chunkRecord;
+    return this.#decompressChunk(chunkRecord, { validateCrcs: options?.validateCrcs !== false });
+  }
+
+  /** Returns the records in a chunk, decompressed. */
+  #decompressChunk(
+    chunk: TypedMcapRecords["Chunk"],
+    { validateCrcs }: { validateCrcs: boolean },
+  ): DataView {
     let buffer = chunk.records;
     if (chunk.compression !== "" && buffer.byteLength > 0) {
       const decompress = this.#decompressHandlers?.[chunk.compression];
@@ -639,7 +766,7 @@ export class McapIndexedReader<TReadOptions = unknown> {
       }
       buffer = decompress(buffer, chunk.uncompressedSize);
     }
-    if (chunk.uncompressedCrc !== 0 && options?.validateCrcs !== false) {
+    if (chunk.uncompressedCrc !== 0 && validateCrcs) {
       const chunkCrc = crc32(buffer);
       if (chunkCrc !== chunk.uncompressedCrc) {
         throw this.#errorWithLibrary(

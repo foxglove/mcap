@@ -1531,6 +1531,86 @@ describe("McapIndexedReader", () => {
     await expect(collect(reader.readMessages())).resolves.toEqual([message1, message2]);
   });
 
+  it.each([
+    { name: "schemas and channels", repeatChannels: false },
+    { name: "schemas", repeatChannels: true },
+  ])("reads a file whose summary does not repeat $name", async ({ repeatChannels }) => {
+    const schema: TypedMcapRecords["Schema"] = {
+      type: "Schema",
+      id: 1,
+      name: "s",
+      encoding: "jsonschema",
+      data: new Uint8Array([1, 2, 3]),
+    };
+    const channels: TypedMcapRecords["Channel"][] = ["a", "b"].map((topic, i) => ({
+      type: "Channel",
+      id: i + 1,
+      schemaId: schema.id,
+      topic,
+      messageEncoding: "json",
+      metadata: new Map(),
+    }));
+    const makeMessage = (channelId: number, logTime: bigint): TypedMcapRecords["Message"] => ({
+      type: "Message",
+      channelId,
+      sequence: 0,
+      logTime,
+      publishTime: 0n,
+      data: new Uint8Array(),
+    });
+
+    const builder = new McapRecordBuilder();
+    builder.writeMagic();
+    builder.writeHeader({ profile: "", library: "" });
+    // The schema and one channel are outside any chunk, the other channel is in the first chunk,
+    // and the second chunk holds neither.
+    builder.writeSchema(schema);
+    builder.writeChannel(channels[0]!);
+    const chunk1 = new ChunkBuilder({ useMessageIndex: true });
+    chunk1.addChannel(channels[1]!);
+    chunk1.addMessage(makeMessage(1, 0n));
+    chunk1.addMessage(makeMessage(2, 1n));
+    const chunk2 = new ChunkBuilder({ useMessageIndex: true });
+    chunk2.addMessage(makeMessage(1, 2n));
+    chunk2.addMessage(makeMessage(2, 3n));
+    const chunkIndexes = [
+      writeChunkWithMessageIndexes(builder, chunk1),
+      writeChunkWithMessageIndexes(builder, chunk2),
+    ];
+    builder.writeDataEnd({ dataSectionCrc: 0 });
+
+    const summaryStart = BigInt(builder.length);
+    if (repeatChannels) {
+      for (const channel of channels) {
+        builder.writeChannel(channel);
+      }
+    }
+    for (const index of chunkIndexes) {
+      builder.writeChunkIndex(index);
+    }
+    builder.writeFooter({ summaryStart, summaryOffsetStart: 0n, summaryCrc: 0 });
+    builder.writeMagic();
+
+    // Each query starts from a reader that has only read the summary section.
+    const logTimes = async (args: Parameters<McapIndexedReader["readMessages"]>[0]) => {
+      const reader = await McapIndexedReader.Initialize({ readable: makeReadable(builder.buffer) });
+      expect(reader.schemasById.size).toBe(0);
+      expect(reader.channelsById.size).toBe(repeatChannels ? 2 : 0);
+      const result: bigint[] = [];
+      for await (const message of reader.readMessages(args)) {
+        // The channel and schema of a message are known by the time it is yielded.
+        const channel = reader.channelsById.get(message.channelId);
+        expect(channel).toEqual(channels[message.channelId - 1]);
+        expect(reader.schemasById.get(channel!.schemaId)).toEqual(schema);
+        result.push(message.logTime);
+      }
+      return result;
+    };
+    await expect(logTimes({ topics: ["b"], startingAt: 2n })).resolves.toEqual([3n]);
+    await expect(logTimes({})).resolves.toEqual([0n, 1n, 2n, 3n]);
+    await expect(logTimes({ reverse: true })).resolves.toEqual([3n, 2n, 1n, 0n]);
+  });
+
   it("passes readOptions to readable.read()", async () => {
     const channel: TypedMcapRecord = {
       type: "Channel",
