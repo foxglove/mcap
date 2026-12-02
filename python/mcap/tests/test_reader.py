@@ -820,4 +820,4 @@ def test_seeking_reader_takes_schemas_and_channels_from_chunks_it_reads():
     messages = list(reader.iter_messages())
     assert [(s and s.name, c.topic) for s, c, _ in messages] == [("s", "/a")] * 3
     # Every chunk was read in file order, so there was no need to scan the data section.
-    assert not reader._data_section_channels_loaded  # pyright: ignore[reportPrivateUsage]
+    assert not reader._data_section_channels_loaded
