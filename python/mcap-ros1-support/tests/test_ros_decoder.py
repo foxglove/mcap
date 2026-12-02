@@ -76,3 +76,31 @@ def test_ros_decoder_rejects_invalid_type_names(name: str, data: str):
     )
     with pytest.raises(McapROS1DecodeError, match="invalid ROS 1 message type name"):
         list(reader.iter_decoded_messages())
+
+
+def test_ros_decoder_accepts_keyword_constant_names():
+    reader = make_reader(
+        _single_message_mcap("test_msgs/Good", "int32 class=1\nint32 value"),
+        decoder_factories=[DecoderFactory()],
+    )
+    messages = [msg for _, _, _, msg in reader.iter_decoded_messages()]
+    assert [msg.value for msg in messages] == [42]
+    assert messages[0].class_ == 1
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "int32 a;b=1\nint32 value",
+        "string a;b=xy\nint32 value",
+        "string a,b=xy\nint32 value",
+        f"int32 value\n{SEPARATOR}\nMSG: dep_msgs/Dep\nint32 a;b=1",
+    ],
+)
+def test_ros_decoder_rejects_invalid_constant_names(data: str):
+    reader = make_reader(
+        _single_message_mcap("test_msgs/Good", data),
+        decoder_factories=[DecoderFactory()],
+    )
+    with pytest.raises(McapROS1DecodeError, match="invalid ROS 1 constant name"):
+        list(reader.iter_decoded_messages())

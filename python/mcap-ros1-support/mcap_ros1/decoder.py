@@ -35,17 +35,43 @@ def _check_type_name(type_name: str) -> None:
         raise McapROS1DecodeError(f"invalid ROS 1 message type name: {type_name!r}")
 
 
-def _check_type_names(core_type: str, msg_cat: str) -> None:
-    """Check the schema name and every ``MSG:`` dependency name that genpy will generate code for.
+def _check_constant_names(msg_text: str) -> None:
+    """Raise unless every constant in one message definition is named by an identifier.
 
-    The parsing matches ``genpy.dynamic.generate_dynamic()``.
+    genpy writes each constant into the generated class body as ``name = value``, so a name that
+    is not an identifier would be run as code. The parsing matches ``genmsg``'s
+    ``load_msg_from_string()``.
+    """
+    for orig_line in msg_text.split("\n"):
+        clean_line = orig_line.split("#")[0].strip()
+        if "=" not in clean_line:
+            continue
+        tokens = [token for token in clean_line.split(" ") if token]
+        if tokens[0] == "string":
+            name = orig_line[orig_line.find(" ") + 1 : orig_line.find("=")]
+        else:
+            name = " ".join(tokens[1:]).split("=")[0]
+        if not name.strip().isidentifier():
+            raise McapROS1DecodeError(f"invalid ROS 1 constant name: {name.strip()!r}")
+
+
+def _check_schema_names(core_type: str, msg_cat: str) -> None:
+    """Check the names that genpy will format into the source it generates for a schema.
+
+    These are the schema name, every ``MSG:`` dependency name, and the name of every constant
+    in the core and dependency definitions. The parsing matches
+    ``genpy.dynamic.generate_dynamic()``.
     """
     _check_type_name(core_type)
     msg_cat = msg_cat.replace("roslib/Header", "std_msgs/Header")
-    for dep_msg in msg_cat.split("\n" + "=" * 80 + "\n")[1:]:
-        msg_line = dep_msg[: dep_msg.find("\n")]
+    core_msg, *dep_msgs = msg_cat.split("\n" + "=" * 80 + "\n")
+    _check_constant_names(core_msg)
+    for dep_msg in dep_msgs:
+        line_end = dep_msg.find("\n")
+        msg_line = dep_msg[:line_end]
         if msg_line.startswith("MSG: "):
             _check_type_name(msg_line[5:].strip())
+        _check_constant_names(dep_msg[line_end + 1 :])
 
 
 class DecoderFactory(McapDecoderFactory):
@@ -68,7 +94,7 @@ class DecoderFactory(McapDecoderFactory):
         generated_type = self._types.get(schema.id)
         if generated_type is None:
             msg_cat = schema.data.decode()
-            _check_type_names(schema.name, msg_cat)
+            _check_schema_names(schema.name, msg_cat)
             type_dict: Dict[str, Type[Any]] = dynamic.generate_dynamic(  # type: ignore
                 schema.name, msg_cat
             )
