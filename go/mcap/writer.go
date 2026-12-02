@@ -442,7 +442,8 @@ func (w *Writer) WriteDataEnd(e *DataEnd) error {
 
 // WriteChunkWithIndexes writes a chunk record with the associated message indexes to the output.
 // The chunk's message time range is folded into the statistics, so chunks copied from another
-// file without decompressing them keep their range.
+// file without decompressing them keep their range. A chunk without messages has a range of 0..0
+// in its header and is counted as messages at time 0.
 func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex) error {
 	if c.UncompressedSize == 0 {
 		return nil
