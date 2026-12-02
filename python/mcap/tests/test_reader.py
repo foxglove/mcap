@@ -758,3 +758,29 @@ def test_seeking_reader_orders_overlapping_chunks():
     assert read(reverse=True) == forward[::-1]
     file_order = [b"0:1", b"0:5", b"1:3", b"1:7", b"2:5", b"2:2"]
     assert read(log_time_order=False) == file_order
+
+
+@pytest.mark.parametrize("topics", [None, ["/a"]])
+def test_seeking_reader_without_repeated_schemas_and_channels(
+    topics: Optional[List[str]],
+):
+    output = BytesIO()
+    writer = Writer(output, chunk_size=1, repeat_schemas=False, repeat_channels=False)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    channel_id = writer.register_channel(
+        topic="/a", message_encoding="json", schema_id=schema_id
+    )
+    # One chunk per message, so only the first chunk holds the schema and channel.
+    for log_time in range(3):
+        writer.add_message(channel_id, log_time=log_time, data=b"{}", publish_time=0)
+    writer.finish()
+
+    reader = SeekingReader(BytesIO(output.getvalue()))
+    summary = reader.get_summary()
+    assert summary is not None and len(summary.chunk_indexes) == 3
+    assert summary.channels == {}
+    messages = list(reader.iter_messages(topics=topics, starting_at=1))
+    assert [m.log_time for _, _, m in messages] == [1, 2]
+    assert all(s is not None and s.name == "s" for s, _, _ in messages)
+    assert all(c.topic == "/a" for _, c, _ in messages)
