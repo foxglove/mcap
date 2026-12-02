@@ -927,6 +927,8 @@ func TestStatisticsTimeRangeOfCopiedChunks(t *testing.T) {
 		{"later start first", [][2]uint64{{7, 12}, {20, 30}}, 7, 30, false},
 		{"earlier start second", [][2]uint64{{20, 30}, {7, 12}}, 7, 30, false},
 		{"schema and channel in the final flush", [][2]uint64{{7, 12}, {20, 30}}, 7, 30, true},
+		{"first chunk starts at zero", [][2]uint64{{0, 5}, {10, 20}}, 0, 20, false},
+		{"zero start in the second chunk", [][2]uint64{{10, 20}, {0, 5}}, 0, 20, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -942,6 +944,56 @@ func TestStatisticsTimeRangeOfCopiedChunks(t *testing.T) {
 			}
 			for _, r := range c.chunks {
 				require.NoError(t, w.WriteChunkWithIndexes(chunk(r[0], r[1]), nil))
+			}
+			require.NoError(t, w.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			info, err := reader.Info()
+			require.NoError(t, err)
+			assert.Equal(t, c.start, info.Statistics.MessageStartTime)
+			assert.Equal(t, c.end, info.Statistics.MessageEndTime)
+		})
+	}
+}
+
+func TestStatisticsTimeRangeOfCopiedChunkThenMessages(t *testing.T) {
+	cases := []struct {
+		name       string
+		chunkStart uint64
+		chunkEnd   uint64
+		logTimes   []uint64
+		start, end uint64
+	}{
+		{"message after the copied range", 7, 12, []uint64{20}, 7, 20},
+		{"message before the copied range", 7, 12, []uint64{3}, 3, 12},
+		{"copied range starts at zero", 0, 5, []uint64{10}, 0, 10},
+		{"several messages", 7, 12, []uint64{9, 30, 8}, 7, 30},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			w, err := NewWriter(buf, &WriterOptions{Chunked: true, OverrideLibrary: true})
+			require.NoError(t, err)
+			require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+			require.NoError(t, w.WriteSchema(&Schema{ID: 1, Name: "s", Encoding: "jsonschema", Data: []byte("{}")}))
+			require.NoError(t, w.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/a", MessageEncoding: "json"}))
+			body := make([]byte, 0, 24)
+			body = append(body, 1, 0, 0, 0, 0, 0)
+			body = binary.LittleEndian.AppendUint64(body, c.chunkStart)
+			body = binary.LittleEndian.AppendUint64(body, c.chunkStart)
+			body = append(body, 'x')
+			records := []byte{byte(OpMessage)}
+			records = binary.LittleEndian.AppendUint64(records, uint64(len(body)))
+			records = append(records, body...)
+			require.NoError(t, w.WriteChunkWithIndexes(&Chunk{
+				MessageStartTime: c.chunkStart,
+				MessageEndTime:   c.chunkEnd,
+				UncompressedSize: uint64(len(records)),
+				Records:          records,
+			}, nil))
+			for _, logTime := range c.logTimes {
+				require.NoError(t, w.WriteMessage(&Message{ChannelID: 1, LogTime: logTime, PublishTime: logTime, Data: []byte("x")}))
 			}
 			require.NoError(t, w.Close())
 

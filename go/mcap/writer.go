@@ -40,6 +40,10 @@ type Writer struct {
 	currentChunkEndTime      uint64
 	currentChunkMessageCount uint64
 
+	// hasMessageTimeRange is set once the statistics' message time range holds a range, from a written message
+	// or a copied chunk. A start time of zero is a valid time, so the time itself cannot say whether it is set.
+	hasMessageTimeRange bool
+
 	opts *WriterOptions
 
 	closed bool
@@ -236,12 +240,7 @@ func (w *Writer) WriteMessage(m *Message) error {
 			return err
 		}
 	}
-	if m.LogTime > w.Statistics.MessageEndTime {
-		w.Statistics.MessageEndTime = m.LogTime
-	}
-	if m.LogTime < w.Statistics.MessageStartTime || w.Statistics.MessageCount <= 1 {
-		w.Statistics.MessageStartTime = m.LogTime
-	}
+	w.extendMessageTimeRange(m.LogTime, m.LogTime)
 	return nil
 }
 
@@ -451,13 +450,19 @@ func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex)
 	if err := w.writeChunkWithIndexes(c, messageIndexes); err != nil {
 		return err
 	}
-	if w.Statistics.MessageStartTime == 0 || c.MessageStartTime < w.Statistics.MessageStartTime {
-		w.Statistics.MessageStartTime = c.MessageStartTime
-	}
-	if c.MessageEndTime > w.Statistics.MessageEndTime {
-		w.Statistics.MessageEndTime = c.MessageEndTime
-	}
+	w.extendMessageTimeRange(c.MessageStartTime, c.MessageEndTime)
 	return nil
+}
+
+// extendMessageTimeRange widens the statistics' message time range to include [start, end].
+func (w *Writer) extendMessageTimeRange(start, end uint64) {
+	if !w.hasMessageTimeRange || start < w.Statistics.MessageStartTime {
+		w.Statistics.MessageStartTime = start
+	}
+	if !w.hasMessageTimeRange || end > w.Statistics.MessageEndTime {
+		w.Statistics.MessageEndTime = end
+	}
+	w.hasMessageTimeRange = true
 }
 
 // writeChunkWithIndexes writes the chunk and its indexes and counts the chunk in the statistics.
