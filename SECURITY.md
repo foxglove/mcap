@@ -32,12 +32,12 @@ Each library and the CLI are versioned and released independently. Security fixe
 
 ## Scope
 
-MCAP files are frequently read from sources the reader does not control. A reader is expected to handle any file, however malformed, without corrupting memory or running code from it.
+MCAP files are frequently read from sources the reader does not control. A reader is expected to handle any file, however malformed, without corrupting memory or executing any of the file's contents as code.
 
 We treat these as vulnerabilities:
 
 - Memory unsafety when reading a file, such as out-of-bounds reads or writes and use after free.
-- Execution of code or commands taken from the contents of a file.
+- Arbitrary code execution: a reader executing any part of a file's contents as code or commands. Schemas and other file contents are data. A reader may use them to decide how to decode messages, but nothing in a file should be able to run as code.
 - The CLI reading or writing files other than the ones it was asked to operate on.
 
 We treat these as ordinary bugs. Please report them in a [public issue](https://github.com/foxglove/mcap/issues):
