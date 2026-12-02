@@ -14,6 +14,7 @@ from mcap.decoder import DecoderFactory
 from mcap.exceptions import (
     DecoderNotFoundError,
     InvalidMagic,
+    McapError,
     RecordLengthLimitExceeded,
 )
 from mcap.reader import McapReader, NonSeekingReader, SeekingReader, make_reader
@@ -761,11 +762,15 @@ def test_seeking_reader_orders_overlapping_chunks():
 
 
 @pytest.mark.parametrize("topics", [None, ["/a"]])
+@pytest.mark.parametrize("repeat_channels", [False, True])
 def test_seeking_reader_without_repeated_schemas_and_channels(
+    repeat_channels: bool,
     topics: Optional[List[str]],
 ):
     output = BytesIO()
-    writer = Writer(output, chunk_size=1, repeat_schemas=False, repeat_channels=False)
+    writer = Writer(
+        output, chunk_size=1, repeat_schemas=False, repeat_channels=repeat_channels
+    )
     writer.start()
     schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
     channel_id = writer.register_channel(
@@ -779,11 +784,24 @@ def test_seeking_reader_without_repeated_schemas_and_channels(
     reader = SeekingReader(BytesIO(output.getvalue()))
     summary = reader.get_summary()
     assert summary is not None and len(summary.chunk_indexes) == 3
-    assert summary.channels == {}
+    assert summary.schemas == {}
+    assert len(summary.channels) == (1 if repeat_channels else 0)
     messages = list(reader.iter_messages(topics=topics, starting_at=1))
     assert [m.log_time for _, _, m in messages] == [1, 2]
     assert all(s is not None and s.name == "s" for s, _, _ in messages)
     assert all(c.topic == "/a" for _, c, _ in messages)
+
+
+def test_seeking_reader_reports_message_on_unknown_channel():
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    writer.add_message(channel_id=7, log_time=0, data=b"{}", publish_time=0)
+    writer.finish()
+
+    reader = SeekingReader(BytesIO(output.getvalue()))
+    with pytest.raises(McapError, match="no channel record found with id 7"):
+        list(reader.iter_messages())
 
 
 def test_seeking_reader_takes_schemas_and_channels_from_chunks_it_reads():
