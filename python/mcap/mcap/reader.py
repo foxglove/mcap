@@ -473,6 +473,13 @@ class SeekingReader(McapReader):
         append = out.append
         for index, record in enumerate(records):
             if not isinstance(record, Message):
+                # Keep the chunk's own schemas and channels, so that a file whose summary
+                # does not repeat them only needs _load_data_section_channels() for a
+                # record in a chunk that has not been read.
+                if isinstance(record, Channel):
+                    self._channels.setdefault(record.id, record)
+                elif isinstance(record, Schema):
+                    self._schemas.setdefault(record.id, record)
                 continue
             log_time = record.log_time
             if starting_at is not None and log_time < starting_at:

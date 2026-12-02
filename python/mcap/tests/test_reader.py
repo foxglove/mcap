@@ -784,3 +784,22 @@ def test_seeking_reader_without_repeated_schemas_and_channels(
     assert [m.log_time for _, _, m in messages] == [1, 2]
     assert all(s is not None and s.name == "s" for s, _, _ in messages)
     assert all(c.topic == "/a" for _, c, _ in messages)
+
+
+def test_seeking_reader_takes_schemas_and_channels_from_chunks_it_reads():
+    output = BytesIO()
+    writer = Writer(output, chunk_size=1, repeat_schemas=False, repeat_channels=False)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    channel_id = writer.register_channel(
+        topic="/a", message_encoding="json", schema_id=schema_id
+    )
+    for log_time in range(3):
+        writer.add_message(channel_id, log_time=log_time, data=b"{}", publish_time=0)
+    writer.finish()
+
+    reader = SeekingReader(BytesIO(output.getvalue()))
+    messages = list(reader.iter_messages())
+    assert [(s and s.name, c.topic) for s, c, _ in messages] == [("s", "/a")] * 3
+    # Every chunk was read in file order, so there was no need to scan the data section.
+    assert not reader._data_section_channels_loaded  # pyright: ignore[reportPrivateUsage]
