@@ -63,7 +63,6 @@ def _check_schema_names(core_type: str, msg_cat: str) -> None:
     ``genpy.dynamic.generate_dynamic()``.
     """
     _check_type_name(core_type)
-    msg_cat = msg_cat.replace("roslib/Header", "std_msgs/Header")
     core_msg, *dep_msgs = msg_cat.split("\n" + "=" * 80 + "\n")
     _check_constant_names(core_msg)
     for dep_msg in dep_msgs:
