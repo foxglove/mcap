@@ -993,7 +993,12 @@ func TestStatisticsTimeRangeOfCopiedChunkThenMessages(t *testing.T) {
 				Records:          records,
 			}, nil))
 			for _, logTime := range c.logTimes {
-				require.NoError(t, w.WriteMessage(&Message{ChannelID: 1, LogTime: logTime, PublishTime: logTime, Data: []byte("x")}))
+				require.NoError(t, w.WriteMessage(&Message{
+					ChannelID:   1,
+					LogTime:     logTime,
+					PublishTime: logTime,
+					Data:        []byte("x"),
+				}))
 			}
 			require.NoError(t, w.Close())
 
