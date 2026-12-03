@@ -15,6 +15,29 @@ bool CompareChunkIndexes(const ChunkIndex& a, const ChunkIndex& b) {
   return a.chunkStartOffset < b.chunkStartOffset;
 }
 
+namespace internal {
+
+// Decompressed chunk buffers are sized from bytes that exist, never from the uncompressed size a
+// chunk declares: a few-byte chunk can declare any size up to 2^64 - 1.
+
+// The size to give a decompression buffer before any output has been produced: the larger of the
+// compressed size and the memory the buffer already holds, capped at the declared size.
+inline size_t InitialDecompressedSize(const ByteArray& output, uint64_t compressedSize,
+                                      uint64_t uncompressedSize) {
+  const uint64_t backed = std::max(uint64_t(output.capacity()), compressedSize);
+  return size_t(std::min(uncompressedSize, backed));
+}
+
+// The size to give a decompression buffer that is full of decompressed bytes: about double,
+// capped at the declared size. Returns the current size when the buffer cannot grow.
+inline size_t GrownDecompressedSize(const ByteArray& output, uint64_t uncompressedSize) {
+  const uint64_t limit = std::min(uncompressedSize, uint64_t(output.max_size()));
+  const uint64_t size = output.size();
+  return size_t(std::max(size, std::min(limit, size * 2 + 64)));
+}
+
+}  // namespace internal
+
 // BufferReader ////////////////////////////////////////////////////////////////
 
 void BufferReader::reset(const std::byte* data, uint64_t size, uint64_t uncompressedSize) {
@@ -202,15 +225,45 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
     return status_;
   }
   auto result = Status();
-  // Allocate space for the uncompressed data
-  output->resize(uncompressedSize);
+  output->resize(internal::InitialDecompressedSize(*output, compressedSize, uncompressedSize));
 
-  size_t dstSize = uncompressedSize;
-  size_t srcSize = compressedSize;
+  // Bytes produced and consumed so far
+  size_t dstSize = 0;
+  size_t srcSize = 0;
+  size_t status = 0;
+  bool tooLarge = false;
   LZ4F_resetDecompressionContext((LZ4F_dctx*)decompressionContext_);
-  const auto status = LZ4F_decompress((LZ4F_dctx*)decompressionContext_, output->data(), &dstSize,
-                                      data, &srcSize, nullptr);
-  if (status != 0) {
+  while (true) {
+    size_t dstStep = output->size() - dstSize;
+    size_t srcStep = size_t(compressedSize) - srcSize;
+    status = LZ4F_decompress((LZ4F_dctx*)decompressionContext_, output->data() + dstSize, &dstStep,
+                             data + srcSize, &srcStep, nullptr);
+    dstSize += dstStep;
+    srcSize += srcStep;
+    if (status == 0 || LZ4F_isError(status)) {
+      break;
+    }
+    const size_t grown = dstSize == output->size()
+                           ? internal::GrownDecompressedSize(*output, uncompressedSize)
+                           : output->size();
+    if (grown != output->size()) {
+      output->resize(grown);
+    } else if (dstStep == 0 && srcStep == 0) {
+      // The frame is unfinished and nothing moved. A frame ends with an end mark, so input that
+      // is used up ends before the frame does; otherwise the frame needs more output than the
+      // declared size allows.
+      tooLarge = dstSize == output->size() && srcSize < compressedSize;
+      break;
+    }
+  }
+
+  if (tooLarge) {
+    const auto msg =
+      internal::StrCat("lz4 decompression of ", compressedSize, " bytes into ", uncompressedSize,
+                       " output bytes did not finish within that size");
+    result = Status{StatusCode::DecompressionSizeMismatch, msg};
+    output->clear();
+  } else if (status != 0) {
     if (LZ4F_isError(status)) {
       const auto msg = internal::StrCat("lz4 decompression of ", compressedSize, " bytes into ",
                                         uncompressedSize, " output bytes failed with error ",
@@ -236,6 +289,8 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
                        " output bytes only produced ", dstSize, " bytes");
     result = Status{StatusCode::DecompressionSizeMismatch, msg};
     output->clear();
+  } else {
+    output->resize(dstSize);
   }
   return result;
 }
@@ -244,8 +299,12 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
 // ZStdReader //////////////////////////////////////////////////////////////////
 
 #ifndef MCAP_COMPRESSION_NO_ZSTD
+ZStdReader::~ZStdReader() {
+  ZSTD_freeDCtx((ZSTD_DCtx*)decompressionContext_);
+}
+
 void ZStdReader::reset(const std::byte* data, uint64_t size, uint64_t uncompressedSize) {
-  status_ = DecompressAll(data, size, uncompressedSize, &uncompressedData_);
+  status_ = decompressAll(data, size, uncompressedSize, &uncompressedData_);
 }
 
 uint64_t ZStdReader::read(std::byte** output, uint64_t offset, uint64_t size) {
@@ -268,25 +327,124 @@ Status ZStdReader::status() const {
 
 Status ZStdReader::DecompressAll(const std::byte* data, uint64_t compressedSize,
                                  uint64_t uncompressedSize, ByteArray* output) {
+  ZSTD_DCtx* context = ZSTD_createDCtx();
+  const auto result = decompressWith(context, data, compressedSize, uncompressedSize, output);
+  ZSTD_freeDCtx(context);
+  return result;
+}
+
+Status ZStdReader::decompressAll(const std::byte* data, uint64_t compressedSize,
+                                 uint64_t uncompressedSize, ByteArray* output) {
+  if (!decompressionContext_) {
+    decompressionContext_ = ZSTD_createDCtx();
+  }
+  return decompressWith(decompressionContext_, data, compressedSize, uncompressedSize, output);
+}
+
+Status ZStdReader::decompressWith(void* contextPtr, const std::byte* data,
+                                  uint64_t compressedSize, uint64_t uncompressedSize,
+                                  ByteArray* output) {
   auto result = Status();
 
-  // Allocate space for the decompressed data
-  output->resize(uncompressedSize);
+  auto* context = (ZSTD_DCtx*)contextPtr;
+  if (!context) {
+    output->clear();
+    return Status{StatusCode::DecompressionFailed, "failed to create zstd decompression context"};
+  }
+  // Discard any frame a previous call left unfinished.
+  ZSTD_DCtx_reset(context, ZSTD_reset_session_only);
+  // A streaming context refuses frames whose window exceeds a default limit; accept every window
+  // the format allows. zstd reports a window it cannot allocate as an error.
+  const auto windowLogBounds = ZSTD_dParam_getBounds(ZSTD_d_windowLogMax);
+  if (!ZSTD_isError(windowLogBounds.error)) {
+    ZSTD_DCtx_setParameter(context, ZSTD_d_windowLogMax, windowLogBounds.upperBound);
+  }
 
-  const auto status = ZSTD_decompress(output->data(), uncompressedSize, data, compressedSize);
-  if (status != uncompressedSize) {
-    if (ZSTD_isError(status)) {
+  output->resize(internal::InitialDecompressedSize(*output, compressedSize, uncompressedSize));
+  if (output->size() == uncompressedSize) {
+    // The buffer already spans the declared size, so decompress in a single call.
+    const auto produced =
+      ZSTD_decompressDCtx(context, output->data(), output->size(), data, size_t(compressedSize));
+    if (produced == uncompressedSize) {
+      return result;
+    }
+    if (!ZSTD_isError(produced)) {
       const auto msg =
         internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
-                         " output bytes failed with error ", ZSTD_getErrorName(status));
-      result = Status{StatusCode::DecompressionFailed, msg};
+                         " output bytes only produced ", produced, " bytes");
+      result = Status{StatusCode::DecompressionSizeMismatch, msg};
+    } else if (ZSTD_getErrorCode(produced) == ZSTD_error_dstSize_tooSmall) {
+      const auto msg =
+        internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
+                         " output bytes did not finish within that size");
+      result = Status{StatusCode::DecompressionSizeMismatch, msg};
     } else {
       const auto msg =
         internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
-                         " output bytes only produced ", status, " bytes");
-      result = Status{StatusCode::DecompressionSizeMismatch, msg};
+                         " output bytes failed with error ", ZSTD_getErrorName(produced));
+      result = Status{StatusCode::DecompressionFailed, msg};
     }
     output->clear();
+    return result;
+  }
+
+  ZSTD_inBuffer in = {data, size_t(compressedSize), 0};
+  ZSTD_outBuffer out = {output->data(), output->size(), 0};
+  // Nonzero while a frame is partly decoded
+  size_t status = 0;
+  bool tooLarge = false;
+  while (in.pos < in.size || status != 0) {
+    const size_t inPos = in.pos;
+    const size_t outPos = out.pos;
+    status = ZSTD_decompressStream(context, &out, &in);
+    if (ZSTD_isError(status)) {
+      break;
+    }
+    if (status == 0) {
+      // End of a frame; any remaining input is another frame.
+      continue;
+    }
+    const size_t grown = out.pos == out.size
+                           ? internal::GrownDecompressedSize(*output, uncompressedSize)
+                           : out.size;
+    if (grown != out.size) {
+      output->resize(grown);
+      out.dst = output->data();
+      out.size = grown;
+    } else if (in.pos == inPos && out.pos == outPos) {
+      // The frame is unfinished and nothing moved: it needs more output than the declared size
+      // allows, or the input ends before the frame does.
+      tooLarge = out.pos == out.size;
+      break;
+    }
+  }
+
+  if (tooLarge) {
+    const auto msg =
+      internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
+                       " output bytes did not finish within that size");
+    result = Status{StatusCode::DecompressionSizeMismatch, msg};
+    output->clear();
+  } else if (ZSTD_isError(status)) {
+    const auto msg =
+      internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
+                       " output bytes failed with error ", ZSTD_getErrorName(status));
+    result = Status{StatusCode::DecompressionFailed, msg};
+    output->clear();
+  } else if (status != 0) {
+    const auto msg =
+      internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
+                       " output bytes failed: the input ends before the frame does");
+    result = Status{StatusCode::DecompressionFailed, msg};
+    output->clear();
+  } else if (out.pos != uncompressedSize) {
+    const auto msg =
+      internal::StrCat("zstd decompression of ", compressedSize, " bytes into ", uncompressedSize,
+                       " output bytes only produced ", out.pos, " bytes");
+    result = Status{StatusCode::DecompressionSizeMismatch, msg};
+    output->clear();
+  } else {
+    output->resize(out.pos);
   }
   return result;
 }
@@ -2079,7 +2237,7 @@ void IndexedMessageReader::decompressChunk(const Chunk& chunk,
 #endif
 #ifndef MCAP_COMPRESSION_NO_ZSTD
   else if (*compression == Compression::Zstd) {
-    status_ = ZStdReader::DecompressAll(chunk.records, chunk.compressedSize, chunk.uncompressedSize,
+    status_ = zstdReader_.decompressAll(chunk.records, chunk.compressedSize, chunk.uncompressedSize,
                                         &slot.decompressedChunk);
   }
 #endif
