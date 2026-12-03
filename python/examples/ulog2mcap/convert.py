@@ -153,10 +153,16 @@ def _set_proto_field_from_ulog(
         if prim is not None:
             if array_length > 0:
                 if type_str == "char":
-                    s = ""
+                    # A char array holds a C string: the text ends at the first NUL.
+                    # pyulog exposes each char as an int8, so the bytes of non-ASCII
+                    # UTF-8 arrive negative and need the mask.
+                    raw = bytearray()
                     for i in range(array_length):
-                        s += chr(data.data[f"{key}[{i}]"][idx])
-                    setattr(msg, name, s)
+                        byte = int(data.data[f"{key}[{i}]"][idx]) & 0xFF
+                        if byte == 0:
+                            break
+                        raw.append(byte)
+                    setattr(msg, name, raw.decode("utf-8", errors="replace"))
                 else:
                     arr = getattr(msg, name)
                     for i in range(array_length):
