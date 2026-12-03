@@ -45,7 +45,7 @@ Next, download Foxglove as a [desktop app](https://foxglove.dev/download), or na
 
 **For remote MCAP files**, select "Open file from URL" when you first load the Foxglove app, and specify the URL to your remote MCAP file. Open the connection to start playing back your data.
 
-Add and configure different [panels](https://docs.foxglove.dev/docs/visualization/panels/introduction/) to your [layout](https://docs.foxglove.dev/docs/visualization/layouts/) to visualize different aspects of your data.
+Add and configure different [panels](https://foxglove.dev/docs/visualization/panels) to your [layout](https://foxglove.dev/docs/visualization/layouts) to visualize different aspects of your data.
 
 ## Store MCAP
 
