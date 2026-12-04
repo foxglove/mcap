@@ -1,10 +1,13 @@
 import struct
+from io import BytesIO
 
 import pytest
 from mcap_ros2.decoder import DecoderFactory
+from mcap_ros2.writer import Writer
 
 from mcap.reader import make_reader
 from mcap.records import Schema
+from mcap.writer import CompressionType
 
 from .generate import generate_sample_data
 
@@ -78,3 +81,29 @@ def test_ros2_decoder_recursive_type():
     assert msg.value == 1
     assert [child.value for child in msg.children] == [2]
     assert msg.children[0].children == []
+
+
+@pytest.mark.parametrize("second_name", ["test_msgs/Reading", "test_msgs/OtherReading"])
+@pytest.mark.parametrize(
+    "second_definition",
+    ["float64 measured\nfloat64 reference", "float64 reference\nfloat64 measured"],
+)
+def test_shared_decoder_factory_across_files(second_name, second_definition):
+    original = ("test_msgs/Reading", "float64 measured\nfloat64 reference")
+    factory = DecoderFactory()
+
+    for name, definition in (original, (second_name, second_definition), original):
+        stream = BytesIO()
+        with Writer(stream, compression=CompressionType.NONE) as writer:
+            schema = writer.register_msgdef(name, definition)
+            writer.write_message(
+                "/reading", schema, {"measured": 48.0, "reference": 17.0}
+            )
+
+        stream.seek(0)
+        reader = make_reader(stream, decoder_factories=[factory])
+        (message,) = reader.iter_decoded_messages()
+        assert message.schema.id == 1
+        assert message.decoded_message._type == name
+        assert message.decoded_message.measured == 48.0
+        assert message.decoded_message.reference == 17.0
