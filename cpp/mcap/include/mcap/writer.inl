@@ -259,6 +259,21 @@ int LZ4CompressionLevel(CompressionLevel level) {
   }
 }
 
+void LZ4Compress(CompressionLevel level, const std::byte* data, size_t size,
+                 std::vector<std::byte>& compressed) {
+  LZ4F_preferences_t preferences = LZ4F_INIT_PREFERENCES;
+  preferences.compressionLevel = LZ4CompressionLevel(level);
+  const auto dstCapacity = LZ4F_compressFrameBound(size, &preferences);
+  compressed.resize(dstCapacity);
+  const auto dstSize =
+    LZ4F_compressFrame(compressed.data(), dstCapacity, data, size, &preferences);
+  if (LZ4F_isError(dstSize)) {
+    std::cerr << "LZ4F_compressFrame failed: " << LZ4F_getErrorName(dstSize) << "\n";
+    std::abort();
+  }
+  compressed.resize(dstSize);
+}
+
 }  // namespace internal
 
 LZ4Writer::LZ4Writer(CompressionLevel compressionLevel, uint64_t chunkSize)
@@ -271,18 +286,8 @@ void LZ4Writer::handleWrite(const std::byte* data, uint64_t size) {
 }
 
 void LZ4Writer::end() {
-  LZ4F_preferences_t preferences = LZ4F_INIT_PREFERENCES;
-  preferences.compressionLevel = internal::LZ4CompressionLevel(compressionLevel_);
-  const auto dstCapacity = LZ4F_compressFrameBound(uncompressedBuffer_.size(), &preferences);
-  compressedBuffer_.resize(dstCapacity);
-  const auto dstSize =
-    LZ4F_compressFrame(compressedBuffer_.data(), dstCapacity, uncompressedBuffer_.data(),
-                       uncompressedBuffer_.size(), &preferences);
-  if (LZ4F_isError(dstSize)) {
-    std::cerr << "LZ4F_compressFrame failed: " << LZ4F_getErrorName(dstSize) << "\n";
-    std::abort();
-  }
-  compressedBuffer_.resize(dstSize);
+  internal::LZ4Compress(compressionLevel_, uncompressedBuffer_.data(), uncompressedBuffer_.size(),
+                        compressedBuffer_);
 }
 
 uint64_t LZ4Writer::size() const {
@@ -332,14 +337,37 @@ int ZStdCompressionLevel(CompressionLevel level) {
   }
 }
 
+void ZStdContextDeleter::operator()(ZSTD_CCtx_s* context) const {
+  ZSTD_freeCCtx(context);
+}
+
+ZSTD_CCtx_s* ZStdCreateContext(CompressionLevel level) {
+  ZSTD_CCtx_s* context = ZSTD_createCCtx();
+  ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, ZStdCompressionLevel(level));
+  return context;
+}
+
+void ZStdCompress(ZSTD_CCtx_s* context, const std::byte* data, size_t size,
+                  std::vector<std::byte>& compressed) {
+  const auto dstCapacity = ZSTD_compressBound(size);
+  compressed.resize(dstCapacity);
+  const size_t dstSize = ZSTD_compress2(context, compressed.data(), dstCapacity, data, size);
+  if (ZSTD_isError(dstSize)) {
+    const auto errCode = ZSTD_getErrorCode(dstSize);
+    std::cerr << "ZSTD_compress2 failed: " << ZSTD_getErrorName(dstSize) << " ("
+              << ZSTD_getErrorString(errCode) << ")\n";
+    std::abort();
+  }
+  ZSTD_CCtx_reset(context, ZSTD_reset_session_only);
+  compressed.resize(dstSize);
+}
+
 }  // namespace internal
 
 // ZStdWriter //////////////////////////////////////////////////////////////////
 
 ZStdWriter::ZStdWriter(CompressionLevel compressionLevel, uint64_t chunkSize) {
-  zstdContext_ = ZSTD_createCCtx();
-  ZSTD_CCtx_setParameter(zstdContext_, ZSTD_c_compressionLevel,
-                         internal::ZStdCompressionLevel(compressionLevel));
+  zstdContext_ = internal::ZStdCreateContext(compressionLevel);
   uncompressedBuffer_.reserve(chunkSize);
 }
 
@@ -352,18 +380,8 @@ void ZStdWriter::handleWrite(const std::byte* data, uint64_t size) {
 }
 
 void ZStdWriter::end() {
-  const auto dstCapacity = ZSTD_compressBound(uncompressedBuffer_.size());
-  compressedBuffer_.resize(dstCapacity);
-  const size_t dstSize = ZSTD_compress2(zstdContext_, compressedBuffer_.data(), dstCapacity,
-                                        uncompressedBuffer_.data(), uncompressedBuffer_.size());
-  if (ZSTD_isError(dstSize)) {
-    const auto errCode = ZSTD_getErrorCode(dstSize);
-    std::cerr << "ZSTD_compress2 failed: " << ZSTD_getErrorName(dstSize) << " ("
-              << ZSTD_getErrorString(errCode) << ")\n";
-    std::abort();
-  }
-  ZSTD_CCtx_reset(zstdContext_, ZSTD_reset_session_only);
-  compressedBuffer_.resize(dstSize);
+  internal::ZStdCompress(zstdContext_, uncompressedBuffer_.data(), uncompressedBuffer_.size(),
+                         compressedBuffer_);
 }
 
 uint64_t ZStdWriter::size() const {
@@ -392,6 +410,32 @@ const std::byte* ZStdWriter::compressedData() const {
 }
 #endif
 
+// ChunkBufferWriter ///////////////////////////////////////////////////////////
+
+namespace internal {
+
+// Lets the IWritable record serializers append to McapWriter's chunk buffer.
+class ChunkBufferWriter final : public IWritable {
+public:
+  explicit ChunkBufferWriter(ByteBuffer& buffer)
+      : buffer_(buffer) {}
+
+  void handleWrite(const std::byte* data, uint64_t size) override {
+    buffer_.append(data, size);
+  }
+
+  void end() override {}
+
+  uint64_t size() const override {
+    return buffer_.size();
+  }
+
+private:
+  ByteBuffer& buffer_;
+};
+
+}  // namespace internal
+
 // McapWriter //////////////////////////////////////////////////////////////////
 
 McapWriter::~McapWriter() {
@@ -405,29 +449,12 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
   opened_ = true;
   chunkSize_ = options.noChunking ? 0 : options.chunkSize;
   compression_ = chunkSize_ > 0 ? options.compression : Compression::None;
-  switch (compression_) {
-    case Compression::None:
-    default:
-      uncompressedChunk_ = std::make_unique<BufferWriter>(chunkSize_);
-      break;
-#ifndef MCAP_COMPRESSION_NO_LZ4
-    case Compression::Lz4:
-      lz4Chunk_ = std::make_unique<LZ4Writer>(options.compressionLevel, chunkSize_);
-      break;
-#endif
+  uncompressedChunk_.reserve(chunkSize_);
 #ifndef MCAP_COMPRESSION_NO_ZSTD
-    case Compression::Zstd:
-      zstdChunk_ = std::make_unique<ZStdWriter>(options.compressionLevel, chunkSize_);
-      break;
+  if (compression_ == Compression::Zstd) {
+    zstdContext_.reset(internal::ZStdCreateContext(options.compressionLevel));
+  }
 #endif
-  }
-  auto* chunkWriter = getChunkWriter();
-  if (chunkWriter) {
-    // The chunk CRC is computed in a single pass over the buffered chunk data
-    // in writeChunk() rather than incrementally on every write, so the
-    // streaming CRC stays disabled here even when chunk CRCs are enabled.
-    chunkWriter->crcEnabled = false;
-  }
   writer.crcEnabled = options.enableDataCRC;
   output_ = &writer;
   writeMagic(writer);
@@ -459,9 +486,8 @@ void McapWriter::closeLastChunk() {
     return;
   }
   auto& fileOutput = *output_;
-  auto* chunkWriter = getChunkWriter();
-  if (chunkWriter && !chunkWriter->empty()) {
-    writeChunk(fileOutput, *chunkWriter);
+  if (chunkSize_ > 0 && !uncompressedChunk_.empty()) {
+    writeChunk(fileOutput);
   }
 }
 
@@ -579,12 +605,10 @@ void McapWriter::terminate() {
   output_ = nullptr;
   fileOutput_.reset();
   streamOutput_.reset();
-  uncompressedChunk_.reset();
-#ifndef MCAP_COMPRESSION_NO_LZ4
-  lz4Chunk_.reset();
-#endif
+  uncompressedChunk_ = internal::ByteBuffer{};
+  compressedChunk_ = std::vector<std::byte>{};
 #ifndef MCAP_COMPRESSION_NO_ZSTD
-  zstdChunk_.reset();
+  zstdContext_.reset();
 #endif
 
   attachmentIndex_.clear();
@@ -631,7 +655,7 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
   if (!output_) {
     return StatusCode::NotOpen;
   }
-  auto& output = getOutput();
+  const bool chunked = chunkSize_ > 0;
   auto& channelMessageCounts = statistics_.channelMessageCounts;
 
   // Write out Channel if we have not yet done so
@@ -644,6 +668,8 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
     }
 
     const auto& channel = channels_[channelIndex];
+    internal::ChunkBufferWriter chunkOutput(uncompressedChunk_);
+    IWritable& output = chunked ? chunkOutput : *output_;
 
     // Check if the Schema record needs to be written
     if ((channel.schemaId != 0) &&
@@ -666,13 +692,16 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
     channelMessageCountIt = channelMessageCounts.emplace(header.channelId, 0).first;
   }
 
-  auto* chunkWriter = getChunkWriter();
-
   // For the chunk-local message index.
   const uint64_t messageOffset = uncompressedSize_;
 
   // Write the message
-  uncompressedSize_ += write(output, header, payload, payloadCount);
+  if (chunked) {
+    internal::ChunkBufferWriter chunkOutput(uncompressedChunk_);
+    uncompressedSize_ += write(chunkOutput, header, payload, payloadCount);
+  } else {
+    uncompressedSize_ += write(*output_, header, payload, payloadCount);
+  }
 
   // Update message statistics
   if (!options_.noSummary) {
@@ -687,7 +716,7 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
     ++channelMessageCountIt->second;
   }
 
-  if (chunkWriter != nullptr) {
+  if (chunked) {
     if (!options_.noMessageIndex) {
       // Update the message index
       auto& messageIndex = currentMessageIndex_[header.channelId - 1];
@@ -701,8 +730,7 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
 
     // Check if the current chunk is ready to close
     if (uncompressedSize_ >= chunkSize_) {
-      auto& fileOutput = *output_;
-      writeChunk(fileOutput, *chunkWriter);
+      writeChunk(*output_);
     }
   }
 
@@ -724,9 +752,8 @@ Status McapWriter::writeAttachment(const AttachmentHeader& header, const ByteSpa
   auto& fileOutput = *output_;
 
   // Check if we have an open chunk that needs to be closed
-  auto* chunkWriter = getChunkWriter();
-  if (chunkWriter && !chunkWriter->empty()) {
-    writeChunk(fileOutput, *chunkWriter);
+  if (chunkSize_ > 0 && !uncompressedChunk_.empty()) {
+    writeChunk(fileOutput);
   }
 
   const uint64_t dataSize = internal::ByteSpanArraySize(payload, payloadCount);
@@ -789,9 +816,8 @@ Status McapWriter::write(const Metadata& metadata) {
   auto& fileOutput = *output_;
 
   // Check if we have an open chunk that needs to be closed
-  auto* chunkWriter = getChunkWriter();
-  if (chunkWriter && !chunkWriter->empty()) {
-    writeChunk(fileOutput, *chunkWriter);
+  if (chunkSize_ > 0 && !uncompressedChunk_.empty()) {
+    writeChunk(fileOutput);
   }
 
   const uint64_t fileOffset = fileOutput.size();
@@ -820,46 +846,26 @@ IWritable* McapWriter::dataSink() {
 
 // Private methods /////////////////////////////////////////////////////////////
 
-IWritable& McapWriter::getOutput() {
-  if (chunkSize_ == 0) {
-    return *output_;
-  }
+bool McapWriter::compressChunk() {
   switch (compression_) {
-    default:
-    case Compression::None:
-      return *uncompressedChunk_;
-#ifndef MCAP_COMPRESSION_NO_ZSTD
-    case Compression::Zstd:
-      return *zstdChunk_;
-#endif
 #ifndef MCAP_COMPRESSION_NO_LZ4
     case Compression::Lz4:
-      return *lz4Chunk_;
-#endif
-  }
-}
-
-IChunkWriter* McapWriter::getChunkWriter() {
-  if (chunkSize_ == 0) {
-    return nullptr;
-  }
-
-  switch (compression_) {
-    case Compression::None:
-    default:
-      return uncompressedChunk_.get();
-#ifndef MCAP_COMPRESSION_NO_LZ4
-    case Compression::Lz4:
-      return lz4Chunk_.get();
+      internal::LZ4Compress(options_.compressionLevel, uncompressedChunk_.data(),
+                            uncompressedChunk_.size(), compressedChunk_);
+      return true;
 #endif
 #ifndef MCAP_COMPRESSION_NO_ZSTD
     case Compression::Zstd:
-      return zstdChunk_.get();
+      internal::ZStdCompress(zstdContext_.get(), uncompressedChunk_.data(),
+                             uncompressedChunk_.size(), compressedChunk_);
+      return true;
 #endif
+    default:
+      return false;
   }
 }
 
-void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
+void McapWriter::writeChunk(IWritable& output) {
   // Both LZ4 and ZSTD recommend ~1KB as the minimum size for compressed data
   constexpr uint64_t MIN_COMPRESSION_SIZE = 1024;
   // Throw away any compression results that save less than 2% of the original size
@@ -868,28 +874,24 @@ void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
   Compression compression = Compression::None;
   const uint64_t uncompressedSize = uncompressedSize_;
   uint64_t compressedSize = uncompressedSize;
-  const std::byte* compressedData = chunkData.data();
+  const std::byte* compressedData = uncompressedChunk_.data();
 
-  // Computed before end() so data()/size() unambiguously refer to the
-  // uncompressed buffer. One pass over the full buffer is roughly 2x faster
-  // than updating the CRC on each write, which is dominated by small
-  // (1-8 byte) record fields.
+  // One pass over the full buffer is roughly 2x faster than updating the CRC
+  // on each write, which is dominated by small (1-8 byte) record fields.
   const uint32_t uncompressedCrc =
-    options_.noChunkCRC ? 0
-                        : internal::crc32Final(internal::crc32Update(
-                            internal::CRC32_INIT, chunkData.data(), chunkData.size()));
+    options_.noChunkCRC
+      ? 0
+      : internal::crc32Final(internal::crc32Update(internal::CRC32_INIT, uncompressedChunk_.data(),
+                                                   uncompressedChunk_.size()));
 
-  if (options_.forceCompression || uncompressedSize >= MIN_COMPRESSION_SIZE) {
-    // Flush any in-progress compression stream
-    chunkData.end();
-
+  if ((options_.forceCompression || uncompressedSize >= MIN_COMPRESSION_SIZE) && compressChunk()) {
     // Only use the compressed data if it is materially smaller than the
     // uncompressed data
-    const double compressionRatio = double(uncompressedSize) / double(chunkData.compressedSize());
+    const double compressionRatio = double(uncompressedSize) / double(compressedChunk_.size());
     if (options_.forceCompression || compressionRatio >= MIN_COMPRESSION_RATIO) {
       compression = compression_;
-      compressedSize = chunkData.compressedSize();
-      compressedData = chunkData.compressedData();
+      compressedSize = compressedChunk_.size();
+      compressedData = compressedChunk_.data();
     }
   }
 
@@ -959,8 +961,9 @@ void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
   // Update statistics
   ++statistics_.chunkCount;
 
-  // Reset the chunk writer
-  chunkData.clear();
+  // Reset the chunk buffers
+  uncompressedChunk_.clear();
+  compressedChunk_.clear();
 }
 
 void McapWriter::writeMagic(IWritable& output) {

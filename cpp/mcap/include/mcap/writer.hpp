@@ -200,6 +200,12 @@ private:
 
 namespace internal {
 
+#ifndef MCAP_COMPRESSION_NO_ZSTD
+struct MCAP_PUBLIC ZStdContextDeleter {
+  void operator()(ZSTD_CCtx_s* context) const;
+};
+#endif
+
 /**
  * @brief A growable byte buffer for building chunks.
  */
@@ -557,12 +563,10 @@ private:
   IWritable* output_ = nullptr;
   std::unique_ptr<FileWriter> fileOutput_;
   std::unique_ptr<StreamWriter> streamOutput_;
-  std::unique_ptr<BufferWriter> uncompressedChunk_;
-#ifndef MCAP_COMPRESSION_NO_LZ4
-  std::unique_ptr<LZ4Writer> lz4Chunk_;
-#endif
+  internal::ByteBuffer uncompressedChunk_;
+  std::vector<std::byte> compressedChunk_;
 #ifndef MCAP_COMPRESSION_NO_ZSTD
-  std::unique_ptr<ZStdWriter> zstdChunk_;
+  std::unique_ptr<ZSTD_CCtx_s, internal::ZStdContextDeleter> zstdContext_;
 #endif
   std::vector<Schema> schemas_;
   std::vector<Channel> channels_;
@@ -578,9 +582,8 @@ private:
   uint64_t uncompressedSize_ = 0;
   bool opened_ = false;
 
-  IWritable& getOutput();
-  IChunkWriter* getChunkWriter();
-  void writeChunk(IWritable& output, IChunkWriter& chunkData);
+  bool compressChunk();
+  void writeChunk(IWritable& output);
   Status writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
                          std::size_t payloadCount, uint32_t& crc);
 };
