@@ -220,6 +220,9 @@ public:
   ByteBuffer& operator=(ByteBuffer&& other) noexcept;
 
   void append(const std::byte* data, size_t n);
+  // Adds n bytes at the end and returns a pointer to them. Their contents are
+  // unspecified, and the caller must write all of them.
+  std::byte* extend(size_t n);
   void reserve(size_t n);
   void clear();
 
@@ -230,6 +233,7 @@ public:
   bool empty() const;
 
 private:
+  MCAP_NOINLINE void grow(size_t n);
   MCAP_NOINLINE void growAndAppend(const std::byte* data, size_t n);
 
   // Bytes past size_ are allocated but unused, so append() only resizes data_
