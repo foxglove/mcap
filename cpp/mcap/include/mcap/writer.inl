@@ -5,7 +5,9 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <system_error>
+#include <utility>
 #ifndef MCAP_COMPRESSION_NO_LZ4
 #  include <lz4frame.h>
 #  include <lz4hc.h>
@@ -127,6 +129,75 @@ void IChunkWriter::clear() {
   resetCrc();
 }
 
+// ByteBuffer //////////////////////////////////////////////////////////////////
+
+namespace internal {
+
+ByteBuffer::ByteBuffer(ByteBuffer&& other) noexcept
+    : data_(std::move(other.data_))
+    , size_(std::exchange(other.size_, 0)) {
+  other.data_.clear();
+}
+
+ByteBuffer& ByteBuffer::operator=(ByteBuffer&& other) noexcept {
+  if (this != &other) {
+    data_ = std::move(other.data_);
+    size_ = std::exchange(other.size_, 0);
+    other.data_.clear();
+  }
+  return *this;
+}
+
+void ByteBuffer::append(const std::byte* data, size_t n) {
+  // memcpy() does not accept nullptr, which data may be when n is 0.
+  if (n == 0) {
+    return;
+  }
+  if (n > data_.size() - size_) {
+    growAndAppend(data, n);
+    return;
+  }
+  std::byte* dst = data_.data() + size_;
+  size_ += n;
+  std::memcpy(dst, data, n);
+}
+
+void ByteBuffer::reserve(size_t n) {
+  data_.reserve(n);
+}
+
+void ByteBuffer::clear() {
+  size_ = 0;
+}
+
+std::byte* ByteBuffer::data() {
+  return data_.data();
+}
+
+const std::byte* ByteBuffer::data() const {
+  return data_.data();
+}
+
+size_t ByteBuffer::size() const {
+  return size_;
+}
+
+bool ByteBuffer::empty() const {
+  return size_ == 0;
+}
+
+void ByteBuffer::growAndAppend(const std::byte* data, size_t n) {
+  if (n > data_.max_size() - size_) {
+    throw std::length_error("mcap::internal::ByteBuffer");
+  }
+  // Use reserved capacity first, then grow geometrically.
+  data_.resize(std::max({size_ + n, 2 * data_.size(), data_.capacity()}));
+  std::memcpy(data_.data() + size_, data, n);
+  size_ += n;
+}
+
+}  // namespace internal
+
 // BufferWriter //////////////////////////////////////////////////////////////
 
 BufferWriter::BufferWriter(uint64_t chunkSize) {
@@ -134,7 +205,7 @@ BufferWriter::BufferWriter(uint64_t chunkSize) {
 }
 
 void BufferWriter::handleWrite(const std::byte* data, uint64_t size) {
-  buffer_.insert(buffer_.end(), data, data + size);
+  buffer_.append(data, size);
 }
 
 void BufferWriter::end() {
@@ -196,7 +267,7 @@ LZ4Writer::LZ4Writer(CompressionLevel compressionLevel, uint64_t chunkSize)
 }
 
 void LZ4Writer::handleWrite(const std::byte* data, uint64_t size) {
-  uncompressedBuffer_.insert(uncompressedBuffer_.end(), data, data + size);
+  uncompressedBuffer_.append(data, size);
 }
 
 void LZ4Writer::end() {
@@ -277,7 +348,7 @@ ZStdWriter::~ZStdWriter() {
 }
 
 void ZStdWriter::handleWrite(const std::byte* data, uint64_t size) {
-  uncompressedBuffer_.insert(uncompressedBuffer_.end(), data, data + size);
+  uncompressedBuffer_.append(data, size);
 }
 
 void ZStdWriter::end() {
