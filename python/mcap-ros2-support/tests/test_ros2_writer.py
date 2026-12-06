@@ -308,3 +308,35 @@ def test_char_array_is_unsigned():
         b"\x00\x01\x00\x00\x03\x00\x00\x00\x00\x80\xff"
     ] * 2
     assert [msg.decoded_message.data for msg in messages] == [b"\x00\x80\xff"] * 2
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "int32[] data [1, 2, 3]",
+        "int32[<=4] data [1, 2, 3]",
+        "int32[3] data [1, 2, 3]",
+        "uint8[] data [1, 2, 3]",
+    ],
+)
+def test_array_field_default_value(field: str):
+    # A given array is written as is, and an omitted one gets the field's default
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef("test_msgs/Defaults", field)
+    for message in ({"data": [7, 8, 9]}, {}):
+        ros_writer.write_message(
+            topic="/defaults",
+            schema=schema,
+            message=message,
+            log_time=0,
+            publish_time=0,
+            sequence=0,
+        )
+    ros_writer.finish()
+
+    output.seek(0)
+    assert [list(msg.decoded_message.data) for msg in read_ros2_messages(output)] == [
+        [7, 8, 9],
+        [1, 2, 3],
+    ]
