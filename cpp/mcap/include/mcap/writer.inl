@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -162,6 +163,15 @@ void ByteBuffer::append(const std::byte* data, size_t n) {
   std::memcpy(dst, data, n);
 }
 
+std::byte* ByteBuffer::extend(size_t n) {
+  if (n > data_.size() - size_) {
+    grow(n);
+  }
+  std::byte* dst = data_.data() + size_;
+  size_ += n;
+  return dst;
+}
+
 void ByteBuffer::reserve(size_t n) {
   data_.reserve(n);
 }
@@ -186,12 +196,16 @@ bool ByteBuffer::empty() const {
   return size_ == 0;
 }
 
-void ByteBuffer::growAndAppend(const std::byte* data, size_t n) {
+void ByteBuffer::grow(size_t n) {
   if (n > data_.max_size() - size_) {
     throw std::length_error("mcap::internal::ByteBuffer");
   }
   // Use reserved capacity first, then grow geometrically.
   data_.resize(std::max({size_ + n, 2 * data_.size(), data_.capacity()}));
+}
+
+void ByteBuffer::growAndAppend(const std::byte* data, size_t n) {
+  grow(n);
   std::memcpy(data_.data() + size_, data, n);
   size_ += n;
 }
@@ -433,6 +447,65 @@ public:
 private:
   ByteBuffer& buffer_;
 };
+
+}  // namespace internal
+
+// Message serialization ///////////////////////////////////////////////////////
+
+namespace internal {
+
+constexpr size_t MessageHeaderSize = /* opcode */ 1 + /* record length */ 8 + /* channel id */ 2 +
+                                     /* sequence */ 4 + /* log time */ 8 + /* publish time */ 8;
+
+// Serializes the fixed-size part of a Message record into dst, which must hold
+// MessageHeaderSize bytes.
+inline void SerializeMessageHeader(std::byte* dst, const MessageHeader& header,
+                                    uint64_t recordSize) {
+  static_assert(sizeof(OpCode) + sizeof(recordSize) + sizeof(header.channelId) +
+                    sizeof(header.sequence) + sizeof(header.logTime) +
+                    sizeof(header.publishTime) ==
+                  MessageHeaderSize,
+                "Message header layout does not match MessageHeaderSize");
+  size_t offset = 0;
+  const auto put = [dst, &offset](const auto& value) {
+    std::memcpy(dst + offset, &value, sizeof(value));
+    offset += sizeof(value);
+  };
+  put(OpCode::Message);
+  put(recordSize);
+  put(header.channelId);
+  put(header.sequence);
+  put(header.logTime);
+  put(header.publishTime);
+  assert(offset == MessageHeaderSize);
+}
+
+// Appends a serialized Message record to buffer and returns its size in bytes.
+inline uint64_t AppendMessage(ByteBuffer& buffer, const MessageHeader& header,
+                               const ByteSpan* payload, std::size_t payloadCount) {
+  static const uint64_t emptyMessageRecordSize = McapWriter::getRecordSize(Message{});
+  const uint64_t payloadSize = ByteSpanArraySize(payload, payloadCount);
+  const uint64_t recordSize = emptyMessageRecordSize + payloadSize;
+
+  if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+    // The payload size would not fit the size_t passed to extend().
+    if (payloadSize > std::numeric_limits<size_t>::max() - MessageHeaderSize) {
+      throw std::length_error("mcap::internal::AppendMessage");
+    }
+  }
+  std::byte* dst = buffer.extend(MessageHeaderSize + static_cast<size_t>(payloadSize));
+  SerializeMessageHeader(dst, header, recordSize);
+  dst += MessageHeaderSize;
+  for (std::size_t i = 0; i < payloadCount; ++i) {
+    // memcpy() does not accept nullptr, which a span's data may be when its size is 0.
+    if (payload[i].size > 0) {
+      std::memcpy(dst, payload[i].data, payload[i].size);
+      dst += payload[i].size;
+    }
+  }
+
+  return 9 + recordSize;
+}
 
 }  // namespace internal
 
@@ -695,13 +768,10 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
   // For the chunk-local message index.
   const uint64_t messageOffset = uncompressedSize_;
 
-  // Write the message
-  if (chunked) {
-    internal::ChunkBufferWriter chunkOutput(uncompressedChunk_);
-    uncompressedSize_ += write(chunkOutput, header, payload, payloadCount);
-  } else {
-    uncompressedSize_ += write(*output_, header, payload, payloadCount);
-  }
+  // Write the message. When chunking, serialize it straight into the chunk buffer.
+  uncompressedSize_ +=
+    chunked ? internal::AppendMessage(uncompressedChunk_, header, payload, payloadCount)
+            : write(*output_, header, payload, payloadCount);
 
   // Update message statistics
   if (!options_.noSummary) {
@@ -1055,27 +1125,9 @@ uint64_t McapWriter::write(IWritable& output, const MessageHeader& header, const
   // receives one write for the header plus one write per payload span. Each
   // IWritable::write call updates the CRC when enabled and, for unchunked
   // files, reaches the FileWriter/StreamWriter and its error check.
-  constexpr size_t HeaderSize = /* opcode */ 1 + /* record length */ 8 + /* channel id */ 2 +
-                                /* sequence */ 4 + /* log time */ 8 + /* publish time */ 8;
-  static_assert(sizeof(OpCode) + sizeof(recordSize) + sizeof(header.channelId) +
-                    sizeof(header.sequence) + sizeof(header.logTime) + sizeof(header.publishTime) ==
-                  HeaderSize,
-                "Message header layout does not match HeaderSize");
-  std::array<std::byte, HeaderSize> headerBytes;
-  size_t offset = 0;
-  const auto put = [&headerBytes, &offset](const auto& value) {
-    std::memcpy(headerBytes.data() + offset, &value, sizeof(value));
-    offset += sizeof(value);
-  };
-  put(OpCode::Message);
-  put(recordSize);
-  put(header.channelId);
-  put(header.sequence);
-  put(header.logTime);
-  put(header.publishTime);
-  assert(offset == HeaderSize);
-
-  output.write(headerBytes.data(), HeaderSize);
+  std::array<std::byte, internal::MessageHeaderSize> headerBytes;
+  internal::SerializeMessageHeader(headerBytes.data(), header, recordSize);
+  output.write(headerBytes.data(), headerBytes.size());
   for (std::size_t i = 0; i < payloadCount; ++i) {
     output.write(payload[i].data, payload[i].size);
   }
