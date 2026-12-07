@@ -531,6 +531,12 @@ impl<F: FnMut(u64, &[u8]) -> Result<()>> InstrumentedSource<F> {
             on_read,
         }
     }
+
+    /// See [`MemorySource::with_indexed_read_budget`].
+    pub(crate) fn with_indexed_read_budget(mut self, budget: u64) -> Self {
+        self.inner = self.inner.with_indexed_read_budget(budget);
+        self
+    }
 }
 
 #[cfg(test)]

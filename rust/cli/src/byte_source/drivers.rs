@@ -138,10 +138,12 @@ fn read_summary_as_read(source: &mut dyn ByteSource) -> Result<Option<mcap::Summ
 
 /// Refuses a summary section over the source's indexed-read budget before any of it is fetched.
 /// The footer gives its length, and a remote source usually still holds the footer in the tail
-/// it prefetched at open. A footer that cannot be read is left for the reader to report.
+/// it prefetched at open. A footer that cannot be read fails the read: the summary reader does
+/// not check the footer's length field, so what it would read from such a file is not bounded.
 fn require_summary_within_budget(source: &mut dyn ByteSource) -> Result<()> {
-    let Ok((footer_start, footer)) = read_footer(source) else {
-        return Ok(());
+    let (footer_start, footer) = match read_footer(source) {
+        Ok(found) => found,
+        Err(err) => return Err(source.summary_read_error(err)),
     };
     if footer.summary_start == 0 || footer.summary_start > footer_start {
         return Ok(());

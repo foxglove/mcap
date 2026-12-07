@@ -1079,6 +1079,31 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_source_refuses_a_footer_with_a_wrong_length_field() {
+        // The summary reader takes `summary_start` from a footer whatever its length field
+        // says, and this one points at the start of the data section.
+        let mut mcap = attachment_and_metadata_mcap(mcap::WriteOptions::new());
+        let footer_start = mcap.len() - super::FOOTER_RECORD_AND_END_MAGIC_LEN;
+        mcap[footer_start + 1..footer_start + 9].copy_from_slice(&21u64.to_le_bytes());
+        mcap[footer_start + 9..footer_start + 17]
+            .copy_from_slice(&(mcap::MAGIC.len() as u64).to_le_bytes());
+
+        let mut reads = Vec::new();
+        let mut source = InstrumentedSource::new(mcap, |offset, _: &[u8]| {
+            reads.push(offset);
+            Ok(())
+        })
+        .with_indexed_read_budget(1024 * 1024);
+        top_level_indexes::<AttachmentIndex>(&mut source, None)
+            .expect_err("footer should be refused");
+        drop(source);
+        assert!(
+            reads.iter().all(|offset| *offset >= footer_start as u64),
+            "{reads:?}"
+        );
+    }
+
+    #[test]
     fn top_level_index_scan_skips_chunk_bodies() {
         // One large uncompressed chunk, then an attachment.
         let payload = vec![0x5a; 512 * 1024];
