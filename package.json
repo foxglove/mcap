@@ -38,7 +38,7 @@
     "typescript": "5.9.3",
     "vite": "8.3.5",
     "vitest": "5.1.0",
-    "wrangler": "4.154.0"
+    "wrangler": "4.171.1"
   },
   "resolutions": {
     "postcss-selector-parser@npm:^6.0.11": "7.1.6",
