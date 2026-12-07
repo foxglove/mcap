@@ -1104,6 +1104,30 @@ mod tests {
     }
 
     #[test]
+    fn summary_section_read_is_refused_over_the_indexed_read_budget() {
+        let mcap = attachment_and_metadata_mcap(mcap::WriteOptions::new());
+        let footer_start = mcap.len() - super::FOOTER_RECORD_AND_END_MAGIC_LEN;
+        let mut reads = Vec::new();
+        let mut source = InstrumentedSource::new(mcap, |offset, _: &[u8]| {
+            reads.push(offset);
+            Ok(())
+        })
+        .with_indexed_read_budget(16);
+
+        let err = crate::byte_source::read_summary_section(&mut source)
+            .expect_err("summary section should be refused");
+        drop(source);
+        assert!(
+            format!("{err:#}").contains("--allow-remote-scan"),
+            "{err:#}"
+        );
+        assert!(
+            reads.iter().all(|offset| *offset >= footer_start as u64),
+            "{reads:?}"
+        );
+    }
+
+    #[test]
     fn top_level_index_scan_skips_chunk_bodies() {
         // One large uncompressed chunk, then an attachment.
         let payload = vec![0x5a; 512 * 1024];

@@ -74,7 +74,9 @@ pub fn record_length_limit(source: &dyn ByteSource) -> Option<usize> {
 }
 
 /// Reads the raw bytes of the summary section, from the footer's `summary_start` to the footer.
-/// Returns `Ok(None)` when the file has no summary section.
+/// Returns `Ok(None)` when the file has no summary section. On a source with an
+/// [indexed-read budget](ByteSource::indexed_read_budget), a section over the budget is refused
+/// before any of it is fetched.
 pub fn read_summary_section(source: &mut dyn ByteSource) -> Result<Option<Vec<u8>>> {
     let (footer_start, footer) = read_footer(source)?;
     if footer.summary_start == 0 {
@@ -83,6 +85,7 @@ pub fn read_summary_section(source: &mut dyn ByteSource) -> Result<Option<Vec<u8
     if footer.summary_start > footer_start {
         return Err(McapError::UnexpectedEof.into());
     }
+    require_summary_len_within_budget(source, footer_start - footer.summary_start)?;
     let summary_len = usize::try_from(footer_start - footer.summary_start)
         .context("summary section is too large")?;
     let summary = source.read_at(footer.summary_start, summary_len)?;
@@ -148,12 +151,14 @@ fn require_summary_within_budget(source: &mut dyn ByteSource) -> Result<()> {
     if footer.summary_start == 0 || footer.summary_start > footer_start {
         return Ok(());
     }
-    crate::source::require_remote_indexed_read_budget(
-        source,
-        footer_start - footer.summary_start,
-        "remote summary section",
-    )
-    .with_context(|| format!("failed to read {}", source.display_name()))
+    require_summary_len_within_budget(source, footer_start - footer.summary_start)
+}
+
+/// Refuses a summary section of `summary_len` bytes that is over the source's indexed-read
+/// budget, naming the source.
+fn require_summary_len_within_budget(source: &dyn ByteSource, summary_len: u64) -> Result<()> {
+    crate::source::require_remote_indexed_read_budget(source, summary_len, "remote summary section")
+        .with_context(|| format!("failed to read {}", source.display_name()))
 }
 
 /// Fetch one indexed chunk and insert it into [`IndexedReader`].
