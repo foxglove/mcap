@@ -73,51 +73,79 @@ impl Output {
 /// Opens the file at `path` for the attachment data. A new file, or one replacing a regular
 /// file, is written beside `path` and renamed over it by [`Output::finish`], so a failed copy
 /// leaves `path` as it was. Anything else, such as a device, a FIFO or a symlink, is written
-/// directly.
+/// directly, and so is a regular file whose owner or group the replacement cannot be given.
 fn open_output_file(path: &Path, name: String) -> Result<Output> {
+    let write_context = || format!("failed to write attachment to {name}");
     let existing = match std::fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to write attachment to {name}"))
+        Err(err) => return Err(err).with_context(write_context),
+    };
+    let staged = match &existing {
+        Some(existing) if !existing.is_file() => None,
+        _ => stage_output_file(path, existing.as_ref()).with_context(write_context)?,
+    };
+    let (writer, staged): (Box<dyn std::io::Write>, _) = match staged {
+        Some((file, temp_path)) => (Box::new(file), Some((temp_path, path.to_path_buf()))),
+        None => {
+            let file = std::fs::File::create(path).with_context(write_context)?;
+            (Box::new(file), None)
         }
     };
-    if existing
-        .as_ref()
-        .is_some_and(|metadata| !metadata.is_file())
-    {
-        let file = std::fs::File::create(path)
-            .with_context(|| format!("failed to write attachment to {name}"))?;
-        return Ok(Output {
-            writer: Box::new(file),
-            name,
-            staged: None,
-        });
-    }
+    Ok(Output {
+        writer,
+        name,
+        staged,
+    })
+}
 
+/// Creates the temporary file that replaces `path`, beside it. With `existing`, the regular file
+/// now at `path`, the temporary file is given its owner, group and permission bits, and is never
+/// open to anyone the existing file is not. Returns `None` when it cannot be given the owner or
+/// group, so the caller writes the existing file directly.
+fn stage_output_file(
+    path: &Path,
+    existing: Option<&std::fs::Metadata>,
+) -> std::io::Result<Option<(std::fs::File, tempfile::TempPath)>> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
-    // A temporary file is private by default. Ask for what `File::create` would give a new file,
-    // which the umask then narrows.
     #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    let (file, temp_path) = builder
-        .tempfile_in(parent)
-        .with_context(|| format!("failed to write attachment to {name}"))?
-        .into_parts();
-    if let Some(existing) = existing {
-        std::fs::set_permissions(&temp_path, existing.permissions())
-            .with_context(|| format!("failed to write attachment to {name}"))?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A new file gets what `File::create` would give it, which the umask then narrows. A
+        // replacement starts with the owner's bits alone, until it has the existing file's group.
+        let mode = match existing {
+            Some(existing) => existing.permissions().mode() & 0o700,
+            None => 0o666,
+        };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
     }
-    Ok(Output {
-        writer: Box::new(file),
-        name,
-        staged: Some((temp_path, path.to_path_buf())),
-    })
+    let (file, temp_path) = builder.tempfile_in(parent)?.into_parts();
+    let Some(existing) = existing else {
+        return Ok(Some((file, temp_path)));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let staged = file.metadata()?;
+        if staged.uid() != existing.uid() {
+            return Ok(None);
+        }
+        if staged.gid() != existing.gid()
+            && std::os::unix::fs::fchown(&file, None, Some(existing.gid())).is_err()
+        {
+            return Ok(None);
+        }
+        let mode = existing.permissions().mode() & 0o777;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    file.set_permissions(existing.permissions())?;
+    Ok(Some((file, temp_path)))
 }
 
 fn open_output(output: Option<&Path>) -> Result<Output> {
@@ -464,6 +492,26 @@ mod tests {
         get_attachment_to(&good, &output).expect("attachment should copy");
         assert_eq!(std::fs::read(&output).expect("output"), b"payload");
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_output_file_takes_the_existing_file_mode_and_group() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let output = dir.path().join("out.bin");
+        std::fs::write(&output, b"earlier contents").expect("write output");
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o640))
+            .expect("set mode");
+        let existing = std::fs::symlink_metadata(&output).expect("metadata");
+
+        let (file, _temp_path) = super::stage_output_file(&output, Some(&existing))
+            .expect("stage")
+            .expect("owner and group can be kept");
+        let staged = file.metadata().expect("metadata");
+        assert_eq!(staged.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(staged.gid(), existing.gid());
     }
 
     #[test]
