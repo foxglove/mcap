@@ -65,16 +65,11 @@ fn collect_usage_exact(source: &mut dyn ByteSource) -> Result<Usage> {
         ..Usage::default()
     };
     let mut channels = BTreeMap::<u16, String>::new();
-    let record_limit = source
-        .size()
-        .and_then(|size| usize::try_from(size).ok())
-        .unwrap_or(usize::MAX);
     byte_source::for_each_linear_record(
         source,
         LinearReaderOptions::default()
             .with_emit_chunks(true)
-            .with_validate_chunk_crcs(true)
-            .with_record_length_limit(record_limit),
+            .with_validate_chunk_crcs(true),
         |opcode, data| {
             let kind = record_kind_name(opcode);
             let record_size = (RECORD_ENVELOPE_SIZE + data.len()) as u64;
