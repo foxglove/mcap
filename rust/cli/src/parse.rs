@@ -1079,9 +1079,9 @@ mod tests {
     }
 
     #[test]
-    fn budgeted_source_refuses_a_footer_with_a_wrong_length_field() {
+    fn summary_budget_applies_to_the_summary_start_the_reader_uses() {
         // The summary reader takes `summary_start` from a footer whatever its length field
-        // says, and this one points at the start of the data section.
+        // says, and this one points at the start of the data section, which is over the budget.
         let mut mcap = attachment_and_metadata_mcap(mcap::WriteOptions::new());
         let footer_start = mcap.len() - super::FOOTER_RECORD_AND_END_MAGIC_LEN;
         mcap[footer_start + 1..footer_start + 9].copy_from_slice(&21u64.to_le_bytes());
@@ -1093,10 +1093,14 @@ mod tests {
             reads.push(offset);
             Ok(())
         })
-        .with_indexed_read_budget(1024 * 1024);
-        top_level_indexes::<AttachmentIndex>(&mut source, None)
-            .expect_err("footer should be refused");
+        .with_indexed_read_budget(footer_start as u64 / 2);
+        let err = top_level_indexes::<AttachmentIndex>(&mut source, None)
+            .expect_err("summary should be refused");
         drop(source);
+        assert!(
+            format!("{err:#}").contains("--allow-remote-scan"),
+            "{err:#}"
+        );
         assert!(
             reads.iter().all(|offset| *offset >= footer_start as u64),
             "{reads:?}"

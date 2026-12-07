@@ -102,14 +102,30 @@ pub fn read_summary_section(source: &mut dyn ByteSource) -> Result<Option<Vec<u8
 /// indexed read: over the budget it is refused before any of it is fetched.
 /// A failure is reported as the source describes it: see [`ByteSource::summary_read_error`].
 pub fn read_summary(source: &mut dyn ByteSource) -> Result<Option<mcap::Summary>> {
-    // A refusal over the budget is not a failed read, and already names the source.
-    if source.indexed_read_budget().is_some() {
-        require_summary_within_budget(source)?;
+    match read_summary_as_read(source) {
+        Ok(summary) => Ok(summary),
+        // A refusal over the budget is not a failed read, and already names the source.
+        Err(SummaryReadFailure::OverBudget(err)) => Err(err),
+        Err(SummaryReadFailure::Read(err)) => Err(source.summary_read_error(err)),
     }
-    read_summary_as_read(source).map_err(|err| source.summary_read_error(err))
 }
 
-fn read_summary_as_read(source: &mut dyn ByteSource) -> Result<Option<mcap::Summary>> {
+/// Why [`read_summary_as_read`] stopped.
+enum SummaryReadFailure {
+    /// The summary section is over the source's indexed-read budget.
+    OverBudget(anyhow::Error),
+    Read(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SummaryReadFailure {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Read(err)
+    }
+}
+
+fn read_summary_as_read(
+    source: &mut dyn ByteSource,
+) -> Result<Option<mcap::Summary>, SummaryReadFailure> {
     let size = source.size();
     let mut options = SummaryReaderOptions::default();
     if let Some(size) = size {
@@ -131,27 +147,21 @@ fn read_summary_as_read(source: &mut dyn ByteSource) -> Result<Option<mcap::Summ
             }
             SummaryReadEvent::SeekRequest(to) => {
                 pos = resolve_seek(to, pos, size)?;
+                // The reader reads on from where it seeks, as far as the footer. Checking every
+                // seek applies the budget to the summary start the reader itself took from the
+                // footer, before any of the section is fetched.
+                if let Some(size) = size {
+                    let footer_start =
+                        size.saturating_sub(crate::parse::FOOTER_RECORD_AND_END_MAGIC_LEN as u64);
+                    require_summary_len_within_budget(source, footer_start.saturating_sub(pos))
+                        .map_err(SummaryReadFailure::OverBudget)?;
+                }
                 reader.notify_seeked(pos);
             }
         }
     }
 
     Ok(reader.finish())
-}
-
-/// Refuses a summary section over the source's indexed-read budget before any of it is fetched.
-/// The footer gives its length, and a remote source usually still holds the footer in the tail
-/// it prefetched at open. A footer that cannot be read fails the read: the summary reader does
-/// not check the footer's length field, so what it would read from such a file is not bounded.
-fn require_summary_within_budget(source: &mut dyn ByteSource) -> Result<()> {
-    let (footer_start, footer) = match read_footer(source) {
-        Ok(found) => found,
-        Err(err) => return Err(source.summary_read_error(err)),
-    };
-    if footer.summary_start == 0 || footer.summary_start > footer_start {
-        return Ok(());
-    }
-    require_summary_len_within_budget(source, footer_start - footer.summary_start)
 }
 
 /// Refuses a summary section of `summary_len` bytes that is over the source's indexed-read
