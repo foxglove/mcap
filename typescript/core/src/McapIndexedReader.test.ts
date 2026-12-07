@@ -389,7 +389,9 @@ describe("McapIndexedReader", () => {
         {
           const readable = makeReadable(new Uint8Array(data));
           const reader = await McapIndexedReader.Initialize({ readable });
-          const collected = await collect(reader.readMessages({ startTime, endTime }));
+          const collected = await collect(
+            reader.readMessages({ startingAt: startTime, endingAt: endTime }),
+          );
           expect(collected).toEqual(expected);
           expect(readable.readCalls).toBe(6);
         }
@@ -398,7 +400,7 @@ describe("McapIndexedReader", () => {
           const readable = makeReadable(new Uint8Array(data));
           const reader = await McapIndexedReader.Initialize({ readable });
           const collected = await collect(
-            reader.readMessages({ startTime, endTime, reverse: true }),
+            reader.readMessages({ startingAt: startTime, endingAt: endTime, reverse: true }),
           );
           expect(collected).toEqual(expected.reverse());
           expect(readable.readCalls).toBe(6);
@@ -456,7 +458,9 @@ describe("McapIndexedReader", () => {
 
         {
           const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
-          const collected = await collect(reader.readMessages({ startTime, endTime }));
+          const collected = await collect(
+            reader.readMessages({ startingAt: startTime, endingAt: endTime }),
+          );
           expect(collected).toEqual(
             expectedIndices.map((i) => ({ channelId: channelIds[i]!, ...messages[i]! })),
           );
@@ -465,7 +469,7 @@ describe("McapIndexedReader", () => {
         {
           const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
           const collected = await collect(
-            reader.readMessages({ startTime, endTime, reverse: true }),
+            reader.readMessages({ startingAt: startTime, endingAt: endTime, reverse: true }),
           );
           expect(collected).toEqual(
             expectedIndices.map((i) => ({ channelId: channelIds[i]!, ...messages[i]! })).reverse(),
@@ -1451,6 +1455,7 @@ describe("McapIndexedReader", () => {
       },
     ]);
 
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- covers the deprecated alias
     attachments = await collect(reader.readAttachments({ startTime: 3n, endTime: 5n }));
     expect(attachments).toEqual([
       {
