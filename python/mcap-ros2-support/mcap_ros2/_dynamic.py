@@ -491,7 +491,11 @@ def _write_complex_type(
                     ros2_msg, field.name
                 )
                 if array is None:
-                    array = []
+                    array = (
+                        field.default_value
+                        if isinstance(field.default_value, list)
+                        else []
+                    )
                 if (
                     not isinstance(array, list)
                     and not isinstance(array, tuple)
@@ -552,9 +556,7 @@ def _write_complex_type(
                         elif len(list_array) > ftype.array_size:
                             list_array = list_array[: ftype.array_size]
 
-                        list_array: List[Any] = _coerce_values(
-                            list_array, ftype.type, field.default_value
-                        )
+                        list_array: List[Any] = _coerce_values(list_array, ftype.type)
                         array_writer_fn(writer, list_array)
                     else:
                         # Limit the array to the upper bound length, if present
@@ -568,7 +570,7 @@ def _write_complex_type(
                         array = (
                             list(array) if isinstance(array, py_array.array) else array
                         )
-                        array = _coerce_values(array, ftype.type, field.default_value)
+                        array = _coerce_values(array, ftype.type)
 
                         # Dynamic length array, write a uint32 prefix
                         writer.write_uint32(len(array))
@@ -665,11 +667,10 @@ def _coerce_value(
 
 
 def _coerce_values(
-    values: Union[List[Any], Tuple[Any]],
-    type_name: str,
-    default_value: Optional[DefaultValue],
+    values: Union[List[Any], Tuple[Any]], type_name: str
 ) -> List[PrimitiveValue]:
-    return [_coerce_value(value, type_name, default_value) for value in values]
+    # An array field's default is the whole array, not a value for each element
+    return [_coerce_value(value, type_name, None) for value in values]
 
 
 def __repr__(self: Any) -> str:
