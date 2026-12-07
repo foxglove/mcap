@@ -1,8 +1,8 @@
 use std::io::IsTerminal as _;
-use std::io::Write as _;
 
 use anyhow::{Context, Result};
 
+use crate::byte_source::{self, ByteSource};
 use crate::cli::GetAttachmentCommand;
 use crate::context::CommandContext;
 use crate::{parse, source};
@@ -10,76 +10,214 @@ use crate::{parse, source};
 const PLEASE_REDIRECT: &str =
     "Binary output can screw up your terminal. Supply -o or redirect to a file or pipe";
 
+/// Most bytes of the attachment held in memory at once. A remote input takes one range request
+/// per block.
+const COPY_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Offset of the name's length prefix within an attachment record: the opcode and record length,
+/// then the log and create times.
+const NAME_LENGTH_OFFSET: u64 = 9 + 8 + 8;
+
 pub fn run(ctx: &CommandContext, args: GetAttachmentCommand) -> Result<()> {
     let source_options = source::SourceOptions::new(ctx.allow_remote_scan());
     if let Some(output) = args.output.as_deref() {
         source::ensure_distinct_local_input_output(&args.file, output)?;
     }
-    if let Some(remote) = source::try_open_remote_mcap(&args.file, source_options)? {
-        let index = select_attachment_index(
-            &remote.summary().attachment_indexes,
-            &args.name,
-            args.offset,
-        )?;
-        let bytes = remote.read_range(
-            index.offset,
-            usize::try_from(index.length)
-                .context("indexed record is too large to read on this platform")?,
-        )?;
-        let attachment = parse::parse_attachment_record(&bytes).with_context(|| {
-            format!(
-                "failed to read attachment {} at offset {}",
-                args.name, index.offset
-            )
-        })?;
-        write_attachment_data(attachment.data.as_ref(), args.output.as_deref())?;
-    } else {
-        let mcap = source::load_path(&args.file, source_options)?;
-        let parsed = parse::parse_mcap(&mcap)?;
-        let indexes = local_attachment_indexes(&mcap, parsed, &args.name)?;
-        let index = select_attachment_index(&indexes, &args.name, args.offset)?;
-        let attachment = mcap::read::attachment(&mcap, index).with_context(|| {
-            format!(
-                "failed to read attachment {} at offset {}",
-                args.name, index.offset
-            )
-        })?;
-        write_attachment_data(attachment.data.as_ref(), args.output.as_deref())?;
-    }
-
+    let mut input = byte_source::open_byte_source(&args.file, source_options)?;
+    let indexes: Vec<mcap::records::AttachmentIndex> =
+        parse::top_level_indexes(input.as_mut(), Some(&args.name))?;
+    let index = select_attachment_index(&indexes, &args.name, args.offset)?;
+    let read_context = || {
+        format!(
+            "failed to read attachment {} at offset {}",
+            args.name, index.offset
+        )
+    };
+    let start = AttachmentStart::read(input.as_mut(), index, COPY_BLOCK_BYTES)
+        .with_context(read_context)?;
+    // Opened once the record's header has checked out, so a bad index leaves an existing output
+    // file as it was.
+    let mut output = open_output(args.output.as_deref())?;
+    start
+        .copy_data(
+            input.as_mut(),
+            index,
+            COPY_BLOCK_BYTES,
+            output.writer.as_mut(),
+            &output.name,
+        )
+        .with_context(read_context)?;
     Ok(())
 }
 
-fn local_attachment_indexes(
-    mcap: &[u8],
-    parsed: parse::ParsedMcap,
-    name: &str,
-) -> Result<Vec<mcap::records::AttachmentIndex>> {
-    let missing_requested_name = !parsed
-        .attachment_indexes
-        .iter()
-        .any(|index| index.name == name);
-    if parse::attachment_indexes_need_scan(&parsed)
-        || (missing_requested_name && parsed.summary_available && parsed.statistics.is_none())
-    {
-        parse::warn_index_scan("attachment");
-        return parse::collect_attachment_indexes_linear(mcap);
-    }
-    Ok(parsed.attachment_indexes)
+/// Where the attachment data goes, and how to name it in a write error.
+struct Output {
+    writer: Box<dyn std::io::Write>,
+    name: String,
 }
 
-fn write_attachment_data(data: &[u8], output: Option<&std::path::Path>) -> Result<()> {
-    if let Some(output) = output {
-        std::fs::write(output, data)
-            .with_context(|| format!("failed to write attachment to '{}'", output.display()))?;
+fn open_output(output: Option<&std::path::Path>) -> Result<Output> {
+    if let Some(path) = output {
+        let name = format!("'{}'", path.display());
+        let file = std::fs::File::create(path)
+            .with_context(|| format!("failed to write attachment to {name}"))?;
+        Ok(Output {
+            writer: Box::new(file),
+            name,
+        })
     } else if std::io::stdout().is_terminal() {
         anyhow::bail!("{PLEASE_REDIRECT}");
     } else {
-        std::io::stdout()
-            .write_all(data)
-            .context("failed to write attachment to stdout")?;
+        Ok(Output {
+            writer: Box::new(std::io::stdout().lock()),
+            name: "stdout".to_string(),
+        })
     }
-    Ok(())
+}
+
+/// The first block of an attachment record, holding at least everything before the data.
+struct AttachmentStart {
+    bytes: Vec<u8>,
+    /// Offset of the data within the record.
+    data_start: usize,
+    data_len: u64,
+}
+
+impl AttachmentStart {
+    /// Reads the start of the attachment record `index` points at: `block_bytes` of it, or more
+    /// when the name and media type run longer than that.
+    fn read(
+        source: &mut dyn ByteSource,
+        index: &mcap::records::AttachmentIndex,
+        block_bytes: usize,
+    ) -> Result<Self> {
+        if index.offset.checked_add(index.length).is_none() {
+            return Err(mcap::McapError::BadIndex.into());
+        }
+        let mut bytes = source.read_exact_at(index.offset, block_len(index.length, block_bytes))?;
+        let record_len = match bytes.first_chunk::<9>() {
+            Some(prefix) if prefix[0] == mcap::records::op::ATTACHMENT => {
+                u64::from_le_bytes(*prefix.last_chunk().expect("9 bytes hold 8"))
+            }
+            _ => return Err(mcap::McapError::BadIndex.into()),
+        };
+        if record_len.checked_add(9) != Some(index.length) {
+            return Err(mcap::McapError::BadIndex.into());
+        }
+        // The data must leave room for the CRC that follows it.
+        let data_limit = index.length - 4;
+        let data_start = loop {
+            match data_start(&bytes) {
+                Ok(data_start) => break data_start,
+                Err(needed) if needed > data_limit => {
+                    return Err(mcap::McapError::BadIndex.into());
+                }
+                Err(needed) => {
+                    let needed = usize::try_from(needed)
+                        .context("attachment header is too large to read on this platform")?;
+                    bytes = source.read_exact_at(index.offset, needed)?;
+                }
+            }
+        };
+        if data_start as u64 > data_limit {
+            return Err(mcap::McapError::BadIndex.into());
+        }
+        let data_len = u64::from_le_bytes(
+            *bytes[..data_start]
+                .last_chunk()
+                .expect("the header ends with the data length"),
+        );
+        let available = data_limit - data_start as u64;
+        if data_len > available {
+            return Err(mcap::McapError::BadAttachmentLength {
+                header: data_len,
+                available,
+            }
+            .into());
+        }
+        Ok(Self {
+            bytes,
+            data_start,
+            data_len,
+        })
+    }
+
+    /// Writes the attachment's data to `output`, reading `block_bytes` of the record at a time,
+    /// and then checks the record's CRC. The data is written before the CRC can be checked, so a
+    /// CRC failure leaves the damaged data in the output.
+    fn copy_data(
+        self,
+        source: &mut dyn ByteSource,
+        index: &mcap::records::AttachmentIndex,
+        block_bytes: usize,
+        output: &mut dyn std::io::Write,
+        output_name: &str,
+    ) -> Result<()> {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.bytes[9..self.data_start]);
+        let data_end = self.data_start as u64 + self.data_len;
+        let crc_end = data_end + 4;
+        let mut saved_crc = Vec::with_capacity(4);
+
+        // Offsets are relative to the start of the record.
+        let mut block = self.bytes;
+        let mut block_start = 0u64;
+        let mut pos = self.data_start as u64;
+        loop {
+            let block_end = (block_start + block.len() as u64).min(crc_end);
+            let held = &block[(pos - block_start) as usize..(block_end - block_start) as usize];
+            let data_held = data_end.saturating_sub(pos).min(held.len() as u64) as usize;
+            let (data, crc) = held.split_at(data_held);
+            output
+                .write_all(data)
+                .with_context(|| format!("failed to write attachment to {output_name}"))?;
+            hasher.update(data);
+            saved_crc.extend_from_slice(crc);
+            pos = block_end;
+            if pos == crc_end {
+                break;
+            }
+            block =
+                source.read_exact_at(index.offset + pos, block_len(crc_end - pos, block_bytes))?;
+            block_start = pos;
+        }
+        output
+            .flush()
+            .with_context(|| format!("failed to write attachment to {output_name}"))?;
+
+        let saved = u32::from_le_bytes(saved_crc.try_into().expect("the CRC is 4 bytes"));
+        let calculated = hasher.finalize();
+        if saved != 0 && saved != calculated {
+            return Err(mcap::McapError::BadAttachmentCrc { saved, calculated }.into());
+        }
+        Ok(())
+    }
+}
+
+/// The length of the next block to read when `remaining` bytes are left.
+fn block_len(remaining: u64, block_bytes: usize) -> usize {
+    usize::try_from(remaining).map_or(block_bytes, |remaining| remaining.min(block_bytes))
+}
+
+/// Finds where the data starts in the attachment record that `bytes` is the start of, which is
+/// after the name, the media type and the data length. `Err` holds how much of the record it
+/// takes to tell, when that is more than `bytes`.
+fn data_start(bytes: &[u8]) -> std::result::Result<usize, u64> {
+    let string_len = |at: u64| -> std::result::Result<u64, u64> {
+        let end = at + 4;
+        let start = usize::try_from(at).map_err(|_| end)?;
+        let len = bytes
+            .get(start..)
+            .and_then(|rest| rest.first_chunk::<4>())
+            .ok_or(end)?;
+        Ok(u64::from(u32::from_le_bytes(*len)))
+    };
+    let media_type_length_offset = NAME_LENGTH_OFFSET + 4 + string_len(NAME_LENGTH_OFFSET)?;
+    let data_start = media_type_length_offset + 4 + string_len(media_type_length_offset)? + 8;
+    match usize::try_from(data_start) {
+        Ok(start) if start <= bytes.len() => Ok(start),
+        _ => Err(data_start),
+    }
 }
 
 fn select_attachment_index<'a>(
@@ -120,11 +258,11 @@ fn select_attachment_index<'a>(
 mod tests {
     use std::borrow::Cow;
 
-    use super::{local_attachment_indexes, select_attachment_index};
+    use super::{select_attachment_index, AttachmentStart};
+    use crate::byte_source::MemorySource;
     use crate::cli::GetAttachmentCommand;
     use crate::context::CommandContext;
-    use crate::parse;
-    use mcap::records::{AttachmentIndex, Statistics};
+    use mcap::records::AttachmentIndex;
 
     fn attachment(name: &str, offset: u64) -> AttachmentIndex {
         AttachmentIndex {
@@ -139,6 +277,50 @@ mod tests {
     }
 
     fn mcap_with_attachment() -> Vec<u8> {
+        mcap_with_attachment_data(b"payload")
+    }
+
+    /// Reads attachment "a" out of `mcap_bytes`, `block_bytes` at a time.
+    fn copy_attachment(mcap_bytes: Vec<u8>, block_bytes: usize) -> anyhow::Result<Vec<u8>> {
+        let mut source = MemorySource::new(mcap_bytes);
+        let indexes: Vec<AttachmentIndex> =
+            crate::parse::top_level_indexes(&mut source, Some("a")).expect("indexes");
+        let start = AttachmentStart::read(&mut source, &indexes[0], block_bytes)?;
+        let mut output = Vec::new();
+        start.copy_data(&mut source, &indexes[0], block_bytes, &mut output, "test")?;
+        Ok(output)
+    }
+
+    #[test]
+    fn copies_data_in_blocks_smaller_than_the_header_and_the_data() {
+        let data: Vec<u8> = (0..=255).collect();
+        // One block holds the whole record, 16 bytes holds neither the header nor the data, and
+        // 37 leaves the CRC split across two blocks.
+        for block_bytes in [1 << 20, 16, 37] {
+            let output = copy_attachment(mcap_with_attachment_data(&data), block_bytes)
+                .expect("attachment should copy");
+            assert_eq!(output, data, "block size {block_bytes}");
+        }
+    }
+
+    #[test]
+    fn reports_data_that_fails_the_crc() {
+        let data = [0xAB; 64];
+        let mut mcap_bytes = mcap_with_attachment_data(&data);
+        let at = mcap_bytes
+            .windows(data.len())
+            .position(|window| window == data)
+            .expect("attachment data");
+        mcap_bytes[at] ^= 0xFF;
+
+        let err = copy_attachment(mcap_bytes, 16).expect_err("damaged data should fail");
+        assert!(matches!(
+            err.downcast_ref::<mcap::McapError>(),
+            Some(mcap::McapError::BadAttachmentCrc { .. })
+        ));
+    }
+
+    fn mcap_with_attachment_data(data: &[u8]) -> Vec<u8> {
         let mut mcap_bytes = Vec::new();
         {
             let mut writer =
@@ -149,7 +331,7 @@ mod tests {
                     create_time: 1,
                     name: "a".to_string(),
                     media_type: "application/octet-stream".to_string(),
-                    data: Cow::Borrowed(b"payload"),
+                    data: Cow::Borrowed(data),
                 })
                 .expect("attachment");
             writer.finish().expect("finish");
@@ -228,68 +410,5 @@ mod tests {
         let err = select_attachment_index(&indexes, "a", Some(999))
             .expect_err("single record should enforce provided offset");
         assert_eq!(err.to_string(), "failed to find attachment a at offset 999");
-    }
-
-    #[test]
-    fn missing_name_does_not_scan_when_attachment_indexes_are_complete() {
-        let parsed = parse::ParsedMcap {
-            summary_available: true,
-            statistics: Some(Statistics {
-                attachment_count: 1,
-                ..Default::default()
-            }),
-            attachment_indexes: vec![attachment("a", 10)],
-            ..Default::default()
-        };
-
-        let indexes =
-            local_attachment_indexes(&[], parsed, "missing").expect("complete index is enough");
-        assert_eq!(indexes.len(), 1);
-        assert_eq!(indexes[0].name, "a");
-    }
-
-    #[test]
-    fn missing_name_does_not_rescan_summaryless_input() {
-        let parsed = parse::ParsedMcap {
-            attachment_indexes: vec![attachment("a", 10)],
-            ..Default::default()
-        };
-
-        let indexes =
-            local_attachment_indexes(&[], parsed, "missing").expect("linear parse is complete");
-        assert_eq!(indexes.len(), 1);
-        assert_eq!(indexes[0].name, "a");
-    }
-
-    #[test]
-    fn missing_name_scans_when_attachment_index_completeness_is_unknown() {
-        let mut mcap_bytes = Vec::new();
-        {
-            let mut writer = mcap::WriteOptions::new()
-                .emit_summary_records(false)
-                .emit_summary_offsets(false)
-                .emit_attachment_indexes(false)
-                .create(std::io::Cursor::new(&mut mcap_bytes))
-                .expect("writer");
-            writer
-                .attach(&mcap::Attachment {
-                    log_time: 1,
-                    create_time: 1,
-                    name: "a".to_string(),
-                    media_type: "application/octet-stream".to_string(),
-                    data: Cow::Borrowed(b"payload"),
-                })
-                .expect("attachment");
-            writer.finish().expect("finish");
-        }
-        let parsed = parse::ParsedMcap {
-            summary_available: true,
-            ..Default::default()
-        };
-
-        let indexes =
-            local_attachment_indexes(&mcap_bytes, parsed, "missing").expect("linear scan");
-        assert_eq!(indexes.len(), 1);
-        assert_eq!(indexes[0].name, "a");
     }
 }
