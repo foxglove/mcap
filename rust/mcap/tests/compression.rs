@@ -53,3 +53,34 @@ fn zstd_round_trip() -> Result<()> {
 fn lz4_round_trip() -> Result<()> {
     round_trip(Some(mcap::Compression::Lz4))
 }
+
+#[cfg(feature = "lz4")]
+#[test]
+fn lz4_chunks_decode_with_liblz4() -> Result<()> {
+    use std::io::Read;
+
+    let mapped = mcap_test_file()?;
+    let mut tmp = tempfile()?;
+    let mut writer = mcap::WriteOptions::new()
+        .compression(Some(mcap::Compression::Lz4))
+        .chunk_size(Some(16 * 1024))
+        .create(BufWriter::new(&mut tmp))?;
+    for m in mcap::MessageStream::new(&mapped)? {
+        writer.write(&m?)?;
+    }
+    drop(writer);
+    let ours = read_back(&mut tmp)?;
+
+    let mut chunks = 0;
+    for record in mcap::read::LinearReader::new(&ours)? {
+        if let mcap::records::Record::Chunk { header, data } = record? {
+            let mut uncompressed = Vec::new();
+            lz4::Decoder::new(&data[..])?.read_to_end(&mut uncompressed)?;
+            assert_eq!(uncompressed.len() as u64, header.uncompressed_size);
+            assert_eq!(crc32fast::hash(&uncompressed), header.uncompressed_crc);
+            chunks += 1;
+        }
+    }
+    assert!(chunks > 1);
+    Ok(())
+}

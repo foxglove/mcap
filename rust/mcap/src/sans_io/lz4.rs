@@ -360,3 +360,164 @@ fn read_le<const N: usize>(src: &[u8], at: usize) -> Option<[u8; N]> {
 fn lz4_error(err: impl std::fmt::Display) -> McapError {
     McapError::DecompressionError(format!("lz4: {err}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use lz4::{BlockMode, BlockSize, ContentChecksum, EncoderBuilder};
+
+    use super::*;
+    use crate::sans_io::decompressor::stream_chunk;
+
+    /// Compressible bytes with matches up to 64 KiB back, so that the blocks of a linked frame
+    /// reference earlier blocks.
+    fn sample_data(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491_u32;
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            if WINDOW_SIZE < data.len() && state % 4 == 0 {
+                let distance = (state >> 8) as usize % (WINDOW_SIZE - 4) + 4;
+                for _ in 0..(state >> 2) % 64 + 4 {
+                    data.push(data[data.len() - distance]);
+                }
+            } else {
+                data.push(b'a' + (state % 16) as u8);
+            }
+        }
+        data.truncate(len);
+        data
+    }
+
+    fn liblz4_compress(data: &[u8], builder: &EncoderBuilder) -> Vec<u8> {
+        let mut encoder = builder.build(Vec::new()).unwrap();
+        encoder.write_all(data).unwrap();
+        let (compressed, result) = encoder.finish();
+        result.unwrap();
+        compressed
+    }
+
+    fn decompress_whole(src: &[u8], uncompressed_len: usize) -> McapResult<Vec<u8>> {
+        let mut dst = vec![0; uncompressed_len];
+        stream_chunk(&mut Lz4Decoder::new(), src, &mut dst)?;
+        Ok(dst)
+    }
+
+    /// Decodes `src` into a few bytes of output at a time, and passes one more byte of input
+    /// whenever the decoder asks for more.
+    fn decompress_dribbled(src: &[u8], uncompressed_len: usize) -> McapResult<Vec<u8>> {
+        let mut decoder = Lz4Decoder::new();
+        let mut dst = vec![0; uncompressed_len];
+        let (mut consumed, mut available, mut wrote) = (0, 0, 0);
+        while wrote < dst.len() {
+            let dst_end = dst.len().min(wrote + 1 + wrote % 7);
+            let res = decoder.decompress(&src[consumed..available], &mut dst[wrote..dst_end])?;
+            if res.consumed == 0 && res.wrote == 0 {
+                assert!(
+                    available < src.len(),
+                    "no progress with all input available"
+                );
+                available += 1;
+            }
+            consumed += res.consumed;
+            wrote += res.wrote;
+        }
+        Ok(dst)
+    }
+
+    #[test]
+    fn decodes_liblz4_frames() {
+        let data = sample_data(1_500_000);
+        let mut writer_settings = EncoderBuilder::new();
+        writer_settings.block_checksum(lz4::liblz4::BlockChecksum::NoBlockChecksum);
+        let mut independent = EncoderBuilder::new();
+        independent
+            .block_mode(BlockMode::Independent)
+            .checksum(ContentChecksum::NoChecksum);
+        let mut high_compression = EncoderBuilder::new();
+        high_compression
+            .block_size(BlockSize::Max256KB)
+            .level(9)
+            .content_size(data.len() as u64);
+        let mut large_blocks = EncoderBuilder::new();
+        large_blocks
+            .block_size(BlockSize::Max1MB)
+            .block_mode(BlockMode::Independent);
+        let mut largest_blocks = EncoderBuilder::new();
+        largest_blocks.block_size(BlockSize::Max4MB).level(12);
+
+        for builder in [
+            writer_settings,
+            independent,
+            high_compression,
+            large_blocks,
+            largest_blocks,
+        ] {
+            let compressed = liblz4_compress(&data, &builder);
+            assert!(decompress_whole(&compressed, data.len()).unwrap() == data);
+            assert!(decompress_dribbled(&compressed, data.len()).unwrap() == data);
+        }
+    }
+
+    #[test]
+    fn decodes_frames_after_frames_and_skippable_frames() {
+        let first = sample_data(100_000);
+        let second = sample_data(70_000);
+        let mut src = liblz4_compress(&first, &EncoderBuilder::new());
+        src.extend_from_slice(&0x184D_2A5Fu32.to_le_bytes());
+        src.extend_from_slice(&3u32.to_le_bytes());
+        src.extend_from_slice(b"abc");
+        src.extend_from_slice(&liblz4_compress(&second, &EncoderBuilder::new()));
+        let expected = [first, second].concat();
+
+        assert!(decompress_whole(&src, expected.len()).unwrap() == expected);
+        assert!(decompress_dribbled(&src, expected.len()).unwrap() == expected);
+    }
+
+    #[test]
+    fn checksum_mismatches_and_truncated_frames_are_errors() {
+        let data = sample_data(100_000);
+        let mut builder = EncoderBuilder::new();
+        builder.block_checksum(lz4::liblz4::BlockChecksum::BlockChecksumEnabled);
+        let src = liblz4_compress(&data, &builder);
+        fn is_decompression_error<T>(res: McapResult<T>) -> bool {
+            matches!(res, Err(McapError::DecompressionError(_)))
+        }
+
+        // The content checksum is only checked when the caller asks for output past the content.
+        let mut corrupt = src.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let mut dst = vec![0; data.len() + 1];
+        assert!(is_decompression_error(
+            Lz4Decoder::new().decompress(&corrupt, &mut dst)
+        ));
+
+        let mut corrupt = src.clone();
+        corrupt[MIN_HEADER_SIZE + BLOCK_HEADER_SIZE] ^= 1;
+        assert!(is_decompression_error(decompress_whole(
+            &corrupt,
+            data.len()
+        )));
+
+        let truncated = &src[..src.len() / 2];
+        assert!(decompress_whole(truncated, data.len()).is_err());
+    }
+
+    #[test]
+    fn reset_starts_a_new_frame() {
+        let data = sample_data(100_000);
+        let src = liblz4_compress(&data, &EncoderBuilder::new());
+        let mut decoder = Lz4Decoder::new();
+        let mut dst = vec![0; 1000];
+        decoder.decompress(&src, &mut dst).unwrap();
+        decoder.reset().unwrap();
+        assert_eq!(decoder.next_read_size(), MIN_HEADER_SIZE);
+
+        let mut dst = vec![0; data.len()];
+        stream_chunk(&mut decoder, &src, &mut dst).unwrap();
+        assert!(dst == data);
+    }
+}
