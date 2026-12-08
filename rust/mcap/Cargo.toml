@@ -22,9 +22,11 @@ num_cpus = "1.13"
 paste = "1.0"
 thiserror = "2.0"
 lz4 = { version = "1.28", optional = true }
+lz4_flex = { version = "0.14", optional = true, default-features = false, features = ["frame"] }
 tokio = { version = "1", features = ["io-util"] , optional = true }
 static_assertions = "1.1.0"
 bimap = "0.6.3"
+twox-hash = { version = "2", optional = true, default-features = false, features = ["xxhash32"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 zstd = { version = "0.14", features = ["wasm"], optional = true }
@@ -35,7 +37,10 @@ zstd = { version = "0.14", features = ["zstdmt"], optional = true }
 [features]
 default = ["zstd", "lz4"]
 zstd = ["dep:zstd"]
-lz4 = ["dep:lz4"]
+# LZ4 chunk compression, in pure Rust.
+lz4 = ["dep:lz4_flex", "dep:twox-hash"]
+# Use the C liblz4 for LZ4 chunk compression instead, which supports compression levels.
+liblz4 = ["lz4", "dep:lz4"]
 tokio = [ "dep:tokio"]
 
 [dev-dependencies]

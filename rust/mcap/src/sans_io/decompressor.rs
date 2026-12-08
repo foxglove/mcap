@@ -83,8 +83,10 @@ impl Decompressors {
         Self(vec![
             #[cfg(feature = "zstd")]
             Box::new(crate::sans_io::zstd::ZstdDecoder::new()),
-            #[cfg(feature = "lz4")]
+            #[cfg(all(feature = "lz4", not(feature = "liblz4")))]
             Box::new(crate::sans_io::lz4::Lz4Decoder::new()),
+            #[cfg(feature = "liblz4")]
+            Box::new(crate::sans_io::liblz4::Lz4Decoder::new()),
         ])
     }
 

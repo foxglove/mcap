@@ -12,8 +12,11 @@ pub use linear_reader::{LinearReadEvent, LinearReader, LinearReaderOptions};
 pub use message_reader::{MessageReadEvent, MessageReader};
 pub use summary_reader::{SummaryReadEvent, SummaryReader, SummaryReaderOptions};
 
-#[cfg(feature = "lz4")]
+#[cfg(all(feature = "lz4", not(feature = "liblz4")))]
 mod lz4;
+
+#[cfg(feature = "liblz4")]
+mod liblz4;
 
 #[cfg(feature = "zstd")]
 mod zstd;

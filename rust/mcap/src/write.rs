@@ -1615,7 +1615,11 @@ enum Compressor<W: Write> {
     // zio::Writer directly instead.
     #[cfg(feature = "zstd")]
     Zstd(zio::Writer<W, zraw::Encoder<'static>>),
-    #[cfg(feature = "lz4")]
+    // Boxed because the encoder keeps its frame state inline, which would make this enum, and
+    // every writer state that holds it, much larger.
+    #[cfg(all(feature = "lz4", not(feature = "liblz4")))]
+    Lz4(Box<lz4_flex::frame::FrameEncoder<W>>),
+    #[cfg(feature = "liblz4")]
     Lz4(lz4::Encoder<W>),
 }
 
@@ -1629,7 +1633,12 @@ impl<W: Write> Compressor<W> {
                 let (writer, enc) = w.into_inner();
                 (writer, result, Some(enc))
             }
-            #[cfg(feature = "lz4")]
+            #[cfg(all(feature = "lz4", not(feature = "liblz4")))]
+            Compressor::Lz4(mut w) => {
+                let result = w.try_finish().map_err(io::Error::from);
+                ((*w).into_inner(), result, Default::default())
+            }
+            #[cfg(feature = "liblz4")]
             Compressor::Lz4(w) => {
                 let (w, result) = w.finish();
                 (w, result, Default::default())
@@ -1642,7 +1651,9 @@ impl<W: Write> Compressor<W> {
             Compressor::Null(w) => w,
             #[cfg(feature = "zstd")]
             Compressor::Zstd(w) => w.into_inner().0,
-            #[cfg(feature = "lz4")]
+            #[cfg(all(feature = "lz4", not(feature = "liblz4")))]
+            Compressor::Lz4(w) => (*w).into_inner(),
+            #[cfg(feature = "liblz4")]
             Compressor::Lz4(w) => w.finish().0,
         }
     }
@@ -1744,7 +1755,24 @@ impl<W: Write + Seek> ChunkWriter<W> {
                 };
                 Compressor::Zstd(zio::Writer::new(sink, enc))
             }
-            #[cfg(feature = "lz4")]
+            #[cfg(all(feature = "lz4", not(feature = "liblz4")))]
+            Some(Compression::Lz4) => {
+                // lz4_flex has a single compression level, so `compression_level` does not apply.
+                let _ = compression_level;
+                // lz4_flex writes its frame header, in a single write, on the first write to
+                // the encoder, and considers the frame started even if that write fails. Hold
+                // the frame header in memory, as for liblz4 below, so that the write cannot fail.
+                let mut sink = sink;
+                sink.get_mut().hold_frame_header();
+                // The same frame settings as the liblz4 encoder below.
+                let frame_info = lz4_flex::frame::FrameInfo::new()
+                    .block_mode(lz4_flex::frame::BlockMode::Linked)
+                    .content_checksum(true);
+                Compressor::Lz4(Box::new(lz4_flex::frame::FrameEncoder::with_frame_info(
+                    frame_info, sink,
+                )))
+            }
+            #[cfg(feature = "liblz4")]
             Some(Compression::Lz4) => {
                 // The lz4 encoder writes its frame header, in a single write, during build(),
                 // and drops the sink if that write fails. Have the sink hold the frame header in
