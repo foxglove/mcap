@@ -884,11 +884,13 @@ describe("McapStreamReader", () => {
   });
 
   it("yields records with unknown opcodes", () => {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- deliberately unknown opcode
     const chunkedUnknownRecord = record(0x81 as Opcode, [5, 6, 7, 8]);
 
     const fullMcap = new Uint8Array([
       ...MCAP_MAGIC,
       // custom op code
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- deliberately unknown opcode
       ...record(0x80 as Opcode, [1, 2, 3, 4]),
       ...record(Opcode.CHUNK, [
         ...uint64LE(0n), // start_time

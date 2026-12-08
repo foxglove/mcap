@@ -91,6 +91,7 @@ describe("McapWriter", () => {
         publishTime: 1n,
       },
     ]);
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- covers the deprecated alias
     await expect(collect(reader.readMessages({ endTime: 0n }))).resolves.toEqual([
       {
         type: "Message",
@@ -101,6 +102,7 @@ describe("McapWriter", () => {
         publishTime: 0n,
       },
     ]);
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- covers the deprecated alias
     await expect(collect(reader.readMessages({ startTime: 1n }))).resolves.toEqual([
       {
         type: "Message",
