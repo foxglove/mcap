@@ -159,8 +159,7 @@ export class ChunkCursor {
           `Record at offset ${offset} with length ${fullLength} extends beyond chunk bounds (chunk data length ${chunkLength}) in chunk at offset ${this.chunkIndex.chunkStartOffset}`,
         );
       }
-      const opcode: Opcode = chunkView.getUint8(offset);
-      if (opcode === Opcode.MESSAGE) {
+      if (chunkView.getUint8(offset) === (Opcode.MESSAGE as number)) {
         if (recordLength < messageFieldsLength) {
           throw new Error(
             `Message record at offset ${offset} is too short (${recordLength} bytes) in chunk at offset ${this.chunkIndex.chunkStartOffset}`,
