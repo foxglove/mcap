@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -8,7 +7,6 @@ use anyhow::{bail, Context, Result};
 use binrw::BinRead;
 use futures_util::TryStreamExt;
 use mcap::records::{self, Record};
-use memmap2::Mmap;
 use object_store::{
     path::Path as ObjectStorePath, Attribute, BackoffConfig, ClientConfigKey, GetOptions, GetRange,
     ObjectStore, ObjectStoreExt, ObjectStoreScheme, RetryConfig,
@@ -59,42 +57,6 @@ const _: () = assert!(
 // Any delivered bytes reset the budget, so only a dead connection exhausts it.
 const REMOTE_DOWNLOAD_NO_PROGRESS_ATTEMPTS: usize = 5;
 
-pub enum InputData {
-    Mapped(Mmap),
-    TempMapped {
-        mmap: Mmap,
-        // Keep the temporary file alive for at least as long as the mmap. Fields drop in
-        // declaration order, so this is dropped after `mmap`.
-        #[allow(dead_code)]
-        temp_file: NamedTempFile,
-    },
-}
-
-impl std::fmt::Debug for InputData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InputData")
-            .field("len", &self.as_slice().len())
-            .finish()
-    }
-}
-
-impl std::ops::Deref for InputData {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl InputData {
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            InputData::Mapped(mmap) => mmap.as_ref(),
-            InputData::TempMapped { mmap, .. } => mmap.as_ref(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceOptions {
     pub allow_remote_scan: bool,
@@ -135,34 +97,6 @@ impl MaterializedInput {
                 .expect("materialized input should have a path")
         }
     }
-}
-
-pub struct RemoteMcap {
-    reader: RemoteRangeReader,
-    summary: mcap::Summary,
-    omitted_channels: BTreeMap<u16, String>,
-}
-
-impl RemoteMcap {
-    pub fn summary(&self) -> &mcap::Summary {
-        &self.summary
-    }
-
-    /// Channels the summary named but could not define, by id (see
-    /// [`parse::ParsedSummary::omitted_channels`]).
-    pub fn omitted_channels(&self) -> &BTreeMap<u16, String> {
-        &self.omitted_channels
-    }
-
-    pub fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
-        self.reader.read_range(offset, length)
-    }
-}
-
-pub fn map_file(path: &Path) -> anyhow::Result<Mmap> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("couldn't open '{}'", path.display()))?;
-    unsafe { Mmap::map(&file) }.with_context(|| format!("couldn't map '{}'", path.display()))
 }
 
 pub fn ensure_distinct_local_input_output(input: &Path, output: &Path) -> Result<()> {
@@ -251,12 +185,15 @@ fn local_paths_have_same_file_id(_input: &Path, _output: &Path) -> Result<bool> 
 
 pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<ParsedMcap> {
     if is_remote_url(path) {
+        let mut stats_scan_fallback = false;
         match open_remote_range_reader(path)? {
             Some(mut reader) => {
                 if let Some(summary_bytes) = read_summary_bytes_from_remote(&mut reader, options)
                     .map_err(|err| remote_read_error(path, err))?
                 {
-                    let header = read_header_from_seekable(&mut reader)?;
+                    let header = read_header_from_seekable(&mut reader).map_err(|err| {
+                        remote_read_error(path, classify_remote_summary_error(&reader, err))
+                    })?;
                     let parsed = parse::parsed_mcap_from_summary_section(header, &summary_bytes)
                         .map_err(|err| {
                             remote_read_error(path, classify_remote_summary_error(&reader, err))
@@ -267,8 +204,8 @@ pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<Parse
                     {
                         return Ok(parsed);
                     }
-                }
-                if !options.allow_remote_scan {
+                    stats_scan_fallback = true;
+                } else if !options.allow_remote_scan {
                     bail!(
                         "failed to read {}\nRemote file has no summary section; reading without one requires opt-in; {}",
                         redacted_display(path),
@@ -285,27 +222,26 @@ pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<Parse
             }
             None => {}
         }
+
+        // Remote linear / stats-scan fallback via ByteSource (no mmap).
+        let mut source = crate::byte_source::open_byte_source(path, options)?;
+        let header = crate::byte_source::read_header(source.as_mut())
+            .map_err(|err| remote_read_error(path, err))?;
+        if stats_scan_fallback {
+            eprintln!(
+                "Warning: Statistics record not available; full scan may be slow. Run `mcap doctor` for details."
+            );
+        } else {
+            eprintln!(
+                "Warning: summary section not available; full scan may be slow. Run `mcap doctor` for details."
+            );
+        }
+        return parse::parse_mcap_linear_from_byte_source(source.as_mut(), header)
+            .map_err(|err| remote_read_error(path, err));
     }
 
-    let mcap = load_path(path, options)?;
-    let parsed = parse::parse_mcap_with_scan_fallback(&mcap, options.scan_data_without_statistics);
-    if is_remote_url(path) {
-        parsed.map_err(|err| remote_read_error(path, err))
-    } else {
-        parsed
-    }
-}
-
-pub fn load_path(path: &Path, options: SourceOptions) -> Result<InputData> {
-    if is_remote_url(path) {
-        let materialized = materialize_input(path, options)?;
-        let mmap = map_file(materialized.path())?;
-        let temp_file = materialized
-            .temp_file
-            .expect("remote materialized input should have a temp file");
-        return Ok(InputData::TempMapped { temp_file, mmap });
-    }
-    Ok(InputData::Mapped(map_file(path)?))
+    let mut source = crate::byte_source::open_byte_source(path, options)?;
+    parse::parse_mcap_from_byte_source(source.as_mut(), options)
 }
 
 pub fn materialize_input(path: &Path, options: SourceOptions) -> Result<MaterializedInput> {
@@ -342,39 +278,6 @@ pub fn materialize_input(path: &Path, options: SourceOptions) -> Result<Material
         temp_file: Some(temp_file),
         local_path: None,
     })
-}
-
-pub fn try_open_remote_mcap(path: &Path, options: SourceOptions) -> Result<Option<RemoteMcap>> {
-    if !is_remote_url(path) {
-        return Ok(None);
-    }
-    let Some(mut reader) = open_remote_range_reader(path)? else {
-        if !options.allow_remote_scan {
-            bail!(
-                "{}: remote server does not support range requests; {}",
-                redacted_display(path),
-                remote_scan_opt_in_suffix()
-            );
-        }
-        return Ok(None);
-    };
-    let Some(parsed) = read_summary_from_remote(&mut reader, options)
-        .map_err(|err| remote_read_error(path, err))?
-    else {
-        if !options.allow_remote_scan {
-            bail!(
-                "failed to read {}\nRemote file has no summary section; reading without one requires opt-in; {}",
-                redacted_display(path),
-                remote_scan_opt_in_suffix()
-            );
-        }
-        return Ok(None);
-    };
-    Ok(Some(RemoteMcap {
-        reader,
-        summary: parsed.summary,
-        omitted_channels: parsed.omitted_channels,
-    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1511,13 +1414,19 @@ pub(crate) fn require_remote_scan_allowed(path: &Path, options: SourceOptions) -
     );
 }
 
+/// Whether a reader may scan the whole of `source` or read its message chunks. A source with an
+/// indexed-read budget was opened without `--allow-remote-scan`, so it may not.
+pub(crate) fn scan_allowed(source: &dyn crate::byte_source::ByteSource) -> bool {
+    source.indexed_read_budget().is_none()
+}
+
 /// Errors when `source` may not be scanned: it has an indexed-read budget, so it is a remote
 /// opened without `--allow-remote-scan`. `reason` says why the scan is needed.
 pub(crate) fn require_remote_scan_for_linear(
     source: &dyn crate::byte_source::ByteSource,
     reason: &str,
 ) -> Result<()> {
-    if source.indexed_read_budget().is_some() {
+    if !scan_allowed(source) {
         bail!(
             "{}: {reason}; remote file requires a full scan; {}",
             source.display_name(),
@@ -1525,18 +1434,6 @@ pub(crate) fn require_remote_scan_for_linear(
         );
     }
     Ok(())
-}
-
-fn read_summary_from_remote(
-    reader: &mut RemoteRangeReader,
-    options: SourceOptions,
-) -> Result<Option<parse::ParsedSummary>> {
-    let Some(summary_bytes) = read_summary_bytes_from_remote(reader, options)? else {
-        return Ok(None);
-    };
-    parse::parse_summary_section(&summary_bytes)
-        .map(Some)
-        .map_err(|err| classify_remote_summary_error(reader, err))
 }
 
 fn read_summary_bytes_from_remote(
@@ -1723,7 +1620,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use super::load_path;
+    use super::materialize_input;
     use crate::render::human_bytes;
     use mcap::records;
     use object_store::ObjectStoreExt;
@@ -2211,8 +2108,9 @@ mod tests {
     #[test]
     fn remote_errors_redact_query_strings() {
         let url = "http://127.0.0.1:1/demo.mcap?X-Amz-Signature=secret-token";
-        let err = load_path(Path::new(url), super::SourceOptions::default())
-            .expect_err("remote scan rejection should report redacted URL");
+        let err = materialize_input(Path::new(url), super::SourceOptions::default())
+            .err()
+            .expect("remote scan rejection should report redacted URL");
         assert!(!err.to_string().contains("secret-token"));
         assert!(!err.to_string().contains("X-Amz-Signature"));
     }
@@ -2220,8 +2118,9 @@ mod tests {
     #[test]
     fn remote_errors_redact_userinfo() {
         let url = "http://AKIA:secret@127.0.0.1:1/demo.mcap";
-        let err = load_path(Path::new(url), super::SourceOptions::default())
-            .expect_err("remote scan rejection should report redacted URL");
+        let err = materialize_input(Path::new(url), super::SourceOptions::default())
+            .err()
+            .expect("remote scan rejection should report redacted URL");
         assert!(!err.to_string().contains("AKIA"));
         assert!(!err.to_string().contains("secret"));
         assert!(err.to_string().contains("http://127.0.0.1:1/demo.mcap"));
@@ -2230,18 +2129,20 @@ mod tests {
     #[test]
     fn remote_http_input_requires_remote_scan_opt_in() {
         let url = serve_http(b"hello remote", true);
-        let err = load_path(Path::new(&url), super::SourceOptions::default())
-            .expect_err("remote full read should require opt-in");
+        let err = materialize_input(Path::new(&url), super::SourceOptions::default())
+            .err()
+            .expect("remote full read should require opt-in");
         assert!(err.to_string().contains("--allow-remote-scan"));
     }
 
     #[test]
     fn remote_object_store_input_requires_remote_scan_opt_in_before_network() {
-        let err = load_path(
+        let err = materialize_input(
             Path::new("s3://bucket/demo.mcap?X-Amz-Signature=secret-token"),
             super::SourceOptions::default(),
         )
-        .expect_err("cloud remote full read should require opt-in");
+        .err()
+        .expect("cloud remote full read should require opt-in");
         assert!(err.to_string().contains("--allow-remote-scan"));
         assert!(!err.to_string().contains("secret-token"));
         assert!(!err.to_string().contains("X-Amz-Signature"));
@@ -2250,9 +2151,12 @@ mod tests {
     #[test]
     fn remote_http_input_reads_entire_file() {
         let url = serve_http(b"hello remote", true);
-        let input =
-            load_path(Path::new(&url), super::SourceOptions::new(true)).expect("remote read");
-        assert_eq!(input.as_slice(), b"hello remote");
+        let input = materialize_input(Path::new(&url), super::SourceOptions::new(true))
+            .expect("remote read");
+        assert_eq!(
+            std::fs::read(input.path()).expect("read materialized"),
+            b"hello remote"
+        );
     }
 
     #[test]
@@ -2664,8 +2568,9 @@ mod tests {
     #[test]
     fn remote_http_input_rejects_gzip_content_encoding() {
         let url = serve_http_with_headers(b"hello remote", false, &[("Content-Encoding", "gzip")]);
-        let err = load_path(Path::new(&url), super::SourceOptions::new(true))
-            .expect_err("gzip-encoded remote read should fail");
+        let err = materialize_input(Path::new(&url), super::SourceOptions::new(true))
+            .err()
+            .expect("gzip-encoded remote read should fail");
         let message = format!("{err:#}");
         assert!(message.contains("MCAP remote reads require identity encoding"));
     }
@@ -2830,11 +2735,13 @@ mod tests {
         }
         let body: &'static [u8] = Box::leak(buffer.into_boxed_slice());
         let url = serve_http_with_headers(body, true, &[("Content-Encoding", "gzip")]);
-        let err =
-            match super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default()) {
-                Ok(_) => panic!("gzip-encoded range probe should fail"),
-                Err(err) => err,
-            };
+        let err = match crate::byte_source::open_byte_source(
+            Path::new(&url),
+            super::SourceOptions::default(),
+        ) {
+            Ok(_) => panic!("gzip-encoded range probe should fail"),
+            Err(err) => err,
+        };
         let message = format!("{err:#}");
         assert!(message.contains("MCAP remote reads require identity encoding"));
     }
@@ -2885,11 +2792,13 @@ mod tests {
             ..TestHttpServer::new(body)
         }
         .serve();
-        let err =
-            match super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default()) {
-                Ok(_) => panic!("unknown range total should surface as an error, not a bogus size"),
-                Err(err) => err,
-            };
+        let err = match crate::byte_source::open_byte_source(
+            Path::new(&url),
+            super::SourceOptions::default(),
+        ) {
+            Ok(_) => panic!("unknown range total should surface as an error, not a bogus size"),
+            Err(err) => err,
+        };
         let message = format!("{err:#}");
         assert!(message.contains("Failed while fetching range from"));
     }
@@ -2949,13 +2858,14 @@ mod tests {
     #[test]
     fn remote_summary_read_requires_scan_for_oversized_summary_section() {
         let url = serve_http(oversized_summary_body(), true);
+        let mut reader = super::open_remote_range_reader(Path::new(&url))
+            .expect("remote open")
+            .expect("range support");
         let err =
-            match super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default()) {
-                Ok(_) => panic!("oversized remote summary should require scan opt-in"),
-                Err(err) => err,
-            };
+            super::read_summary_bytes_from_remote(&mut reader, super::SourceOptions::default())
+                .expect_err("oversized remote summary should require scan opt-in");
         let message = format!("{err:#}");
-        assert!(message.contains("Remote summary section"));
+        assert!(message.contains("remote summary section"));
         assert!(message.contains("--allow-remote-scan"));
     }
 
@@ -3225,11 +3135,14 @@ mod tests {
         let (buffer, channel_id) = summary_mcap_with_channel();
         let body: &'static [u8] = Box::leak(buffer.into_boxed_slice());
         let url = serve_http(body, true);
-        let remote = super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default())
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::default())
+                .expect("remote open");
+        let summary = crate::byte_source::read_summary(source.as_mut())
             .expect("remote summary read")
             .expect("summary should be present");
 
-        assert!(remote.summary().channels.contains_key(&channel_id));
+        assert!(summary.channels.contains_key(&channel_id));
     }
 
     #[test]
@@ -3239,10 +3152,16 @@ mod tests {
         let (buffer, channel_id) = summary_mcap_with_channel();
         let body: &'static [u8] = Box::leak(buffer.into_boxed_slice());
         let (url, requests) = serve_http_counting(body, true);
-        let remote = super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default())
-            .expect("remote summary read")
-            .expect("summary should be present");
-        assert!(remote.summary().channels.contains_key(&channel_id));
+        let mut reader = super::open_remote_range_reader(Path::new(&url))
+            .expect("remote open")
+            .expect("range support");
+        let summary_bytes =
+            super::read_summary_bytes_from_remote(&mut reader, super::SourceOptions::default())
+                .expect("remote summary read")
+                .expect("summary should be present");
+        let summary = crate::parse::parsed_mcap_from_summary_section(None, &summary_bytes)
+            .expect("parse summary section");
+        assert!(summary.channels.contains_key(&channel_id));
         assert_eq!(
             requests.load(Ordering::SeqCst),
             1,
@@ -3256,10 +3175,13 @@ mod tests {
         // entirely from the prefetched bytes, with no back-fill range read.
         let (buffer, channel_id) = summary_mcap_with_channel();
         let mut reader = object_store_memory_reader_with_tail(buffer, 0);
-        let summary = super::read_summary_from_remote(&mut reader, super::SourceOptions::default())
-            .expect("summary read")
-            .expect("summary should be present");
-        assert!(summary.summary.channels.contains_key(&channel_id));
+        let summary_bytes =
+            super::read_summary_bytes_from_remote(&mut reader, super::SourceOptions::default())
+                .expect("summary read")
+                .expect("summary should be present");
+        let summary = crate::parse::parsed_mcap_from_summary_section(None, &summary_bytes)
+            .expect("parse summary section");
+        assert!(summary.channels.contains_key(&channel_id));
     }
 
     #[test]
@@ -3280,10 +3202,13 @@ mod tests {
         assert!(tail_start <= footer_start as u64);
 
         let mut reader = object_store_memory_reader_with_tail(buffer, tail_start);
-        let summary = super::read_summary_from_remote(&mut reader, super::SourceOptions::default())
-            .expect("summary read with back-fill")
-            .expect("summary should be present");
-        assert!(summary.summary.channels.contains_key(&channel_id));
+        let summary_bytes =
+            super::read_summary_bytes_from_remote(&mut reader, super::SourceOptions::default())
+                .expect("summary read with back-fill")
+                .expect("summary should be present");
+        let summary = crate::parse::parsed_mcap_from_summary_section(None, &summary_bytes)
+            .expect("parse summary section");
+        assert!(summary.channels.contains_key(&channel_id));
     }
 
     #[test]
@@ -3295,11 +3220,14 @@ mod tests {
             ..TestHttpServer::new(body)
         }
         .serve();
-        let remote = super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default())
-            .expect("remote summary should use range GET, not HEAD")
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::default())
+                .expect("remote summary should use range GET, not HEAD");
+        let summary = crate::byte_source::read_summary(source.as_mut())
+            .expect("remote summary read")
             .expect("summary should be present");
 
-        assert!(remote.summary().channels.contains_key(&channel_id));
+        assert!(summary.channels.contains_key(&channel_id));
     }
 
     #[test]
@@ -3310,10 +3238,16 @@ mod tests {
         let (buffer, channel_id) = summary_mcap_with_channel();
         let body: &'static [u8] = Box::leak(buffer.into_boxed_slice());
         let (url, requests) = serve_http_bounded_only(body);
-        let remote = super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default())
+        let mut reader = super::open_remote_range_reader(Path::new(&url))
             .expect("bounded-only server should open without a scan")
-            .expect("summary should be present");
-        assert!(remote.summary().channels.contains_key(&channel_id));
+            .expect("range support");
+        let summary_bytes =
+            super::read_summary_bytes_from_remote(&mut reader, super::SourceOptions::default())
+                .expect("summary read")
+                .expect("summary should be present");
+        let summary = crate::parse::parsed_mcap_from_summary_section(None, &summary_bytes)
+            .expect("parse summary section");
+        assert!(summary.channels.contains_key(&channel_id));
         assert_eq!(
             requests.load(Ordering::SeqCst),
             3,
@@ -3491,6 +3425,74 @@ mod tests {
             "expected about {minimum} window fills for {} bytes, got {scan_requests}",
             body.len()
         );
+    }
+
+    /// Minimal [`ByteSource`] whose only behavior is reporting its indexed-read budget.
+    struct FakeSource {
+        indexed_read_budget: Option<u64>,
+    }
+
+    impl crate::byte_source::ByteSource for FakeSource {
+        fn size(&self) -> Option<u64> {
+            Some(0)
+        }
+
+        fn indexed_read_budget(&self) -> Option<u64> {
+            self.indexed_read_budget
+        }
+
+        fn display_name(&self) -> String {
+            "fake://fixture.mcap".into()
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn read_into(&mut self, _offset: u64, _dest: &mut [u8]) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn indexed_read_budget_only_caps_sources_with_a_budget() {
+        use super::{require_remote_indexed_read_budget, MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN};
+
+        let over_cap = MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN + 1;
+        let local = FakeSource {
+            indexed_read_budget: None,
+        };
+        let remote = FakeSource {
+            indexed_read_budget: super::remote_indexed_read_budget(super::SourceOptions::new(
+                false,
+            )),
+        };
+        let remote_with_opt_in = FakeSource {
+            indexed_read_budget: super::remote_indexed_read_budget(super::SourceOptions::new(true)),
+        };
+
+        require_remote_indexed_read_budget(&local, over_cap, "attachment record")
+            .expect("local reads are never capped");
+        require_remote_indexed_read_budget(
+            &remote,
+            MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN,
+            "remote attachment record",
+        )
+        .expect("remote reads at the cap need no opt-in");
+        let err = require_remote_indexed_read_budget(&remote, over_cap, "remote attachment record")
+            .expect_err("remote reads over the cap need opt-in");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("remote attachment record would read"),
+            "{message}"
+        );
+        assert!(message.contains("--allow-remote-scan"), "{message}");
+        require_remote_indexed_read_budget(
+            &remote_with_opt_in,
+            over_cap,
+            "remote attachment record",
+        )
+        .expect("--allow-remote-scan lifts the cap");
     }
 
     #[test]

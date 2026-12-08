@@ -6,8 +6,8 @@ mod drivers;
 
 pub use drivers::{
     for_each_linear_record, for_each_top_level_record_of, parse_record_bytes, read_footer,
-    read_summary, read_summary_section, service_indexed_chunk, try_for_each_linear_record,
-    RECORD_PREFIX_LEN,
+    read_header, read_summary, read_summary_section, service_indexed_chunk,
+    try_for_each_linear_record, RECORD_PREFIX_LEN,
 };
 
 use std::fs::File;
@@ -30,7 +30,14 @@ pub trait ByteSource {
     /// The most bytes one indexed read, such as the summary section, may take from this source,
     /// or `None` when it is unlimited. Readers check it before fetching.
     fn indexed_read_budget(&self) -> Option<u64>;
+    /// Whether fetching bytes from this source is slow enough that a reader should work from
+    /// the index where it can, even when a scan is allowed.
+    fn prefers_indexed_reads(&self) -> bool {
+        false
+    }
     fn display_name(&self) -> String;
+    /// Whether random access is available.
+    fn is_seekable(&self) -> bool;
 
     /// Describes a failure to read the summary section for the user. The default is the error
     /// as it is. A remote source names the file and what is wrong with it, which can take
@@ -155,6 +162,10 @@ impl ByteSource for LocalFileSource {
         self.path.display().to_string()
     }
 
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
         if dest.is_empty() || offset >= self.size {
             return Ok(0);
@@ -272,6 +283,10 @@ impl ByteSource for RemoteRangeSource {
         self.indexed_read_budget
     }
 
+    fn prefers_indexed_reads(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> String {
         self.inner.display_url().to_string()
     }
@@ -283,6 +298,10 @@ impl ByteSource for RemoteRangeSource {
             return err;
         }
         self.inner.summary_read_error(err)
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -360,6 +379,10 @@ impl<R: Read> ByteSource for SequentialSource<R> {
         self.name.clone()
     }
 
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
         if offset != self.pos {
             bail!(
@@ -425,6 +448,10 @@ impl ByteSource for MemorySource {
         "<memory>".to_string()
     }
 
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
         if dest.is_empty() || offset as usize >= self.data.len() {
             return Ok(0);
@@ -459,20 +486,6 @@ pub fn open_byte_source_for_scan(
         require_remote_scan_allowed(path, options)?;
     }
     open_byte_source(path, options)
-}
-
-/// Opens `path` for a command that reads the whole input through random access, such as the
-/// rewrite engine. A remote URL is downloaded to a tempfile first, under the `--allow-remote-scan`
-/// opt-in checked from the path before any request goes out, exactly like the whole-file loads
-/// this replaces. Reading such inputs by range instead is separate work.
-pub fn open_materialized_byte_source(
-    path: &Path,
-    options: SourceOptions,
-) -> Result<Box<dyn ByteSource>> {
-    if is_remote_url(path) {
-        return Ok(Box::new(spool_remote_to_local(path, options)?));
-    }
-    Ok(Box::new(LocalFileSource::open_path(path)?))
 }
 
 /// Spools stdin to a tempfile and opens it as a random-access [`ByteSource`], for commands that
@@ -551,6 +564,10 @@ impl<F: FnMut(u64, &[u8]) -> Result<()>> ByteSource for InstrumentedSource<F> {
 
     fn display_name(&self) -> String {
         self.inner.display_name()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
     }
 
     fn read_into(&mut self, offset: u64, dest: &mut [u8]) -> Result<usize> {
@@ -835,5 +852,46 @@ mod tests {
             )),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn local_file_source_matches_memory_summary() {
+        let bytes = write_summary_mcap();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("demo.mcap");
+        std::fs::write(&path, &bytes).expect("write fixture");
+
+        let mut local = LocalFileSource::open_path(&path).expect("open local");
+        assert!(local.is_seekable());
+        assert_eq!(local.indexed_read_budget(), None);
+        assert_eq!(local.size(), Some(bytes.len() as u64));
+
+        let summary = read_summary(&mut local)
+            .expect("summary read")
+            .expect("summary should exist");
+        assert!(summary.channels.values().any(|ch| ch.topic == "/demo"));
+    }
+
+    #[test]
+    fn service_indexed_chunk_feeds_messages() {
+        let bytes = write_summary_mcap();
+        let mut source = MemorySource::new(bytes);
+        let summary = read_summary(&mut source)
+            .expect("summary read")
+            .expect("summary should exist");
+        let mut reader = mcap::sans_io::IndexedReader::new(&summary).expect("indexed reader");
+        let mut messages = 0usize;
+        while let Some(event) = reader.next_event() {
+            match event.expect("indexed event") {
+                mcap::sans_io::IndexedReadEvent::ReadChunkRequest { offset, length } => {
+                    service_indexed_chunk(&mut reader, &mut source, offset, length)
+                        .expect("service chunk");
+                }
+                mcap::sans_io::IndexedReadEvent::Message { .. } => {
+                    messages += 1;
+                }
+            }
+        }
+        assert_eq!(messages, 1);
     }
 }
