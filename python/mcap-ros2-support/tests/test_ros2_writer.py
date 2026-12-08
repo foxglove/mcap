@@ -416,3 +416,84 @@ def test_write_non_array_value_for_array_field(bad_value):
             publish_time=0,
             sequence=0,
         )
+
+
+def _write_one(msgdef: str, message, schema_name: str = "test_msgs/Values"):
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef(schema_name, msgdef)
+    ros_writer.write_message(
+        topic="/values",
+        schema=schema,
+        message=message,
+        log_time=0,
+        publish_time=0,
+        sequence=0,
+    )
+    ros_writer.finish()
+    output.seek(0)
+    (msg,) = read_ros2_messages(output)
+    return msg.decoded_message
+
+
+@pytest.mark.parametrize(
+    "msgdef,bad_value",
+    [
+        ("float64[] values", np.array(42.0)),
+        ("float64[] values", np.zeros((2, 3))),
+        ("string[] values", np.zeros((2, 3))),
+        ("uint8[] values", np.zeros((2, 3), dtype=np.uint8)),
+        # Byte-like values are not a float64 array, like bytes.
+        ("float64[] values", bytearray(b"abc")),
+        ("float64[] values", memoryview(b"abc")),
+    ],
+)
+def test_write_invalid_array_like_value(msgdef, bad_value):
+    with pytest.raises(ValueError, match="values"):
+        _write_one(msgdef, {"values": bad_value})
+
+
+def test_write_numpy_uint8_array_for_float64_field():
+    decoded = _write_one(
+        "float64[] values", {"values": np.array([1, 2, 3], dtype=np.uint8)}
+    )
+    assert list(decoded.values) == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    "value", [bytearray(b"\x01\x02\x03"), memoryview(b"\x01\x02\x03")]
+)
+def test_write_byte_like_for_uint8_field(value):
+    decoded = _write_one("uint8[] values", {"values": value})
+    assert list(decoded.values) == [1, 2, 3]
+
+
+def test_write_numpy_array_truncated_to_upper_bound():
+    decoded = _write_one(
+        "uint8[<=3] values",
+        {"values": np.array([1, 2, 3, 4, 5], dtype=np.uint8)},
+    )
+    assert list(decoded.values) == [1, 2, 3]
+
+
+_POINTS_MSGDEF = (
+    "Point[] points\n"
+    "================================================================================\n"
+    "MSG: test_msgs/Point\n"
+    "float64 x"
+)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        bytearray(b"abc"),
+        memoryview(b"abc"),
+        np.array([1.0, 2.0]),
+        [1.0, 2.0],
+        ["a"],
+    ],
+)
+def test_write_non_complex_items_for_complex_array_field(bad_value):
+    with pytest.raises(ValueError, match="points"):
+        _write_one(_POINTS_MSGDEF, {"points": bad_value}, "test_msgs/Points")
