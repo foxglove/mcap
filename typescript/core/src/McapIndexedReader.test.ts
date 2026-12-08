@@ -1655,7 +1655,7 @@ describe("McapIndexedReader", () => {
 
     const reader = await McapIndexedReader.Initialize({ readable: makeReadable(builder.buffer) });
     await expect(collect(reader.readMessages({ topics: ["a"] }))).rejects.toThrow(
-      "Message index entry points at a message on channel 2, which is not being read",
+      "A Message Index record must list only the messages on its own channel, but one for a different channel lists a message on channel 2",
     );
   });
 
