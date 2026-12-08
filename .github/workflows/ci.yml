@@ -212,12 +212,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- --no-deps -D warnings
       - run: cargo clippy -p mcap --no-default-features --all-targets -- --no-deps -D warnings
       - run: cargo clippy -p mcap --no-default-features --features lz4 --all-targets -- --no-deps -D warnings
+      - run: cargo clippy -p mcap --no-default-features --features liblz4 --all-targets -- --no-deps -D warnings
       - run: cargo clippy -p mcap --no-default-features --features zstd --all-targets -- --no-deps -D warnings
       - run: cargo clippy -p mcap --no-default-features --features tokio --all-targets -- --no-deps -D warnings
       - run: cargo clippy -p mcap --no-default-features --features tokio,lz4 --all-targets -- --no-deps -D warnings
       - run: cargo clippy -p mcap --no-default-features --features tokio,zstd --all-targets -- --no-deps -D warnings
       - run: cargo build --workspace --all-features
       - run: cargo test --workspace --all-features
+      # --all-features selects liblz4, so also test the default pure-Rust lz4 support.
+      - run: cargo test -p mcap
       - run: cargo build -p mcap --all-features --target wasm32-unknown-unknown
       - run: cargo clippy -p mcap --all-features --target wasm32-unknown-unknown -- --no-deps -D warnings
 
