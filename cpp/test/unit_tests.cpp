@@ -7,8 +7,10 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -198,6 +200,62 @@ TEST_CASE("internal::crc32 bulk paths match byte-at-a-time reference", "[writer]
   }
   REQUIRE(mcap::internal::crc32Final(mcap::internal::crc32Update(
             mcap::internal::CRC32_INIT, kat.data(), kat.size())) == 0x8811a440);
+}
+
+TEST_CASE("internal::ByteBuffer", "[writer]") {
+  const std::array<std::byte, 3> bytes = {std::byte{1}, std::byte{2}, std::byte{3}};
+  const auto contents = [](const mcap::internal::ByteBuffer& buffer) {
+    return std::vector<std::byte>(buffer.data(), buffer.data() + buffer.size());
+  };
+
+  mcap::internal::ByteBuffer buffer;
+  REQUIRE(buffer.empty());
+  buffer.append(nullptr, 0);
+  REQUIRE(buffer.empty());
+  for (int i = 0; i < 100; i++) {
+    buffer.append(bytes.data(), bytes.size());
+  }
+  REQUIRE(buffer.size() == 300);
+  REQUIRE(buffer.data()[299] == std::byte{3});
+
+  SECTION("clear") {
+    buffer.clear();
+    REQUIRE(buffer.empty());
+    buffer.append(bytes.data(), bytes.size());
+    REQUIRE(contents(buffer) == std::vector<std::byte>(bytes.begin(), bytes.end()));
+  }
+
+  SECTION("copy") {
+    mcap::internal::ByteBuffer copy(buffer);
+    REQUIRE(contents(copy) == contents(buffer));
+    copy.append(bytes.data(), bytes.size());
+    REQUIRE(copy.size() == 303);
+    REQUIRE(buffer.size() == 300);
+  }
+
+  SECTION("move construction leaves the source empty and usable") {
+    mcap::internal::ByteBuffer moved(std::move(buffer));
+    REQUIRE(moved.size() == 300);
+    REQUIRE(buffer.empty());
+    buffer.append(bytes.data(), bytes.size());
+    REQUIRE(contents(buffer) == std::vector<std::byte>(bytes.begin(), bytes.end()));
+  }
+
+  SECTION("move assignment leaves the source empty and usable") {
+    mcap::internal::ByteBuffer moved;
+    moved.append(bytes.data(), 1);
+    moved = std::move(buffer);
+    REQUIRE(moved.size() == 300);
+    REQUIRE(buffer.empty());
+    buffer.append(bytes.data(), bytes.size());
+    REQUIRE(contents(buffer) == std::vector<std::byte>(bytes.begin(), bytes.end()));
+  }
+
+  SECTION("append beyond max_size() throws") {
+    REQUIRE_THROWS_AS(buffer.append(bytes.data(), std::numeric_limits<size_t>::max()),
+                      std::length_error);
+    REQUIRE(buffer.size() == 300);
+  }
 }
 
 #if defined(__linux__)
