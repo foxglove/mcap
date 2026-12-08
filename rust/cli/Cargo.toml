@@ -22,7 +22,7 @@ crc32fast = "1"
 csv = "1"
 log = "0.4"
 memmap2 = "0.9"
-mcap = { path = "../mcap" }
+mcap = { path = "../mcap", features = ["liblz4"] }
 regex = "1"
 serde_json = "1"
 simplelog = "0.12"
