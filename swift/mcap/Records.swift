@@ -67,11 +67,18 @@ public extension Record {
   static func deserializing(from data: Data, at startOffset: Int = 0) throws -> Self {
     try data.withUnsafeBytes {
       var offset = startOffset
+      guard offset >= 0, offset < $0.count else {
+        throw MCAPReadError.readBeyondBounds(offset: UInt64(clamping: offset), length: 1)
+      }
       if $0[offset] != Self.opcode.rawValue {
         throw MCAPReadError.incorrectOpcode(expected: Self.opcode, actual: $0[offset])
       }
       offset += 1
       let length = try $0.read(littleEndian: UInt64.self, from: &offset)
+      // The length comes from the file, and slicing an unsafe buffer is not bounds-checked in optimized builds.
+      guard length <= UInt64($0.count - offset) else {
+        throw MCAPReadError.readBeyondBounds(offset: UInt64(offset), length: length)
+      }
       return try Self(deserializingFieldsFrom: UnsafeRawBufferPointer(rebasing: $0[offset ..< offset + Int(length)]))
     }
   }
@@ -204,7 +211,7 @@ extension UnsafeRawBufferPointer {
 
   func readUInt64PrefixedData(from offset: inout Int) throws -> Data {
     let length = try read(littleEndian: UInt64.self, from: &offset)
-    if offset + Int(length) > count {
+    if length > UInt64(count - offset) {
       throw MCAPReadError.dataLengthBeyondBounds
     }
     defer { offset += Int(length) }
@@ -214,6 +221,9 @@ extension UnsafeRawBufferPointer {
   func readPrefixedStringMap(from offset: inout Int) throws -> [String: String] {
     let size = try read(littleEndian: UInt32.self, from: &offset)
     var result: [String: String] = [:]
+    if Int(size) > count - offset {
+      throw MCAPReadError.dataLengthBeyondBounds
+    }
     let subrange = UnsafeRawBufferPointer(rebasing: self[offset ..< offset + Int(size)])
     var subrangeOffset = 0
     while subrangeOffset < subrange.count {
@@ -228,6 +238,9 @@ extension UnsafeRawBufferPointer {
   func readPrefixedTupleArray(from offset: inout Int) throws -> [(UInt64, UInt64)] {
     let size = try read(littleEndian: UInt32.self, from: &offset)
     var result: [(UInt64, UInt64)] = []
+    if Int(size) > count - offset {
+      throw MCAPReadError.dataLengthBeyondBounds
+    }
     let subrange = UnsafeRawBufferPointer(rebasing: self[offset ..< offset + Int(size)])
     var subrangeOffset = 0
     while subrangeOffset < subrange.count {
@@ -242,6 +255,9 @@ extension UnsafeRawBufferPointer {
   func readPrefixedMap(from offset: inout Int) throws -> [UInt16: UInt64] {
     let size = try read(littleEndian: UInt32.self, from: &offset)
     var result: [UInt16: UInt64] = [:]
+    if Int(size) > count - offset {
+      throw MCAPReadError.dataLengthBeyondBounds
+    }
     let subrange = UnsafeRawBufferPointer(rebasing: self[offset ..< offset + Int(size)])
     var subrangeOffset = 0
     while subrangeOffset < subrange.count {
