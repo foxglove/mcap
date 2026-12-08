@@ -439,7 +439,7 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 			recordLen, chunkFixedFieldsLen+8)
 	}
 	readLength, err := io.ReadFull(l.reader, l.buf[:chunkFixedFieldsLen])
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return &ErrTruncatedRecord{
 			opcode:      OpChunk,
 			expectedLen: recordLen,

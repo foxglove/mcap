@@ -354,6 +354,15 @@ func TestEndOfInput(t *testing.T) {
 			"MCAP truncated in message (0x5) record content with expected length 5, data ended after 0 bytes")
 		require.NotErrorIs(t, err, io.EOF)
 	})
+	t.Run("ends after a chunk record header with none of its payload", func(t *testing.T) {
+		lexer, err := NewLexer(bytes.NewReader(flatten(Magic, header(), []byte{byte(OpChunk), 40, 0, 0, 0, 0, 0, 0, 0})))
+		require.NoError(t, err)
+		expectTokens(t, lexer, TokenHeader)
+		_, _, err = lexer.Next(nil)
+		var truncated *ErrTruncatedRecord
+		require.ErrorAs(t, err, &truncated)
+		require.NotErrorIs(t, err, io.EOF)
+	})
 	t.Run("bytes after the trailing magic", func(t *testing.T) {
 		lexer, err := NewLexer(bytes.NewReader(flatten(Magic, header(), footer(), Magic, []byte{'\n'})))
 		require.NoError(t, err)
