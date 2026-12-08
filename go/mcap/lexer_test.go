@@ -113,6 +113,92 @@ func TestRejectsNestedChunks(t *testing.T) {
 	require.ErrorIs(t, err, ErrNestedChunk)
 }
 
+func TestRejectsBadChunkLengths(t *testing.T) {
+	const (
+		recordLenOffset      = 1
+		compressionLenOffset = 1 + 8 + 8 + 8 + 8 + 4
+		// offset of the records length in a chunk with an empty compression string
+		recordsLenOffset = compressionLenOffset + 4
+	)
+	cases := []struct {
+		assertion string
+		corrupt   func(chunk []byte)
+		expected  string
+	}{
+		{
+			"compression length just past the lexer's fixed buffer",
+			func(chunk []byte) { binary.LittleEndian.PutUint32(chunk[compressionLenOffset:], 25) },
+			"chunk compression length 25 exceeds remaining chunk bytes",
+		},
+		{
+			"compression length that overflows uint32 when the records length is added",
+			func(chunk []byte) { binary.LittleEndian.PutUint32(chunk[compressionLenOffset:], 0xFFFFFFFF) },
+			"chunk compression length 4294967295 exceeds remaining chunk bytes",
+		},
+		{
+			"compression name longer than any supported format",
+			func(chunk []byte) {
+				binary.LittleEndian.PutUint32(chunk[compressionLenOffset:], 25)
+				binary.LittleEndian.PutUint64(chunk[recordLenOffset:], 1<<40)
+			},
+			"unsupported compression: name is 25 bytes long",
+		},
+		{
+			"records length past the end of the record",
+			func(chunk []byte) {
+				recordsLen := binary.LittleEndian.Uint64(chunk[recordsLenOffset:])
+				binary.LittleEndian.PutUint64(chunk[recordsLenOffset:], recordsLen+1)
+			},
+			"exceeds remaining chunk bytes",
+		},
+		{
+			"record length shorter than the fixed fields",
+			func(chunk []byte) { binary.LittleEndian.PutUint64(chunk[recordLenOffset:], 39) },
+			"chunk record length 39 is shorter than the minimum of 40",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.assertion, func(t *testing.T) {
+			badChunk := chunk(t, CompressionNone, true, channelInfo(), message())
+			c.corrupt(badChunk)
+			lexer, err := NewLexer(bytes.NewReader(file(header(), badChunk, footer())))
+			require.NoError(t, err)
+			tokenType, _, err := lexer.Next(nil)
+			require.NoError(t, err)
+			assert.Equal(t, TokenHeader, tokenType)
+			_, _, err = lexer.Next(nil)
+			require.ErrorContains(t, err, c.expected)
+		})
+	}
+}
+
+func TestSkipsBytesAfterChunkRecords(t *testing.T) {
+	// The extra bytes form a valid record, which the lexer must not emit.
+	padded := append(chunk(t, CompressionNone, true, channelInfo(), message()), message()...)
+	binary.LittleEndian.PutUint64(padded[1:], uint64(len(padded)-9))
+	input := file(header(), padded, footer())
+	readers := map[string]io.Reader{
+		"seekable":     bytes.NewReader(input),
+		"not seekable": io.MultiReader(bytes.NewReader(input)),
+	}
+	for name, reader := range readers {
+		t.Run(name, func(t *testing.T) {
+			lexer, err := NewLexer(reader)
+			require.NoError(t, err)
+			var tokens []TokenType
+			for {
+				tokenType, _, err := lexer.Next(nil)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				tokens = append(tokens, tokenType)
+			}
+			assert.Equal(t, []TokenType{TokenHeader, TokenChannel, TokenMessage, TokenFooter}, tokens)
+		})
+	}
+}
+
 func TestNewReaderBadMagic(t *testing.T) {
 	cases := []struct {
 		assertion string
@@ -266,6 +352,15 @@ func TestEndOfInput(t *testing.T) {
 		require.ErrorAs(t, err, &truncated)
 		require.EqualError(t, err,
 			"MCAP truncated in message (0x5) record content with expected length 5, data ended after 0 bytes")
+		require.NotErrorIs(t, err, io.EOF)
+	})
+	t.Run("ends after a chunk record header with none of its payload", func(t *testing.T) {
+		lexer, err := NewLexer(bytes.NewReader(flatten(Magic, header(), []byte{byte(OpChunk), 40, 0, 0, 0, 0, 0, 0, 0})))
+		require.NoError(t, err)
+		expectTokens(t, lexer, TokenHeader)
+		_, _, err = lexer.Next(nil)
+		var truncated *ErrTruncatedRecord
+		require.ErrorAs(t, err, &truncated)
 		require.NotErrorIs(t, err, io.EOF)
 	})
 	t.Run("bytes after the trailing magic", func(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
@@ -123,8 +124,12 @@ type Lexer struct {
 	reader     io.Reader
 	emitChunks bool
 
-	decoders                 decoders
-	inChunk                  bool
+	decoders decoders
+	inChunk  bool
+	// chunkRecord limits reads to the chunk record being lexed, and chunkRecordLen is that
+	// record's length. Whatever chunkRecord has left once the chunk's records end is skipped.
+	chunkRecord              io.LimitedReader
+	chunkRecordLen           uint64
 	buf                      []byte
 	uncompressedChunk        []byte
 	validateChunkCRCs        bool
@@ -163,6 +168,9 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 				if unexpectedEOF {
 					// The chunk's records ended partway through a record header.
 					return TokenError, nil, &ErrTruncatedRecord{opcode: OpCode(l.buf[0]), actualLen: readLength}
+				}
+				if err := l.skipChunkRemainder(); err != nil {
+					return TokenError, nil, err
 				}
 				continue
 			}
@@ -397,12 +405,41 @@ func (l *Lexer) setLZ4Decoder(r io.Reader) {
 	l.reader = l.decoders.lz4
 }
 
+// chunkFixedFieldsLen is the length of the fixed-size fields that start a chunk record: message
+// start time, message end time, uncompressed size, uncompressed CRC, and compression length.
+const chunkFixedFieldsLen = 8 + 8 + 8 + 4 + 4
+
+// skipChunkRemainder moves the base reader to the end of the chunk record whose records have just
+// ended. A decompressor may stop before the end of the compressed data, and a chunk record may
+// carry bytes after its records. Neither is part of the next record.
+func (l *Lexer) skipChunkRemainder() error {
+	remainder := l.chunkRecord.N
+	if remainder <= 0 {
+		return nil
+	}
+	l.chunkRecord.N = 0
+	err := skipReader(l.basereader, remainder)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &ErrTruncatedRecord{
+			opcode:      OpChunk,
+			expectedLen: l.chunkRecordLen,
+			actualLen:   int(l.chunkRecordLen - uint64(remainder)),
+		}
+	}
+	return err
+}
+
 func loadChunk(l *Lexer, recordLen uint64) error {
 	if l.inChunk {
 		return ErrNestedChunk
 	}
-	readLength, err := io.ReadFull(l.reader, l.buf[:8+8+8+4+4])
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	// The record must hold at least the fixed fields and the records length.
+	if recordLen < chunkFixedFieldsLen+8 {
+		return fmt.Errorf("chunk record length %d is shorter than the minimum of %d",
+			recordLen, chunkFixedFieldsLen+8)
+	}
+	readLength, err := io.ReadFull(l.reader, l.buf[:chunkFixedFieldsLen])
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return &ErrTruncatedRecord{
 			opcode:      OpChunk,
 			expectedLen: recordLen,
@@ -434,8 +471,22 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 		return fmt.Errorf("failed to read compression length: %w", err)
 	}
 
+	// The compression string and the records length must fit in the rest of the record. Compare
+	// in uint64 space, where compressionLen+8 cannot overflow.
+	compressionEnd := uint64(compressionLen) + 8
+	if compressionEnd > recordLen-chunkFixedFieldsLen {
+		return fmt.Errorf("chunk compression length %d exceeds remaining chunk bytes %d",
+			compressionLen, recordLen-chunkFixedFieldsLen-8)
+	}
+
+	// l.buf has room for the longest compression name the lexer supports, so a name that does
+	// not fit is unsupported whatever its bytes are, and is rejected without being read.
+	if compressionEnd > uint64(len(l.buf)) {
+		return fmt.Errorf("unsupported compression: name is %d bytes long", compressionLen)
+	}
+
 	// read compression and records length into buffer
-	thisReadLength, err := io.ReadFull(l.reader, l.buf[:compressionLen+8])
+	thisReadLength, err := io.ReadFull(l.reader, l.buf[:compressionEnd])
 	readLength += thisReadLength
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return &ErrTruncatedRecord{
@@ -452,9 +503,20 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	if err != nil {
 		return fmt.Errorf("failed to read records length: %w", err)
 	}
+	remaining := recordLen - chunkFixedFieldsLen - compressionEnd
+	if recordsLength > remaining {
+		return fmt.Errorf("chunk records length %d exceeds remaining chunk bytes %d",
+			recordsLength, remaining)
+	}
+	if remaining > math.MaxInt64 {
+		return fmt.Errorf("chunk record length %d is out of range", recordLen)
+	}
 
-	// remaining bytes in the record are the chunk data
-	lr := io.LimitReader(l.reader, int64(recordsLength))
+	// The chunk data is the next recordsLength bytes. chunkRecord tracks how much of the record
+	// is left, so that the lexer resumes at the next record once the chunk data ends.
+	l.chunkRecord = io.LimitedReader{R: l.reader, N: int64(remaining)}
+	l.chunkRecordLen = recordLen
+	lr := io.LimitReader(&l.chunkRecord, int64(recordsLength))
 	switch {
 	case l.decompressors[compression] != nil: // must be top
 		decoder := l.decompressors[compression]
@@ -579,10 +641,17 @@ func NewLexer(r io.Reader, opts ...*LexerOptions) (*Lexer, error) {
 		}
 	}
 
+	// buf must hold the fixed fields of a chunk record, and then the compression name of any
+	// supported format followed by the 8-byte records length.
+	bufLen := chunkFixedFieldsLen
+	for compression := range decompressors {
+		bufLen = max(bufLen, len(compression)+8)
+	}
+
 	return &Lexer{
 		basereader:               r,
 		reader:                   r,
-		buf:                      make([]byte, 32),
+		buf:                      make([]byte, bufLen),
 		skipMagic:                skipMagic,
 		validateChunkCRCs:        validateChunkCRCs,
 		computeAttachmentCRCs:    computeAttachmentCRCs,
