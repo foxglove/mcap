@@ -2,6 +2,7 @@
 
 import array as py_array
 import re
+from collections.abc import Mapping
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
@@ -23,6 +24,34 @@ FieldReader = Callable[[CdrReader], Any]
 EncoderFunction = Callable[[Any], bytes]
 PrimitiveValue = Union[bool, int, float, str]
 DefaultValue = Union[PrimitiveValue, List[PrimitiveValue]]
+
+
+def _is_array_like(obj: Any) -> bool:
+    """Check whether an object can be serialized as an array field.
+
+    Accepts sequences and array-like objects (e.g. numpy arrays) by
+    duck-typing on ``__len__`` and ``__getitem__``, without taking a
+    runtime dependency on any array library. Strings, bytes, and
+    mappings are not array fields.
+    """
+    return (
+        hasattr(obj, "__len__")
+        and hasattr(obj, "__getitem__")
+        and not isinstance(obj, (str, bytes, Mapping))
+    )
+
+
+def _as_uint8_bytes(array: Any) -> Optional[bytes]:
+    """Return the bytes of a one-dimensional uint8 array, if it is one."""
+    if isinstance(array, bytes):
+        return array
+    try:
+        view = memoryview(array)
+    except TypeError:
+        return None
+    if view.ndim != 1 or view.format != "B":
+        return None
+    return view.tobytes()
 
 
 def _parseWstring(reader: CdrReader) -> str:
@@ -435,10 +464,12 @@ def _write_complex_type(
                 if array is None:
                     array = []
                 if not isinstance(array, list):
-                    raise ValueError(
-                        f'Field "{field.name}" is not an array but has array type '
-                        f'"{ftype.type}[]"'
-                    )
+                    if not _is_array_like(array):
+                        raise ValueError(
+                            f'Field "{field.name}" is not an array but has array type '
+                            f'"{ftype.type}[]"'
+                        )
+                    array = list(array)
 
                 if ftype.is_fixed_size_array() and ftype.array_size is not None:
                     # Fixed length array, pad or truncate to the correct length
@@ -501,19 +532,25 @@ def _write_complex_type(
                     and not isinstance(array, tuple)
                     and not isinstance(array, bytes)
                     and not isinstance(array, py_array.array)
+                    and not _is_array_like(array)
                 ):
                     raise ValueError(
                         f'Field "{field.name}" is not an array ({type(array)}) but has array type '
                         f'"{ftype.type}[]"'
                     )
 
-                # Special handling for bytes
-                if isinstance(array, bytes) or (
-                    isinstance(array, py_array.array) and array.typecode == "B"
+                # Special handling for bytes and other uint8 arrays. Only
+                # take this fast path for byte-like inputs or when the
+                # field itself is a uint8 array, so that e.g. a numpy
+                # uint8 array given for a float64[] field is converted
+                # element-wise below instead of rejected.
+                uint8_bytes = _as_uint8_bytes(array)
+                if uint8_bytes is not None and (
+                    isinstance(array, bytes)
+                    or (isinstance(array, py_array.array) and array.typecode == "B")
+                    or ftype.type in ("uint8", "byte", "char")
                 ):
-                    byte_array: bytes = (
-                        array if isinstance(array, bytes) else array.tobytes()
-                    )
+                    byte_array: bytes = uint8_bytes
                     if ftype.type not in ("uint8", "byte", "char"):
                         raise ValueError(
                             f'Field "{field.name}" has type "uint8[]" but has type "{ftype.type}[]"'
