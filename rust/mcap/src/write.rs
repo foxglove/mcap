@@ -355,6 +355,9 @@ impl WriteOptions {
 
     /// Specifies the compression level to use. A value of zero instructs the
     /// compressor to use the default compression level.
+    ///
+    /// LZ4 compression ignores the level unless the `liblz4` feature is enabled,
+    /// since the pure-Rust LZ4 compressor has a single level.
     #[cfg(any(feature = "zstd", feature = "lz4"))]
     pub fn compression_level(mut self, compression_level: u32) -> Self {
         self.compression_level = compression_level;

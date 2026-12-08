@@ -20,8 +20,11 @@ A library for reading and writing
 
 ## Building
 
-By default this package will build with zstd compression support enabled. To
-build without the zstd dependency pass the `--no-default-features` flag:
+By default this package will build with zstd and LZ4 compression support
+enabled. LZ4 uses the pure-Rust [lz4_flex](https://crates.io/crates/lz4_flex)
+crate; enable the `liblz4` feature to use the C liblz4 instead, which supports
+LZ4 compression levels. To build without the compression dependencies pass the
+`--no-default-features` flag:
 
 ```
 cargo build -p mcap --no-default-features
