@@ -144,4 +144,39 @@ struct MCAPTests {
     #expect(topics == ["example", "late"])
     #expect(schemaNames == ["Example", "Late"])
   }
+
+  @Test
+  func rejectsRecordLengthBeyondBuffer() throws {
+    var data = Data()
+    Message(channelID: 1, sequence: 2, logTime: 3, publishTime: 4, data: Data([5, 6])).serialize(to: &data)
+
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: UInt64(data.count), length: 1)) {
+      try Message.deserializing(from: data, at: data.count)
+    }
+
+    // Bytes 1 through 8 hold the record length.
+    data[1] = 0xFF
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: 9, length: 255)) {
+      try Message.deserializing(from: data)
+    }
+
+    data.replaceSubrange(1 ..< 9, with: repeatElement(0xFF, count: 8))
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: 9, length: .max)) {
+      try Message.deserializing(from: data)
+    }
+    let reader = MCAPStreamedReader()
+    reader.append(mcapMagic + data)
+    #expect(try reader.nextRecord() == nil)
+  }
+
+  @Test
+  func rejectsMapLengthBeyondBuffer() throws {
+    var data = Data()
+    Channel(id: 1, schemaID: 0, topic: "", messageEncoding: "", metadata: ["a": "b"]).serializeFields(to: &data)
+    // The metadata byte length follows the id, schema id, and two empty strings.
+    data[12] = 0xFF
+    #expect(throws: MCAPReadError.dataLengthBeyondBounds) {
+      try Channel.deserializingFields(from: data)
+    }
+  }
 }
