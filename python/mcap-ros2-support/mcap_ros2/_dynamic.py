@@ -474,7 +474,12 @@ def _write_complex_type(
                             f'"{ftype.type}[]"'
                         )
                     array = list(array)
-                for item in array:
+                # Only validate the first item: checking every element is
+                # too expensive for large arrays of message types. This
+                # won't catch everything, but catches the common failure
+                # of passing scalars instead of messages.
+                if len(array) > 0:
+                    item = array[0]
                     if (
                         isinstance(item, (Number, str, bytes, bytearray, memoryview))
                         or getattr(item, "ndim", None) == 0

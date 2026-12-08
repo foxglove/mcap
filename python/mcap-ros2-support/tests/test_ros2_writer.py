@@ -497,3 +497,16 @@ _POINTS_MSGDEF = (
 def test_write_non_complex_items_for_complex_array_field(bad_value):
     with pytest.raises(ValueError, match="points"):
         _write_one(_POINTS_MSGDEF, {"points": bad_value}, "test_msgs/Points")
+
+
+def test_write_complex_array_only_first_item_validated():
+    # Only the first item is validated, for performance with large arrays
+    # of message types; a bad later item is not rejected up front (here it
+    # serializes with default field values).
+    decoded = _write_one(
+        _POINTS_MSGDEF, {"points": [{"x": 1.0}, 2.0]}, "test_msgs/Points"
+    )
+    assert [p.x for p in decoded.points] == [1.0, 0.0]
+
+    decoded = _write_one(_POINTS_MSGDEF, {"points": []}, "test_msgs/Points")
+    assert list(decoded.points) == []
