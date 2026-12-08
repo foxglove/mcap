@@ -508,7 +508,7 @@ export class McapIndexedReader<TReadOptions = unknown> {
       }
       if (relevantChannels && !relevantChannels.has(record.channelId)) {
         throw this.#errorWithLibrary(
-          `Message index entry points at a message on channel ${record.channelId}, which is not being read (time ${logTime}, offset ${offset} in chunk at offset ${cursor.chunkIndex.chunkStartOffset})`,
+          `A Message Index record must list only the messages on its own channel, but one for a different channel lists a message on channel ${record.channelId} (log time ${logTime}, offset ${offset} in chunk at offset ${cursor.chunkIndex.chunkStartOffset})`,
         );
       }
       yield record;
