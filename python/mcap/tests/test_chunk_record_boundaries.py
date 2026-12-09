@@ -7,7 +7,7 @@ import lz4.frame
 import pytest
 import zstandard
 
-from mcap.data_stream import RecordBuilder
+from mcap.data_stream import ReadDataStream, RecordBuilder
 from mcap.exceptions import EndOfFile, McapError
 from mcap.reader import NonSeekingReader, SeekingReader
 from mcap.records import (
@@ -19,7 +19,10 @@ from mcap.records import (
     Header,
     McapRecord,
     Message,
+    MessageIndex,
+    Metadata,
     Schema,
+    Statistics,
 )
 from mcap.stream_reader import StreamReader, breakup_chunk
 from mcap.writer import MCAP0_MAGIC
@@ -171,6 +174,39 @@ def test_chunk_channel_metadata_exceeds_length():
     )
     with pytest.raises(McapError, match="declared length"):
         breakup_chunk(make_chunk(data, ""))
+
+
+@pytest.mark.parametrize(
+    "record,length_offset",
+    [
+        (
+            ChunkIndex(
+                chunk_length=0,
+                chunk_start_offset=0,
+                compression="",
+                compressed_size=0,
+                message_end_time=0,
+                message_index_length=0,
+                message_index_offsets={1: 2},
+                message_start_time=0,
+                uncompressed_size=0,
+            ),
+            32,
+        ),
+        (MessageIndex(channel_id=1, records=[(1, 2)]), 2),
+        (Metadata(name="name", metadata={"key": "value"}), 4 + len("name")),
+        (Statistics(0, 1, {1: 2}, 0, 0, 0, 0, 0, 0), 42),
+    ],
+)
+def test_map_exceeds_length(record: McapRecord, length_offset: int):
+    # The last entry ends one byte past the declared end of the map or array.
+    body = serialize(record)[9:]
+    (length,) = struct.unpack_from("<I", body, length_offset)
+    body = (
+        body[:length_offset] + struct.pack("<I", length - 1) + body[length_offset + 4 :]
+    )
+    with pytest.raises(McapError, match="declared length"):
+        type(record).read(ReadDataStream(BytesIO(body)))  # type: ignore[attr-defined]
 
 
 def make_unchunked_file(records: bytes) -> BytesIO:
