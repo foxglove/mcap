@@ -17,7 +17,7 @@ from ._vendor.rosidl_adapter.parser import (
     parse_message_string,
 )
 
-# cSpell:words ftype wstring msgdefs typecode tobytes tolist itemsize
+# cSpell:words ftype wstring msgdefs typecode tobytes tolist itemsize dtype
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
@@ -46,13 +46,28 @@ def _is_array_like(obj: Any) -> bool:
     )
 
 
-def _to_list(array: Any) -> List[Any]:
-    """Copy a one-dimensional array-like into a new list."""
-    # numpy arrays and array.array convert much faster via tolist(), which also
-    # yields Python scalars instead of numpy scalars
-    tolist = getattr(array, "tolist", None)
-    result = tolist() if callable(tolist) else None
-    return result if isinstance(result, list) else list(array)
+# numpy dtype kinds (bool, signed, unsigned, float) whose scalars coerce to int,
+# float and bool exactly like the Python scalars that tolist() yields
+_PLAIN_DTYPE_KINDS = frozenset(("b", "i", "u", "f"))
+
+
+def _to_list(array: Any, type_name: str) -> List[Any]:
+    """Copy a one-dimensional array-like into a new list of values to coerce to
+    type_name."""
+    # tolist() is much faster than list() for numpy arrays and array.array, but
+    # yields Python scalars. Use it only where those coerce the same way as the
+    # array's own scalars: never for string fields (str() of a numpy float32
+    # differs from str() of a float), and only for plain numeric data.
+    if type_name not in STRING_TYPES:
+        dtype = getattr(array, "dtype", None)
+        if isinstance(array, py_array.array) or (
+            getattr(dtype, "kind", None) in _PLAIN_DTYPE_KINDS
+            and getattr(dtype, "itemsize", 0) <= 8
+        ):
+            result = array.tolist()
+            if isinstance(result, list):
+                return result
+    return list(array)
 
 
 def _as_uint8_bytes(array: Any) -> Optional[bytes]:
@@ -61,7 +76,8 @@ def _as_uint8_bytes(array: Any) -> Optional[bytes]:
         return array
     try:
         view = memoryview(array)
-    except TypeError:
+    except (TypeError, ValueError):
+        # numpy raises ValueError for dtypes with no buffer format (e.g. datetime64)
         return None
     if view.ndim != 1 or view.format != "B":
         return None
@@ -102,7 +118,8 @@ def _as_raw_array(
         return None
     try:
         view = memoryview(array)
-    except TypeError:
+    except (TypeError, ValueError):
+        # numpy raises ValueError for dtypes with no buffer format (e.g. datetime64)
         return None
     if view.ndim != 1:
         return None
@@ -707,7 +724,7 @@ def _write_complex_type(
                     if ftype.is_fixed_size_array() and ftype.array_size is not None:
                         # Fixed length array, pad or truncate a copy to the correct
                         # length without mutating the caller's array
-                        list_array = _to_list(array)
+                        list_array = _to_list(array, ftype.type)
                         if len(list_array) < ftype.array_size:
                             list_array += [None] * (ftype.array_size - len(list_array))
                         elif len(list_array) > ftype.array_size:
@@ -725,7 +742,7 @@ def _write_complex_type(
                             array = array[: ftype.array_size]
 
                         if not isinstance(array, (list, tuple)):
-                            array = _to_list(array)
+                            array = _to_list(array, ftype.type)
                         array = _coerce_values(array, ftype.type)
 
                         # Dynamic length array, write a uint32 prefix
