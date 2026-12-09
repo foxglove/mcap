@@ -2,11 +2,12 @@
 
 import array as py_array
 import re
+import sys
 from collections.abc import Mapping
 from io import BytesIO
 from numbers import Number
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from ._cdr import CdrReader, CdrWriter
 from ._vendor.rosidl_adapter.parser import (
@@ -16,7 +17,7 @@ from ._vendor.rosidl_adapter.parser import (
     parse_message_string,
 )
 
-# cSpell:words ftype wstring msgdefs typecode tobytes
+# cSpell:words ftype wstring msgdefs typecode tobytes tolist itemsize dtype
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
@@ -45,17 +46,108 @@ def _is_array_like(obj: Any) -> bool:
     )
 
 
+# numpy dtype kinds (bool, signed, unsigned, float) whose scalars coerce to int,
+# float and bool exactly like the Python scalars that tolist() yields
+_PLAIN_DTYPE_KINDS = frozenset(("b", "i", "u", "f"))
+
+
+def _to_list(array: Any, type_name: str) -> List[Any]:
+    """Copy a one-dimensional array-like into a new list of values to coerce to
+    type_name."""
+    # tolist() is much faster than list() for numpy arrays and array.array, but
+    # yields Python scalars. Use it only where those coerce the same way as the
+    # array's own scalars: never for string fields (str() of a numpy float32
+    # differs from str() of a float), and only for plain numeric data.
+    if type_name not in STRING_TYPES:
+        dtype = getattr(array, "dtype", None)
+        if isinstance(array, py_array.array) or (
+            getattr(dtype, "kind", None) in _PLAIN_DTYPE_KINDS
+            and getattr(dtype, "itemsize", 0) <= 8
+        ):
+            result = array.tolist()
+            if isinstance(result, list):
+                return result
+    return list(array)
+
+
 def _as_uint8_bytes(array: Any) -> Optional[bytes]:
     """Return the bytes of a one-dimensional uint8 array, if it is one."""
     if isinstance(array, bytes):
         return array
     try:
         view = memoryview(array)
-    except TypeError:
+    except (TypeError, ValueError):
+        # numpy raises ValueError for dtypes with no buffer format (e.g. datetime64)
         return None
     if view.ndim != 1 or view.format != "B":
         return None
     return view.tobytes()
+
+
+# Buffer format characters and item size that can be copied directly into each
+# primitive array type. bool is deliberately absent: a raw buffer may hold bytes
+# other than 0 and 1, so bool arrays always go through value coercion. uint8, byte
+# and char arrays are written by the uint8 path instead.
+_SIGNED_FORMATS = frozenset(("b", "h", "i", "l", "q"))
+_UNSIGNED_FORMATS = frozenset(("B", "H", "I", "L", "Q"))
+_FLOAT_FORMATS = frozenset(("f", "d"))
+
+_RAW_ARRAY_FORMATS: Dict[str, Tuple[FrozenSet[str], int]] = {
+    "int8": (_SIGNED_FORMATS, 1),
+    "int16": (_SIGNED_FORMATS, 2),
+    "int32": (_SIGNED_FORMATS, 4),
+    "int64": (_SIGNED_FORMATS, 8),
+    "uint16": (_UNSIGNED_FORMATS, 2),
+    "uint32": (_UNSIGNED_FORMATS, 4),
+    "uint64": (_UNSIGNED_FORMATS, 8),
+    "float32": (_FLOAT_FORMATS, 4),
+    "float64": (_FLOAT_FORMATS, 8),
+}
+
+_NATIVE_LITTLE_ENDIAN = sys.byteorder == "little"
+
+
+def _as_raw_array(
+    array: Any, ftype_type: str, little_endian: bool
+) -> Optional[memoryview]:
+    """Return a one-dimensional buffer whose memory is already the CDR encoding of
+    a ftype_type[] array (e.g. a native-endian numpy float64 array for float64[]),
+    or None if the value must go through element-by-element coercion instead."""
+    expected = _RAW_ARRAY_FORMATS.get(ftype_type)
+    if expected is None:
+        return None
+    try:
+        view = memoryview(array)
+    except (TypeError, ValueError):
+        # numpy raises ValueError for dtypes with no buffer format (e.g. datetime64)
+        return None
+    if view.ndim != 1:
+        return None
+
+    fmt = view.format
+    if len(fmt) == 2 and fmt[0] in "@=<>!":
+        byte_order, fmt = fmt[0], fmt[1]
+    else:
+        byte_order = "@"
+    if len(fmt) != 1 or fmt not in expected[0] or view.itemsize != expected[1]:
+        return None
+
+    view_little_endian = (
+        _NATIVE_LITTLE_ENDIAN if byte_order in "@=" else byte_order == "<"
+    )
+    if expected[1] > 1 and view_little_endian != little_endian:
+        return None
+    return view
+
+
+def _use_raw_array(raw_array: memoryview, ftype: Type) -> bool:
+    """Whether a raw buffer can be written as-is for this field. Fixed-size arrays
+    shorter than the field size need padding, which the coercion path handles."""
+    return (
+        not ftype.is_fixed_size_array()
+        or ftype.array_size is None
+        or len(raw_array) >= ftype.array_size
+    )
 
 
 def _parseWstring(reader: CdrReader) -> str:
@@ -458,7 +550,7 @@ def _write_complex_type(
             if nested_definition is None:
                 raise ValueError(
                     f'Message definition not found for field "{field.name}" with '
-                    'type "{ftype.type}"'
+                    f'type "{ftype.type}"'
                 )
 
             if ftype.is_array:
@@ -571,6 +663,13 @@ def _write_complex_type(
                     or isinstance(array, (bytes, bytearray, memoryview, py_array.array))
                     else None
                 )
+                # Buffers of other element types (e.g. a numpy float64 array for a
+                # float64[] field) may already hold the CDR encoding of the array
+                raw_array = (
+                    None
+                    if uint8_bytes is not None or isinstance(array, (list, tuple))
+                    else _as_raw_array(array, ftype.type, writer.little_endian)
+                )
                 if uint8_bytes is not None:
                     byte_array: bytes = uint8_bytes
                     if not is_uint8_field:
@@ -599,6 +698,22 @@ def _write_complex_type(
                         writer.write_uint32(len(byte_array))
                         # Write the byte array values
                         writer.write_bytes(byte_array)
+                elif raw_array is not None and _use_raw_array(raw_array, ftype):
+                    # Buffers already in the CDR encoding (e.g. native-endian numpy
+                    # arrays of the field's type) are copied without per-element
+                    # coercion. Short fixed-size arrays fall through to the padding
+                    # logic below.
+                    item_size = raw_array.itemsize
+                    if ftype.is_fixed_size_array() and ftype.array_size is not None:
+                        raw_array = raw_array[: ftype.array_size]
+                    else:
+                        # Limit the array to the upper bound length, if present
+                        if ftype.is_upper_bound and ftype.array_size is not None:
+                            raw_array = raw_array[: ftype.array_size]
+
+                        # Dynamic length array, write a uint32 prefix
+                        writer.write_uint32(len(raw_array))
+                    writer.write_aligned_bytes(raw_array.tobytes(), item_size)
                 else:
                     array_writer_fn = ARRAY_WRITERS.get(ftype.type)
                     if array_writer_fn is None:
@@ -609,7 +724,7 @@ def _write_complex_type(
                     if ftype.is_fixed_size_array() and ftype.array_size is not None:
                         # Fixed length array, pad or truncate a copy to the correct
                         # length without mutating the caller's array
-                        list_array = list(array)
+                        list_array = _to_list(array, ftype.type)
                         if len(list_array) < ftype.array_size:
                             list_array += [None] * (ftype.array_size - len(list_array))
                         elif len(list_array) > ftype.array_size:
@@ -626,9 +741,8 @@ def _write_complex_type(
                         ):
                             array = array[: ftype.array_size]
 
-                        array = (
-                            list(array) if isinstance(array, py_array.array) else array
-                        )
+                        if not isinstance(array, (list, tuple)):
+                            array = _to_list(array, ftype.type)
                         array = _coerce_values(array, ftype.type)
 
                         # Dynamic length array, write a uint32 prefix
@@ -728,8 +842,23 @@ def _coerce_value(
 def _coerce_values(
     values: Union[List[Any], Tuple[Any]], type_name: str
 ) -> List[PrimitiveValue]:
-    # An array field's default is the whole array, not a value for each element
-    return [_coerce_value(value, type_name, None) for value in values]
+    # An array field's default is the whole array, not a value for each element, so
+    # a missing element gets the zero value of its type. The type is resolved once
+    # for the whole array.
+    convert: Callable[[Any], PrimitiveValue]
+    fallback: PrimitiveValue
+    if type_name in STRING_TYPES:
+        convert, fallback = str, ""
+    elif type_name in FLOAT_TYPES:
+        convert, fallback = float, 0.0
+    elif type_name in INT_TYPES:
+        convert, fallback = int, 0
+    elif type_name == "bool":
+        convert, fallback = bool, False
+    else:
+        raise NotImplementedError(f'coercion for type "{type_name}" is not implemented')
+
+    return [convert(value) if value is not None else fallback for value in values]
 
 
 def __repr__(self: Any) -> str:

@@ -4,6 +4,7 @@ from io import BytesIO
 
 import numpy as np
 import pytest
+from mcap_ros2._dynamic import serialize_dynamic
 from mcap_ros2.decoder import DecoderFactory
 from mcap_ros2.writer import Writer as Ros2Writer
 
@@ -510,3 +511,49 @@ def test_write_complex_array_only_first_item_validated():
 
     decoded = _write_one(_POINTS_MSGDEF, {"points": []}, "test_msgs/Points")
     assert list(decoded.points) == []
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    ["int8", "int16", "int32", "int64", "uint16", "uint32", "float32", "float64"],
+)
+@pytest.mark.parametrize("shape", ["[]", "[4]", "[<=3]"])
+def test_write_numpy_raw_array_matches_list(field_type, shape):
+    # Native-endian buffers of the field's type are copied without coercion; the
+    # encoding must match the element-by-element path, including alignment
+    encode = serialize_dynamic("t/M", f"uint8 pre\n{field_type}{shape} data")["t/M"]
+    values = np.arange(-2, 4).astype(field_type)
+    for data in (values, values[::2]):
+        assert encode({"pre": 1, "data": data}) == encode(
+            {"pre": 1, "data": data.tolist()}
+        )
+
+
+def test_write_numpy_array_falls_back_to_coercion():
+    # Big-endian, mismatched dtypes and short fixed-size arrays use the coercion path
+    big_endian = np.array([1.5, 2.5], dtype=">f8")
+    decoded = _write_one("float64[] values", {"values": big_endian})
+    assert list(decoded.values) == [1.5, 2.5]
+    int_values = np.array([1, 2], dtype=np.int64)
+    decoded = _write_one("int32[] values", {"values": int_values})
+    assert list(decoded.values) == [1, 2]
+    short = np.array([1.5, 2.5])
+    decoded = _write_one("float64[3] values", {"values": short})
+    assert list(decoded.values) == [1.5, 2.5, 0.0]
+    bools = np.array([True, False])
+    decoded = _write_one("bool[] values", {"values": bools})
+    assert list(decoded.values) == [True, False]
+    # numpy cannot export datetime64 as a buffer at all
+    times = np.array([1, 2], dtype="datetime64[ns]")
+    decoded = _write_one("int64[] values", {"values": times})
+    assert list(decoded.values) == [1, 2]
+    decoded = _write_one("uint8[] values", {"values": times})
+    assert list(decoded.values) == [1, 2]
+
+
+def test_write_numpy_array_for_string_field():
+    # Elements are converted with str() of the numpy scalar, not of a Python float
+    decoded = _write_one(
+        "string[] values", {"values": np.array([0.1], dtype=np.float32)}
+    )
+    assert list(decoded.values) == ["0.1"]
