@@ -1597,3 +1597,68 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 	_, err = reader.Info()
 	require.ErrorIs(t, err, ErrBadOffset)
 }
+
+func TestIndexedReaderWithoutRepeatedSchemasAndChannels(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{
+		Chunked:                  true,
+		ChunkSize:                1,
+		SkipRepeatedSchemas:      true,
+		SkipRepeatedChannelInfos: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteSchema(&Schema{ID: 1, Name: "s"}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/a"}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 2, SchemaID: 1, Topic: "/b"}))
+	// One chunk per message, so the later chunks hold no schema or channel.
+	for logTime := uint64(0); logTime < 4; logTime++ {
+		require.NoError(t, writer.WriteMessage(&Message{
+			ChannelID: uint16(1 + logTime%2),
+			LogTime:   logTime,
+		}))
+	}
+	require.NoError(t, writer.Close())
+
+	info, err := func() (*Info, error) {
+		reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		return reader.Info()
+	}()
+	require.NoError(t, err)
+	require.Empty(t, info.Schemas)
+	require.Empty(t, info.Channels)
+	require.GreaterOrEqual(t, len(info.ChunkIndexes), 4)
+
+	cases := []struct {
+		name     string
+		opts     []ReadOpt
+		expected []uint64
+	}{
+		{"file order", []ReadOpt{InOrder(FileOrder)}, []uint64{0, 1, 2, 3}},
+		{"reverse order", []ReadOpt{InOrder(ReverseLogTimeOrder)}, []uint64{3, 2, 1, 0}},
+		{"time range", []ReadOpt{AfterNanos(2)}, []uint64{2, 3}},
+		{"topic", []ReadOpt{WithTopics([]string{"/b"})}, []uint64{1, 3}},
+		{"topic and time range", []ReadOpt{WithTopics([]string{"/a"}), AfterNanos(1)}, []uint64{2}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			it, err := reader.Messages(append(c.opts, UsingIndex(true))...)
+			require.NoError(t, err)
+			var logTimes []uint64
+			for {
+				schema, channel, message, err := it.Next(nil)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				assert.Equal(t, "s", schema.Name)
+				assert.Equal(t, []string{"/a", "/b"}[message.LogTime%2], channel.Topic)
+				logTimes = append(logTimes, message.LogTime)
+			}
+			assert.Equal(t, c.expected, logTimes)
+		})
+	}
+}

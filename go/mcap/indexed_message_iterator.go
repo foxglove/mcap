@@ -48,7 +48,11 @@ type indexedMessageIterator struct {
 	bounds logTimeRange
 	order  ReadOrder
 
+	// channels holds the channels that the topic filter selects, and excludedChannels the ones
+	// that it leaves out. A channel ID in neither has no Channel record in the summary section
+	// or in a chunk read so far.
 	channels          slicemap[Channel]
+	excludedChannels  slicemap[Channel]
 	schemas           slicemap[Schema]
 	statistics        *Statistics
 	chunkIndexes      []*ChunkIndex
@@ -65,6 +69,7 @@ type indexedMessageIterator struct {
 	zstdDecoder           *zstd.Decoder
 	lz4Reader             *lz4.Reader
 	hasReadSummarySection bool
+	hasReadDataSection    bool
 
 	recordBuf        []byte
 	metadataCallback func(*Metadata) error
@@ -142,9 +147,7 @@ func (it *indexedMessageIterator) parseSummarySection() error {
 			if err != nil {
 				return fmt.Errorf("failed to parse channel info: %w", err)
 			}
-			if len(it.topics) == 0 || it.topics[channelInfo.Topic] {
-				it.channels.Set(channelInfo.ID, channelInfo)
-			}
+			it.addChannel(channelInfo)
 		case TokenAttachmentIndex:
 			idx, err := ParseAttachmentIndex(record)
 			if err != nil {
@@ -170,11 +173,12 @@ func (it *indexedMessageIterator) parseSummarySection() error {
 					continue
 				}
 				// Otherwise, scan the message index offsets and see if we are
-				// selecting it. ChannelInfo is set only for selected topics.
+				// selecting it. A channel with no Channel record in the summary
+				// section may be on a selected topic.
 				// NB: It would be nice if we had a more compact/direct
 				// representation of what channels are in a chunk.
 				for chanID := range idx.MessageIndexOffsets {
-					if it.channels.Get(chanID) != nil {
+					if it.excludedChannels.Get(chanID) == nil {
 						it.chunkIndexes = append(it.chunkIndexes, idx)
 						break
 					}
@@ -211,6 +215,87 @@ func (it *indexedMessageIterator) parseSummarySection() error {
 			}
 			it.hasReadSummarySection = true
 			return nil
+		}
+	}
+}
+
+// addChannel records a channel, unless one with the same ID is already known.
+func (it *indexedMessageIterator) addChannel(channel *Channel) {
+	if it.channels.Get(channel.ID) != nil || it.excludedChannels.Get(channel.ID) != nil {
+		return
+	}
+	if len(it.topics) == 0 || it.topics[channel.Topic] {
+		it.channels.Set(channel.ID, channel)
+	} else {
+		it.excludedChannels.Set(channel.ID, channel)
+	}
+}
+
+// addChannelRecord records the channel in a Channel record, unless one with the same ID is
+// already known.
+func (it *indexedMessageIterator) addChannelRecord(record []byte) error {
+	if len(record) >= 2 {
+		id := binary.LittleEndian.Uint16(record)
+		if it.channels.Get(id) != nil || it.excludedChannels.Get(id) != nil {
+			return nil
+		}
+	}
+	channel, err := ParseChannel(record)
+	if err != nil {
+		return fmt.Errorf("failed to parse channel: %w", err)
+	}
+	it.addChannel(channel)
+	return nil
+}
+
+// addSchemaRecord records the schema in a Schema record, unless one with the same ID is
+// already known.
+func (it *indexedMessageIterator) addSchemaRecord(record []byte) error {
+	if len(record) >= 2 && it.schemas.Get(binary.LittleEndian.Uint16(record)) != nil {
+		return nil
+	}
+	schema, err := ParseSchema(record)
+	if err != nil {
+		return fmt.Errorf("failed to parse schema: %w", err)
+	}
+	it.schemas.Set(schema.ID, schema)
+	return nil
+}
+
+// loadDataSectionChannels reads the schemas and channels in the data section, for a file whose
+// summary section does not repeat all of them. This reads every chunk, and happens at most once.
+func (it *indexedMessageIterator) loadDataSectionChannels() error {
+	if it.hasReadDataSection {
+		return nil
+	}
+	it.hasReadDataSection = true
+	if _, err := it.rs.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek to data section: %w", err)
+	}
+	lexer, err := NewLexer(bufio.NewReader(it.rs))
+	if err != nil {
+		return fmt.Errorf("failed to create lexer: %w", err)
+	}
+	defer lexer.Close()
+	var buf []byte
+	for {
+		tokenType, record, err := lexer.Next(buf)
+		if err != nil {
+			return fmt.Errorf("failed to read data section: %w", err)
+		}
+		if cap(record) > cap(buf) {
+			buf = record
+		}
+		switch tokenType {
+		case TokenSchema:
+			err = it.addSchemaRecord(record)
+		case TokenChannel:
+			err = it.addChannelRecord(record)
+		case TokenDataEnd, TokenFooter:
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 	}
 }
@@ -315,26 +400,50 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 				op, recordLen, bufSize-recordStart)
 		}
 		recordContent := chunkSlot.buf[recordStart:recordEnd]
-		if op == OpMessage {
+		switch op {
+		case OpSchema:
+			if err := it.addSchemaRecord(recordContent); err != nil {
+				return err
+			}
+		case OpChannel:
+			if err := it.addChannelRecord(recordContent); err != nil {
+				return err
+			}
+		case OpMessage:
 			msg := Message{}
 			if err := msg.PopulateFrom(recordContent, false); err != nil {
 				return fmt.Errorf("could not parse message in chunk: %w", err)
 			}
-			if it.channels.Get(msg.ChannelID) != nil {
-				if it.bounds.includesLogTime(msg.LogTime) {
-					it.messageIndexes = append(it.messageIndexes, messageIndexWithChunkSlot{
-						timestamp:      msg.LogTime,
-						offset:         offset,
-						chunkSlotIndex: chunkSlotIndex,
-					})
-					if msg.LogTime < maxLogTime {
-						sortingRequired = true
-					} else {
-						maxLogTime = msg.LogTime
+			if !it.bounds.includesLogTime(msg.LogTime) {
+				break
+			}
+			if it.channels.Get(msg.ChannelID) == nil {
+				if it.excludedChannels.Get(msg.ChannelID) != nil {
+					break
+				}
+				// The channel is not in the summary section, this chunk, or a chunk
+				// read before it.
+				if err := it.loadDataSectionChannels(); err != nil {
+					return err
+				}
+				if it.channels.Get(msg.ChannelID) == nil {
+					if it.excludedChannels.Get(msg.ChannelID) != nil {
+						break
 					}
-					chunkSlot.unreadMessages++
+					return fmt.Errorf("message with unrecognized channel ID %d", msg.ChannelID)
 				}
 			}
+			it.messageIndexes = append(it.messageIndexes, messageIndexWithChunkSlot{
+				timestamp:      msg.LogTime,
+				offset:         offset,
+				chunkSlotIndex: chunkSlotIndex,
+			})
+			if msg.LogTime < maxLogTime {
+				sortingRequired = true
+			} else {
+				maxLogTime = msg.LogTime
+			}
+			chunkSlot.unreadMessages++
 		}
 		offset = recordEnd
 	}
@@ -487,6 +596,12 @@ func (it *indexedMessageIterator) NextInto(msg *Message) (*Schema, *Channel, *Me
 			return nil, nil, nil, fmt.Errorf("message with unrecognized channel ID %d", msg.ChannelID)
 		}
 		schema := it.schemas.Get(channel.SchemaID)
+		if schema == nil && channel.SchemaID != 0 {
+			if err := it.loadDataSectionChannels(); err != nil {
+				return nil, nil, nil, err
+			}
+			schema = it.schemas.Get(channel.SchemaID)
+		}
 		if schema == nil && channel.SchemaID != 0 {
 			return nil, nil, nil, fmt.Errorf("channel %d with unrecognized schema ID %d", msg.ChannelID, channel.SchemaID)
 		}
