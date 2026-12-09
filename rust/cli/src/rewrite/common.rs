@@ -3,7 +3,6 @@
 //! summary/index inspection against a [`ByteSource`], and the index-or-scan traversals for
 //! metadata and attachments.
 use std::io::{IsTerminal as _, Seek, Write};
-use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -97,24 +96,6 @@ pub(crate) fn write_output(
             write(OutputSink::Stdout(stdout), true)
         }
     }
-}
-
-/// Reads the leading [`Header`](mcap::records::Header) record, if present. Used to carry the input
-/// profile onto the output. Stops after the first record, and takes a leading chunk whole rather
-/// than decompressing it.
-pub(crate) fn read_header(source: &mut dyn ByteSource) -> Result<Option<mcap::records::Header>> {
-    let mut header = None;
-    byte_source::try_for_each_linear_record(
-        source,
-        mcap::sans_io::LinearReaderOptions::default().with_emit_chunks(true),
-        |opcode, data| {
-            if let mcap::records::Record::Header(found) = mcap::parse_record(opcode, data)? {
-                header = Some(found);
-            }
-            Ok(ControlFlow::Break(()))
-        },
-    )?;
-    Ok(header)
 }
 
 fn incomplete_indexed_summary_error() -> anyhow::Error {
