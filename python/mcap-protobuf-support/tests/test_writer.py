@@ -27,7 +27,20 @@ def test_write_one():
     assert decoded_message.seconds == 5
     assert decoded_message.nanos == 10
     assert message.log_time == 15
+    assert message.publish_time == 15
     assert channel.topic == "timestamps"
+
+
+def test_default_and_explicit_publish_times(monkeypatch):
+    ticks = iter([100, 101])
+    monkeypatch.setattr("mcap_protobuf.writer.time.time_ns", lambda: next(ticks))
+    output = BytesIO()
+    with Writer(output) as writer:
+        writer.write_message("timestamps", Timestamp())
+        writer.write_message("timestamps", Timestamp(), log_time=200, publish_time=0)
+    output.seek(0)
+    messages = [msg for _, _, msg in make_reader(output).iter_messages()]
+    assert [(m.log_time, m.publish_time) for m in messages] == [(100, 100), (200, 0)]
 
 
 def test_write_wrong_schema():
