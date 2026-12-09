@@ -287,8 +287,10 @@ pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<Parse
         }
     }
 
-    let mcap = load_path(path, options)?;
-    let parsed = parse::parse_mcap_with_scan_fallback(&mcap, options.scan_data_without_statistics);
+    // A remote file that reaches here is downloaded first, under the scan opt-in.
+    let mut source = crate::byte_source::open_materialized_byte_source(path, options)?;
+    let parsed =
+        parse::parse_mcap_with_scan_fallback(source.as_mut(), options.scan_data_without_statistics);
     if is_remote_url(path) {
         parsed.map_err(|err| remote_read_error(path, err))
     } else {

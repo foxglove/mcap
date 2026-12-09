@@ -5,9 +5,9 @@
 mod drivers;
 
 pub use drivers::{
-    for_each_linear_record, for_each_top_level_record_of, parse_record_bytes, read_footer,
-    read_summary, read_summary_section, service_indexed_chunk, try_for_each_linear_record,
-    RECORD_PREFIX_LEN,
+    for_each_linear_record, for_each_summary_record, for_each_top_level_record_of,
+    parse_record_bytes, read_footer, read_header, read_summary, read_summary_section,
+    service_indexed_chunk, RECORD_PREFIX_LEN,
 };
 
 use std::fs::File;
@@ -565,6 +565,19 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::io::Cursor;
+
+    #[test]
+    fn read_header_does_not_read_a_first_record_of_another_kind() {
+        let header = read_header(&mut MemorySource::new(write_summary_mcap())).expect("header");
+        assert!(header.is_some());
+
+        // A chunk that declares more bytes than the file holds: reading it would fail.
+        let mut headerless = mcap::MAGIC.to_vec();
+        headerless.push(mcap::records::op::CHUNK);
+        headerless.extend_from_slice(&u64::MAX.to_le_bytes());
+        let header = read_header(&mut MemorySource::new(headerless)).expect("no read of the chunk");
+        assert!(header.is_none());
+    }
 
     fn write_summary_mcap() -> Vec<u8> {
         let mut buffer = Vec::new();

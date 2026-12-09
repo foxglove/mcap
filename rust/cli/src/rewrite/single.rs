@@ -38,7 +38,7 @@ fn filter_to_writer<W: Write + Seek>(
     opts: &ResolvedOptions,
     disable_seeking: bool,
 ) -> Result<()> {
-    let profile = common::read_header(input)?
+    let profile = byte_source::read_header(input)?
         .map(|header| header.profile)
         .unwrap_or_default();
     let mut writer = common::create_writer(
