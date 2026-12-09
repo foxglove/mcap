@@ -1560,6 +1560,55 @@ mod tests {
     }
 
     #[test]
+    fn damaged_summary_offset_fails_at_the_first_bad_record() {
+        // One unchunked message with a payload of 0xFF bytes. A record read from inside the
+        // payload declares a length near u64::MAX.
+        let mut buffer = Vec::new();
+        {
+            let mut writer = mcap::WriteOptions::new()
+                .use_chunks(false)
+                .create(std::io::Cursor::new(&mut buffer))
+                .expect("create writer");
+            let channel_id = writer
+                .add_channel(0, "/demo", "raw", &BTreeMap::new())
+                .expect("add channel");
+            writer
+                .write_to_known_channel(
+                    &mcap::records::MessageHeader {
+                        channel_id,
+                        sequence: 0,
+                        log_time: 0,
+                        publish_time: 0,
+                    },
+                    &vec![0xFF; 64 * 1024],
+                )
+                .expect("write message");
+            writer.finish().expect("finish writer");
+        }
+        let payload_start = buffer
+            .windows(64)
+            .position(|window| window.iter().all(|byte| *byte == 0xFF))
+            .expect("payload in file");
+        let summary_start = payload_start as u64 + 32;
+        let footer_start = buffer.len() - super::FOOTER_RECORD_AND_END_MAGIC_LEN;
+        buffer[footer_start + 9..footer_start + 17].copy_from_slice(&summary_start.to_le_bytes());
+        let section_len = footer_start as u64 - summary_start;
+
+        let mut bytes_read = 0u64;
+        let mut source = InstrumentedSource::new(buffer, |_, bytes: &[u8]| {
+            bytes_read += bytes.len() as u64;
+            Ok(())
+        });
+        parse_mcap_with_scan_fallback(&mut source, false)
+            .expect_err("a record length near u64::MAX should be refused");
+        drop(source);
+        assert!(
+            bytes_read < section_len / 8,
+            "read {bytes_read} bytes of a {section_len}-byte section"
+        );
+    }
+
+    #[test]
     fn parse_mcap_from_summary_accepts_empty_summary() {
         let mut buffer = Vec::new();
         {
