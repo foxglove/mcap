@@ -543,3 +543,17 @@ def test_write_numpy_array_falls_back_to_coercion():
     bools = np.array([True, False])
     decoded = _write_one("bool[] values", {"values": bools})
     assert list(decoded.values) == [True, False]
+    # numpy cannot export datetime64 as a buffer at all
+    times = np.array([1, 2], dtype="datetime64[ns]")
+    decoded = _write_one("int64[] values", {"values": times})
+    assert list(decoded.values) == [1, 2]
+    decoded = _write_one("uint8[] values", {"values": times})
+    assert list(decoded.values) == [1, 2]
+
+
+def test_write_numpy_array_for_string_field():
+    # Elements are converted with str() of the numpy scalar, not of a Python float
+    decoded = _write_one(
+        "string[] values", {"values": np.array([0.1], dtype=np.float32)}
+    )
+    assert list(decoded.values) == ["0.1"]
