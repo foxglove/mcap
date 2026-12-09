@@ -64,13 +64,21 @@ pub(crate) fn read_header(mcap: &[u8]) -> Result<Option<records::Header>> {
     byte_source::read_header(&mut byte_source::MemorySource::new(mcap.to_vec()))
 }
 
+/// Parses the summary section record by record, so a damaged summary offset fails at the first
+/// bad record instead of reading everything after it.
 fn parse_mcap_from_summary(
     source: &mut dyn ByteSource,
     header: Option<records::Header>,
 ) -> Result<Option<ParsedMcap>> {
-    byte_source::read_summary_section(source)?
-        .map(|summary| parsed_mcap_from_summary_section(header, &summary))
-        .transpose()
+    let mut out = ParsedMcap {
+        header,
+        summary_available: true,
+        ..ParsedMcap::default()
+    };
+    let has_summary = byte_source::for_each_summary_record(source, |opcode, data| {
+        collect_record(&mut out, mcap::parse_record(opcode, data)?, None)
+    })?;
+    Ok(has_summary.then_some(out))
 }
 
 pub(crate) fn parsed_mcap_from_summary_section(
