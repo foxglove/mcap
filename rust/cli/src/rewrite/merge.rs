@@ -267,7 +267,7 @@ fn merge_inputs<W: Write + Seek>(
 }
 
 fn read_profile(source: &mut dyn ByteSource, name: &str) -> Result<String> {
-    Ok(common::read_header(source)
+    Ok(byte_source::read_header(source)
         .with_context(|| format!("failed to read header from '{name}'"))?
         .map(|header| header.profile)
         .unwrap_or_default())
