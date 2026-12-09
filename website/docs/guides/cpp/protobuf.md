@@ -289,7 +289,7 @@ writer.close();
 
 Now, we can inspect our output MCAP file's messages. Use the “Open local file” button in [Foxglove](https://app.foxglove.dev).
 
-Add a few relevant panels ([Plot](https://docs.foxglove.dev/docs/visualization/panels/plot), [Image](https://docs.foxglove.dev/docs/visualization/panels/image), [Raw Messages](https://docs.foxglove.dev/docs/visualization/panels/raw-messages), [3D](https://docs.foxglove.dev/docs/visualization/panels/3d)) to visualize the robot's performance.
+Add a few relevant panels ([Plot](https://foxglove.dev/docs/visualization/panels/plot), [Image](https://foxglove.dev/docs/visualization/panels/image), [Raw Messages](https://foxglove.dev/docs/visualization/panels/raw-messages), [3D](https://foxglove.dev/docs/visualization/panels/3d)) to visualize the robot's performance.
 
 ## Important links
 
