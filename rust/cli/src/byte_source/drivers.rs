@@ -138,30 +138,38 @@ fn summary_section_bounds(source: &mut dyn ByteSource) -> Result<Option<(u64, u6
     Ok(Some((footer.summary_start, footer_start)))
 }
 
-/// Reads the leading [`Header`](mcap::records::Header) record, if present. Stops after the first
-/// record. A first record of another kind is recognized from its prefix and not read.
+/// Reads the leading [`Header`](mcap::records::Header) record, if present, in one forward
+/// pass. A first record of another kind is recognized from its prefix and not read.
 pub fn read_header(source: &mut dyn ByteSource) -> Result<Option<mcap::records::Header>> {
     let mut start = [0u8; mcap::MAGIC.len() + RECORD_PREFIX_LEN];
     let n = read_into_full(source, 0, &mut start)?;
-    if let Some((magic, prefix)) = start[..n].split_at_checked(mcap::MAGIC.len()) {
-        let first_opcode = split_record_prefix(prefix).map(|(opcode, _, _)| opcode);
-        if magic == mcap::MAGIC && first_opcode.is_some_and(|opcode| opcode != op::HEADER) {
-            return Ok(None);
-        }
+    let Some((magic, prefix)) = start[..n].split_at_checked(mcap::MAGIC.len()) else {
+        return Err(McapError::UnexpectedEof.into());
+    };
+    if magic != mcap::MAGIC {
+        return Err(McapError::BadMagic.into());
     }
-    // A header, or a start too damaged to tell: the reader reports what is wrong with it.
-    let mut header = None;
-    try_for_each_linear_record(
-        source,
-        LinearReaderOptions::default().with_emit_chunks(true),
-        |opcode, data| {
-            if let mcap::records::Record::Header(found) = mcap::parse_record(opcode, data)? {
-                header = Some(found);
-            }
-            Ok(ControlFlow::Break(()))
-        },
-    )?;
-    Ok(header)
+    let Some((opcode, len, _)) = split_record_prefix(prefix) else {
+        return Err(McapError::UnexpectedEof.into());
+    };
+    if opcode != op::HEADER {
+        return Ok(None);
+    }
+    let limit = record_length_limit(source);
+    let body_len = usize::try_from(len)
+        .ok()
+        .filter(|body_len| limit.is_none_or(|limit| *body_len <= limit));
+    let Some(body_len) = body_len else {
+        return Err(McapError::RecordTooLarge { opcode, len }.into());
+    };
+    let body = source.read_at(start.len() as u64, body_len)?;
+    if body.len() < body_len {
+        return Err(McapError::UnexpectedEof.into());
+    }
+    match mcap::parse_record(opcode, &body)? {
+        Record::Header(header) => Ok(Some(header)),
+        _ => Ok(None),
+    }
 }
 
 /// Load the MCAP summary section via [`SummaryReader`].
