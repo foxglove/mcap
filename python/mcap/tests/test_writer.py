@@ -136,7 +136,7 @@ def test_partial_writes_on_forward_only_output():
     writer.add_message(channel, 1, cast(bytes, payload), 1)
     writer.finish()
     records = StreamReader(BytesIO(sink.getvalue()), validate_crcs=True).records
-    assert [r.data for r in records if isinstance(r, Message)] == [payload.tobytes()]
+    assert [r.data for r in records if isinstance(r, Message)] == [bytes(payload)]
 
 
 @pytest.mark.parametrize("result", [0, None])
