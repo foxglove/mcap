@@ -566,6 +566,19 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Cursor;
 
+    #[test]
+    fn read_header_does_not_read_a_first_record_of_another_kind() {
+        let header = read_header(&mut MemorySource::new(write_summary_mcap())).expect("header");
+        assert!(header.is_some());
+
+        // A chunk that declares more bytes than the file holds: reading it would fail.
+        let mut headerless = mcap::MAGIC.to_vec();
+        headerless.push(mcap::records::op::CHUNK);
+        headerless.extend_from_slice(&u64::MAX.to_le_bytes());
+        let header = read_header(&mut MemorySource::new(headerless)).expect("no read of the chunk");
+        assert!(header.is_none());
+    }
+
     fn write_summary_mcap() -> Vec<u8> {
         let mut buffer = Vec::new();
         {
