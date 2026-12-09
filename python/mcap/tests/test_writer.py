@@ -1,9 +1,10 @@
 import array
 import contextlib
 import json
+import os
 import struct
 import zlib
-from io import BytesIO
+from io import BytesIO, UnsupportedOperation
 from tempfile import TemporaryFile
 from typing import List, cast
 
@@ -12,7 +13,7 @@ import pytest
 
 from mcap.opcode import Opcode
 from mcap.reader import make_reader
-from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
+from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Message, Statistics
 from mcap.stream_reader import StreamReader
 from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
 
@@ -90,6 +91,65 @@ def test_default_library_identifier():
 
     assert header.library == LIBRARY_IDENTIFIER
     assert header.library.startswith("mcap-python/")
+
+
+@pytest.mark.parametrize("use_chunking", [True, False])
+def test_pipe_output_matches_seekable_output(use_chunking: bool):
+    def record(output):
+        writer = Writer(output, use_chunking=use_chunking, enable_data_crcs=True)
+        writer.start()
+        schema = writer.register_schema("scan", "custom", b"definition")
+        channel = writer.register_channel("/scan", "raw", schema)
+        writer.add_message(channel, 2, b"first", 1)
+        writer.flush()
+        writer.add_metadata("sensor", {"frame": "laser"})
+        writer.add_attachment(3, 4, "calibration", "text/plain", b"data")
+        writer.add_message(channel, 5, b"second", 4)
+        writer.finish()
+
+    expected = BytesIO()
+    record(expected)
+    rx, tx = os.pipe()
+    with os.fdopen(rx, "rb") as source:
+        with os.fdopen(tx, "wb", buffering=0) as sink:
+            record(sink)
+            assert not sink.closed
+        assert source.read() == expected.getvalue()
+
+
+def test_partial_writes_on_forward_only_output():
+    class ShortWriter(BytesIO):
+        def seekable(self):
+            return False
+
+        def tell(self):
+            raise UnsupportedOperation("tell")
+
+        def write(self, data):
+            return super().write(memoryview(data).cast("B")[:3])
+
+    payload = array.array("I", [1000, 42])
+    sink = ShortWriter()
+    writer = Writer(sink, use_chunking=False, enable_data_crcs=True)
+    writer.start()
+    channel = writer.register_channel("/depth", "raw", 0)
+    writer.add_message(channel, 1, cast(bytes, payload), 1)
+    writer.finish()
+    records = StreamReader(BytesIO(sink.getvalue()), validate_crcs=True).records
+    assert [r.data for r in records if isinstance(r, Message)] == [payload.tobytes()]
+
+
+@pytest.mark.parametrize("result", [0, None])
+def test_forward_only_output_must_make_progress(result):
+    class StalledWriter(BytesIO):
+        def tell(self):
+            raise UnsupportedOperation("tell")
+
+        def write(self, data):
+            return result
+
+    with pytest.raises(BlockingIOError):
+        Writer(StalledWriter()).start()
 
 
 @pytest.mark.parametrize(

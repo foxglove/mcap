@@ -3,7 +3,7 @@ import zlib
 from collections import defaultdict
 from enum import Enum, Flag, auto
 from importlib.metadata import PackageNotFoundError, version
-from io import BufferedWriter, RawIOBase
+from io import BufferedWriter, RawIOBase, UnsupportedOperation
 from typing import IO, Any, Dict, List, OrderedDict, Union
 
 from .exceptions import UnsupportedCompressionError
@@ -65,11 +65,39 @@ class IndexType(Flag):
     ALL = ATTACHMENT | CHUNK | MESSAGE | METADATA
 
 
+class _CountingOutput:
+    """Track MCAP offsets on a stream that cannot report its position."""
+
+    def __init__(self, stream: IO[Any]):
+        self._stream = stream
+        self._offset = 0
+
+    def tell(self) -> int:
+        return self._offset
+
+    def write(self, data: Union[bytes, bytearray]) -> None:
+        remaining = memoryview(data).cast("B")
+        while remaining:
+            written = self._stream.write(remaining)
+            if written is None or written <= 0:
+                raise BlockingIOError("MCAP output requires a blocking stream")
+            self._offset += written
+            remaining = remaining[written:]
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def close(self) -> None:
+        self._stream.close()
+
+
 class Writer:
     """
     Writes MCAP data.
 
-    :param output: A filename or stream to write to.
+    :param output: A filename or blocking binary stream to write to. On a stream without
+        a position (such as a pipe), write all MCAP bytes through this writer so it can
+        track index offsets.
     :param chunk_size: The maximum size of individual data chunks in a chunked file.
     :param compression: Compression to apply to chunk data, if any.
     :param index_types: Indexes to write to the file. See IndexType for possibilities.
@@ -96,12 +124,21 @@ class Writer:
     ):
         self.__should_close = False
         if isinstance(output, str):
-            self.__stream = open(output, "wb")
+            output = open(output, "wb")
             self.__should_close = True
-        elif isinstance(output, RawIOBase):
-            self.__stream = BufferedWriter(output)
+        try:
+            output.tell()
+        except (AttributeError, UnsupportedOperation):
+            self.__stream = _CountingOutput(output)
+        except OSError:
+            # FileIO.tell() on a pipe raises OSError instead of UnsupportedOperation.
+            if hasattr(output, "seekable") and output.seekable():
+                raise
+            self.__stream = _CountingOutput(output)
         else:
-            self.__stream = output
+            self.__stream = (
+                BufferedWriter(output) if isinstance(output, RawIOBase) else output
+            )
         self.__record_builder = RecordBuilder()
         self.__attachment_indexes: list[AttachmentIndex] = []
         self.__metadata_indexes: list[MetadataIndex] = []
