@@ -178,11 +178,8 @@ class StreamReader:
             self._stream = ReadDataStream(
                 open(input, "rb"), calculate_crc=validate_crcs
             )
-        elif isinstance(input, RawIOBase):
-            self._stream = ReadDataStream(
-                BufferedReader(input), calculate_crc=validate_crcs
-            )
         else:
+            # A temporary BufferedReader would take ownership of a caller's raw stream.
             self._stream = ReadDataStream(input, calculate_crc=validate_crcs)
         self._footer: Optional[Footer] = None
         self._skip_magic: bool = skip_magic

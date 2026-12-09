@@ -1,5 +1,6 @@
 import struct
 import zlib
+from io import BytesIO, RawIOBase
 from typing import IO, Optional, Union
 
 from .exceptions import EndOfFile
@@ -13,7 +14,9 @@ _RECORD_PREFIX = struct.Struct("<BQ")
 
 
 class ReadDataStream:
-    def __init__(self, stream: IO[bytes], calculate_crc: bool = False):
+    def __init__(
+        self, stream: Union[IO[bytes], RawIOBase], calculate_crc: bool = False
+    ):
         self._count = 0
         self._stream = stream
         self._crc: Optional[int] = None
@@ -28,12 +31,26 @@ class ReadDataStream:
         if length == 0:
             return b""
 
+        data = self._read(length)
+        if len(data) >= length:
+            return data
+
+        # A blocking binary stream can return fewer bytes than requested.
+        buffer = BytesIO()
+        buffer.write(data)
+        while buffer.tell() < length:
+            buffer.write(self._read(length - buffer.tell()))
+        return buffer.getvalue()
+
+    def _read(self, length: int) -> bytes:
         data = self._stream.read(length)
+        if data is None:
+            raise BlockingIOError("MCAP reads require a blocking stream")
+        if not data:
+            raise EndOfFile()
         self._count += len(data)
         if self._crc is not None:
             self._crc = zlib.crc32(data, self._crc)
-        if data == b"":
-            raise EndOfFile()
         return data
 
     def checksum(self) -> int:

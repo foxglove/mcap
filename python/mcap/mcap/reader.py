@@ -20,7 +20,7 @@ from typing import (
 from ._message_queue import KeyedMessage, LogTimeOrderQueue
 from .data_stream import ReadDataStream, RecordBuilder
 from .decoder import DecoderFactory
-from .exceptions import DecoderNotFoundError, EndOfFile, McapError
+from .exceptions import DecoderNotFoundError, McapError
 from .opcode import Opcode
 from .records import (
     Attachment,
@@ -544,14 +544,13 @@ class SeekingReader(McapReader):
         raises EndOfFile if the stream ends before that.
         """
         self._stream.seek(0, io.SEEK_SET)
-        read_magic(ReadDataStream(self._stream))
+        stream = ReadDataStream(self._stream)
+        read_magic(stream)
         offset = MAGIC_SIZE
         while True:
             # Seek on every pass: the caller may move the stream between yields.
             self._stream.seek(offset, io.SEEK_SET)
-            prefix = self._stream.read(_RECORD_PREFIX_SIZE)
-            if len(prefix) < _RECORD_PREFIX_SIZE:
-                raise EndOfFile()
+            prefix = stream.read(_RECORD_PREFIX_SIZE)
             found, length = _RECORD_PREFIX.unpack(prefix)
             if found == Opcode.DATA_END or found == Opcode.FOOTER:
                 return
