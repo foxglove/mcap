@@ -36,6 +36,17 @@ inline size_t GrownDecompressedSize(const ByteArray& output, uint64_t uncompress
   return size_t(std::max(size, std::min(limit, size * 2 + 64)));
 }
 
+// The largest window, as a power of 2, to accept from a zstd frame in a chunk that declares
+// `uncompressedSize`: the smallest that spans the declared size, but at least zstd's own default
+// limit (ZSTD_WINDOWLOG_LIMIT_DEFAULT) and at most `upperBound`.
+inline int ZstdWindowLogMax(uint64_t uncompressedSize, int upperBound) {
+  int windowLog = 27;
+  while (windowLog < upperBound && (uint64_t(1) << windowLog) < uncompressedSize) {
+    ++windowLog;
+  }
+  return windowLog;
+}
+
 }  // namespace internal
 
 // BufferReader ////////////////////////////////////////////////////////////////
@@ -353,11 +364,15 @@ Status ZStdReader::decompressWith(void* contextPtr, const std::byte* data,
   }
   // Discard any frame a previous call left unfinished.
   ZSTD_DCtx_reset(context, ZSTD_reset_session_only);
-  // A streaming context refuses frames whose window exceeds a default limit; accept every window
-  // the format allows. zstd reports a window it cannot allocate as an error.
+  // A streaming context allocates a frame's window when it reads the frame header, so limit the
+  // window to what the declared size can need: a few-byte frame can declare a 2 GiB window. The
+  // limit only applies to the streaming calls below. The single call does not allocate a window,
+  // so it also decodes a frame whose window is over the limit.
   const auto windowLogBounds = ZSTD_dParam_getBounds(ZSTD_d_windowLogMax);
   if (!ZSTD_isError(windowLogBounds.error)) {
-    ZSTD_DCtx_setParameter(context, ZSTD_d_windowLogMax, windowLogBounds.upperBound);
+    ZSTD_DCtx_setParameter(
+      context, ZSTD_d_windowLogMax,
+      internal::ZstdWindowLogMax(uncompressedSize, windowLogBounds.upperBound));
   }
 
   output->resize(internal::InitialDecompressedSize(*output, compressedSize, uncompressedSize));

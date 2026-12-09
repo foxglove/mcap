@@ -1793,6 +1793,17 @@ TEST_CASE("ZStdReader::DecompressAll()", "[reader]") {
     requireOk(reader.decompressAll(compressed.data(), compressedSize, plain.size(), &output));
     REQUIRE(output == plain);
   }
+
+  SECTION("rejects a window far larger than the declared size") {
+    // A frame that zstd would allocate a 2 GiB window for before decoding any block: the magic
+    // number, a frame header with no content size, window log 31, and a last block that repeats
+    // a zero byte 100000 times.
+    const uint8_t frame[] = {0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA8, 0x03, 0x35, 0x0C, 0x00};
+    const auto status = mcap::ZStdReader::DecompressAll(reinterpret_cast<const std::byte*>(frame),
+                                                        sizeof(frame), 100000, &output);
+    REQUIRE(status.code == mcap::StatusCode::DecompressionFailed);
+    REQUIRE(output.empty());
+  }
 }
 #endif
 
