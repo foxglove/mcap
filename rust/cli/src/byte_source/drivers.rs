@@ -139,8 +139,17 @@ fn summary_section_bounds(source: &mut dyn ByteSource) -> Result<Option<(u64, u6
 }
 
 /// Reads the leading [`Header`](mcap::records::Header) record, if present. Stops after the first
-/// record, and takes a leading chunk whole rather than decompressing it.
+/// record. A first record of another kind is recognized from its prefix and not read.
 pub fn read_header(source: &mut dyn ByteSource) -> Result<Option<mcap::records::Header>> {
+    let mut start = [0u8; mcap::MAGIC.len() + RECORD_PREFIX_LEN];
+    let n = read_into_full(source, 0, &mut start)?;
+    if let Some((magic, prefix)) = start[..n].split_at_checked(mcap::MAGIC.len()) {
+        let first_opcode = split_record_prefix(prefix).map(|(opcode, _, _)| opcode);
+        if magic == mcap::MAGIC && first_opcode.is_some_and(|opcode| opcode != op::HEADER) {
+            return Ok(None);
+        }
+    }
+    // A header, or a start too damaged to tell: the reader reports what is wrong with it.
     let mut header = None;
     try_for_each_linear_record(
         source,
