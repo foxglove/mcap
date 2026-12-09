@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from io import BytesIO
 from numbers import Number
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from ._cdr import CdrReader, CdrWriter
 from ._vendor.rosidl_adapter.parser import (
@@ -17,7 +17,7 @@ from ._vendor.rosidl_adapter.parser import (
     parse_message_string,
 )
 
-# cSpell:words ftype wstring msgdefs typecode tobytes tolist
+# cSpell:words ftype wstring msgdefs typecode tobytes tolist itemsize
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
@@ -72,16 +72,20 @@ def _as_uint8_bytes(array: Any) -> Optional[bytes]:
 # primitive array type. bool is deliberately absent: a raw buffer may hold bytes
 # other than 0 and 1, so bool arrays always go through value coercion. uint8, byte
 # and char arrays are written by the uint8 path instead.
-_RAW_ARRAY_FORMATS: Dict[str, Tuple[str, int]] = {
-    "int8": ("bhilq", 1),
-    "int16": ("bhilq", 2),
-    "int32": ("bhilq", 4),
-    "int64": ("bhilq", 8),
-    "uint16": ("BHILQ", 2),
-    "uint32": ("BHILQ", 4),
-    "uint64": ("BHILQ", 8),
-    "float32": ("fd", 4),
-    "float64": ("fd", 8),
+_SIGNED_FORMATS = frozenset(("b", "h", "i", "l", "q"))
+_UNSIGNED_FORMATS = frozenset(("B", "H", "I", "L", "Q"))
+_FLOAT_FORMATS = frozenset(("f", "d"))
+
+_RAW_ARRAY_FORMATS: Dict[str, Tuple[FrozenSet[str], int]] = {
+    "int8": (_SIGNED_FORMATS, 1),
+    "int16": (_SIGNED_FORMATS, 2),
+    "int32": (_SIGNED_FORMATS, 4),
+    "int64": (_SIGNED_FORMATS, 8),
+    "uint16": (_UNSIGNED_FORMATS, 2),
+    "uint32": (_UNSIGNED_FORMATS, 4),
+    "uint64": (_UNSIGNED_FORMATS, 8),
+    "float32": (_FLOAT_FORMATS, 4),
+    "float64": (_FLOAT_FORMATS, 8),
 }
 
 _NATIVE_LITTLE_ENDIAN = sys.byteorder == "little"

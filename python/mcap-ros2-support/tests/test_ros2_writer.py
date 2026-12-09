@@ -514,15 +514,15 @@ def test_write_complex_array_only_first_item_validated():
 
 
 @pytest.mark.parametrize(
-    "ftype",
+    "field_type",
     ["int8", "int16", "int32", "int64", "uint16", "uint32", "float32", "float64"],
 )
 @pytest.mark.parametrize("shape", ["[]", "[4]", "[<=3]"])
-def test_write_numpy_raw_array_matches_list(ftype, shape):
+def test_write_numpy_raw_array_matches_list(field_type, shape):
     # Native-endian buffers of the field's type are copied without coercion; the
     # encoding must match the element-by-element path, including alignment
-    encode = serialize_dynamic("t/M", f"uint8 pre\n{ftype}{shape} data")["t/M"]
-    values = np.arange(-2, 4).astype(ftype)
+    encode = serialize_dynamic("t/M", f"uint8 pre\n{field_type}{shape} data")["t/M"]
+    values = np.arange(-2, 4).astype(field_type)
     for data in (values, values[::2]):
         assert encode({"pre": 1, "data": data}) == encode(
             {"pre": 1, "data": data.tolist()}
