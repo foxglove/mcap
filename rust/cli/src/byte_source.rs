@@ -5,8 +5,9 @@
 mod drivers;
 
 pub use drivers::{
-    for_each_linear_record, for_each_top_level_record_of, parse_record_bytes, read_footer,
-    read_header, read_summary, read_summary_section, service_indexed_chunk, RECORD_PREFIX_LEN,
+    for_each_linear_record, for_each_summary_record, for_each_top_level_record_of,
+    parse_record_bytes, read_footer, read_header, read_summary, read_summary_section,
+    service_indexed_chunk, RECORD_PREFIX_LEN,
 };
 
 use std::fs::File;
