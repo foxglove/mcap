@@ -152,17 +152,16 @@ impl IndexedReader {
         if bounds.is_crossed() {
             return Err(McapError::EndBeforeStart);
         }
-        let channel_ids = if let Some(include_topics) = options.include_topics {
-            let mut set = BTreeSet::new();
-            for (id, channel) in summary.channels.iter() {
-                if include_topics.contains(&channel.topic) {
-                    set.insert(*id);
-                }
-            }
-            set
-        } else {
-            BTreeSet::new()
-        };
+        // `None` means no topic filter. `Some` with an empty set is a filter that matches no
+        // channel in this file, so it yields nothing.
+        let channel_ids = options.include_topics.map(|include_topics| {
+            summary
+                .channels
+                .iter()
+                .filter(|(_, channel)| include_topics.contains(&channel.topic))
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<u16>>()
+        });
 
         // filter out chunks that we won't use
         let mut chunk_indexes: Vec<crate::records::ChunkIndex> = summary
@@ -175,9 +174,9 @@ impl IndexedReader {
                 ) {
                     return false;
                 }
-                if channel_ids.is_empty() {
+                let Some(channel_ids) = &channel_ids else {
                     return true;
-                }
+                };
                 // NOTE: if there are no message indexes, we can't reject this chunk because
                 // the file may not have message indexes included.
                 if chunk_index.message_index_offsets.is_empty() {
@@ -438,8 +437,8 @@ impl IndexedReader {
 struct Filter {
     // log time bounds, with the deprecated fields already folded in
     bounds: LogTimeBounds,
-    // If non-empty, only channels with these IDs will be yielded
-    channel_ids: BTreeSet<u16>,
+    // If Some, only channels with these IDs will be yielded
+    channel_ids: Option<BTreeSet<u16>>,
 }
 
 /// A lower bound on message log times.
@@ -727,7 +726,11 @@ fn index_messages(
             offset = next_offset;
             continue;
         }
-        if !filter.channel_ids.is_empty() && !filter.channel_ids.contains(&msg.channel_id) {
+        if filter
+            .channel_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&msg.channel_id))
+        {
             offset = next_offset;
             continue;
         }
@@ -1262,6 +1265,20 @@ mod tests {
         let messages =
             read_mcap_noseek(IndexedReaderOptions::new().include_topics(["even"]), &mcap);
         assert_eq!(&messages, &[(0, 1), (2, 3), (0, 5)])
+    }
+
+    #[test]
+    fn test_channel_filter_with_no_matching_topics() {
+        // A topic filter that matches no channel in the file must yield no messages, rather than
+        // being treated as "no filter".
+        let mcap = make_mcap(None, &[&[(0, 1), (1, 2)], &[(2, 3), (1, 4)]]);
+        for options in [
+            IndexedReaderOptions::new().include_topics(["missing"]),
+            IndexedReaderOptions::new().include_topics(Vec::<String>::new()),
+        ] {
+            assert_eq!(read_mcap(options.clone(), &mcap), &[]);
+            assert_eq!(read_mcap_noseek(options, &mcap), &[]);
+        }
     }
 
     #[test]
