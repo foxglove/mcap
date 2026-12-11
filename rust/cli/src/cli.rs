@@ -570,6 +570,22 @@ pub struct FileCommand {
 }
 
 #[derive(clap::Args, Debug, PartialEq, Eq)]
+pub struct InfoCommand {
+    /// Output format. JSON always uses nanoseconds for timestamps.
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: InfoFormat,
+
+    /// Path or URL to the MCAP file
+    pub file: PathBuf,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoFormat {
+    Text,
+    Json,
+}
+
+#[derive(clap::Args, Debug, PartialEq, Eq)]
 pub struct DuCommand {
     /// Fast approximation using message indexes (skips decompression, may over-count if non-message records are interleaved in chunks)
     #[arg(long, default_value_t = false)]
@@ -712,7 +728,6 @@ pub struct SortCommand {
     pub order: MessageOrder,
 }
 
-pub type InfoCommand = FileCommand;
 pub type ListAttachmentsCommand = FileCommand;
 pub type ListChannelsCommand = FileCommand;
 pub type ListChunksCommand = FileCommand;

@@ -85,9 +85,9 @@ mod tests {
     use crate::cli::{
         AddAttachmentCommand, AddCommand, AddMetadataCommand, AddSubcommand, Command,
         CommonRewriteArgs, DoctorCommand, DuCommand, GetAttachmentCommand, GetMetadataCommand,
-        InfoCommand, ListAttachmentsCommand, ListChannelsCommand, ListChunksCommand, ListCommand,
-        ListMetadataCommand, ListSchemasCommand, ListSubcommand, MessageOrder, RecoverCommand,
-        SortCommand,
+        InfoCommand, InfoFormat, ListAttachmentsCommand, ListChannelsCommand, ListChunksCommand,
+        ListCommand, ListMetadataCommand, ListSchemasCommand, ListSubcommand, MessageOrder,
+        RecoverCommand, SortCommand,
     };
     use crate::context::CommandContext;
 
@@ -96,6 +96,7 @@ mod tests {
         let err = dispatch(
             &CommandContext::default(),
             Command::Info(InfoCommand {
+                format: InfoFormat::Text,
                 file: PathBuf::from("does-not-exist.mcap"),
             }),
         )

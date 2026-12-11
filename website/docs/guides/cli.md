@@ -178,6 +178,19 @@ metadata:    0
 
 <!-- cspell: enable -->
 
+Use `--format=json` to get a single JSON object on stdout for scripts. Text is the default and can also be selected with `--format=text`.
+
+```sh
+mcap info demo.mcap --format=json
+```
+
+- `library` and `profile` are strings, or `null` when the header is unavailable.
+- `message_start_time_ns` and `message_end_time_ns` are log timestamps in integer nanoseconds. `duration_ns` is the end minus the start in nanoseconds. The three fields are `null` for empty recordings or when the range is unavailable. JSON always uses this representation, regardless of `--time-format`.
+- `message_count` and all nanosecond fields use decimal strings to preserve full integer precision. `channel_count`, `attachment_count`, `metadata_count`, and IDs are JSON numbers.
+- `channels` lists available channels in ID order. Each entry has `id`, `topic`, `message_encoding`, `schema_id` (`0` for no schema), and `message_count`. Message counts are `null` when unavailable. A Statistics record can provide a file-wide message count while omitting per-channel counts.
+
+For remote files without statistics and without scan permission, the channel, attachment, and metadata counts reflect only the channel records and indexes present in the summary. Compression and chunk statistics, channel rates, and schema details are available in the text summary.
+
 ### Indexed reading
 
 Echo messages for a specific topic to stdout as newline-delimited JSON (one object per message):
@@ -198,7 +211,7 @@ $ mcap cat demo.mcap --topics /tf --format=ndjson | head -n 10
 
 ### Timestamp formatting
 
-The global `--time-format` flag controls how `cat`, `info`, `list chunks`, and `list attachments` render timestamps. It accepts:
+The global `--time-format` flag controls how `cat`, `info` text output, `list chunks`, and `list attachments` render timestamps. It accepts:
 
 | Value            | Aliases                                | Output                                                                                                          |
 | ---------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
@@ -221,7 +234,7 @@ $ mcap cat relative.mcap --format=ndjson | head -n 1
 {"topic":"/data","sequence":1,"log_time":"1970-01-01T00:00:01.000000000Z","publish_time":"1970-01-01T00:00:01.000000000Z","data":{"value":1}}
 ```
 
-For a numeric column instead, use `--time-format=nanoseconds` (integer nanoseconds, parseable as a JavaScript `BigInt`) or `--time-format=seconds` (a fixed-point decimal string); both stay quoted strings, so full precision survives rather than being lost to JSON numbers. Explicit `--time-format` values are always honored as-is, in every command.
+For a numeric column instead, use `--time-format=nanoseconds` (integer nanoseconds, parseable as a JavaScript `BigInt`) or `--time-format=seconds` (a fixed-point decimal string); both stay quoted strings, so full precision survives rather than being lost to JSON numbers.
 
 `--time-format` only changes how timestamps are **displayed**; it does not alter the nanosecond values stored in files, and the rewrite commands (`filter`, `compress`, `decompress`, `merge`, `convert`, `recover`, `sort`) ignore it.
 

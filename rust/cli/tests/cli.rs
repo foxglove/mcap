@@ -150,6 +150,48 @@ fn exit_code_0_on_valid_file() {
 }
 
 #[test]
+fn info_json_summary() {
+    let dir = TempDir::new().unwrap();
+    let bytes = build_mcap_with_options(
+        true,
+        &[1_700_000_000_000_000_001, 1_700_000_001_000_000_001],
+    );
+    let path = write_temp(&dir, "in.mcap", &bytes);
+    let path = path_str(&path);
+
+    let json = mcap(&["info", "--format=json", "--time-format=seconds", path]);
+    assert!(json.status.success(), "{:?}", json);
+    assert!(json.stderr.is_empty(), "{:?}", json);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
+        serde_json::json!({
+            "library": mcap::LIBRARY_IDENTIFIER,
+            "profile": "",
+            "message_count": "2",
+            "message_start_time_ns": "1700000000000000001",
+            "message_end_time_ns": "1700000001000000001",
+            "duration_ns": "1000000000",
+            "channel_count": 1,
+            "attachment_count": 0,
+            "metadata_count": 0,
+            "channels": [{
+                "id": 1,
+                "topic": "/example",
+                "message_encoding": "json",
+                "schema_id": 1,
+                "message_count": "2",
+            }],
+        }),
+    );
+
+    let default = mcap(&["info", path]);
+    let text = mcap(&["info", "--format=text", path]);
+    assert!(default.status.success() && text.status.success());
+    assert_eq!(default.stdout, text.stdout);
+    assert!(stdout(&default).contains("messages:    2\n"));
+}
+
+#[test]
 fn exit_code_2_on_missing_required_flag() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "in.mcap", &build_mcap(1));
