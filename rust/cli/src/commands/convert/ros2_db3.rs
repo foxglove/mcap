@@ -31,11 +31,12 @@ struct ConversionPlan {
 }
 
 pub fn convert_ros2_db3_file(
+    input: File,
     input_path: &Path,
     output_path: &Path,
     write_options: mcap::WriteOptions,
 ) -> Result<()> {
-    let db = open_db(input_path)?;
+    let db = open_db(input, input_path)?;
     let plan = read_conversion_plan(&db)?;
 
     let output = File::create(output_path)
@@ -43,8 +44,8 @@ pub fn convert_ros2_db3_file(
     convert_open_ros2_db3(BufWriter::new(output), &db, plan, write_options)
 }
 
-fn open_db(input_path: &Path) -> Result<Connection> {
-    validate_sqlite_magic(input_path)?;
+fn open_db(input: File, input_path: &Path) -> Result<Connection> {
+    validate_sqlite_magic(input, input_path)?;
     Connection::open_with_flags(
         input_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -54,11 +55,9 @@ fn open_db(input_path: &Path) -> Result<Connection> {
     .with_context(|| format!("failed to open ROS 2 db3 '{}'", input_path.display()))
 }
 
-fn validate_sqlite_magic(input_path: &Path) -> Result<()> {
+fn validate_sqlite_magic(mut input: File, input_path: &Path) -> Result<()> {
     const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
-    let mut input = File::open(input_path)
-        .with_context(|| format!("failed to open input '{}'", input_path.display()))?;
     let mut magic = [0u8; SQLITE_MAGIC.len()];
     let bytes_read = input.read(&mut magic).with_context(|| {
         format!(
@@ -331,7 +330,7 @@ fn timestamp(timestamp: i64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::path::{Path, PathBuf};
 
     use super::convert_ros2_db3_file;
@@ -379,18 +378,20 @@ mod tests {
         std::env::temp_dir().join(format!("mcap-rust-ros2-db3-{}-{name}", std::process::id()))
     }
 
-    fn write_options() -> mcap::WriteOptions {
-        mcap::WriteOptions::new()
+    fn convert_db3(input_path: &Path, output_path: &Path) -> anyhow::Result<()> {
+        let options = mcap::WriteOptions::new()
             .profile("ros2")
             .compression(None)
-            .chunk_size(Some(1024))
+            .chunk_size(Some(1024));
+        let input = File::open(input_path).expect("open db3 test input");
+        convert_ros2_db3_file(input, input_path, output_path, options)
     }
 
     fn convert_fixture(name: &str, path: &Path) -> Vec<u8> {
         // Rust runs tests in this module concurrently, so callers must pass a
         // distinct name to avoid one test deleting another test's MCAP.
         let output = TempOutput::new(name);
-        convert_ros2_db3_file(path, &output.path, write_options()).expect("convert ROS 2 db3");
+        convert_db3(path, &output.path).expect("convert ROS 2 db3");
         fs::read(&output.path).expect("read converted MCAP")
     }
 
@@ -422,12 +423,8 @@ mod tests {
     fn rejects_humble_talker_db3_without_embedded_schemas() {
         let output = TempOutput::new("humble");
 
-        let err = convert_ros2_db3_file(
-            &fixture_path(HUMBLE_TALKER_DB3),
-            &output.path,
-            write_options(),
-        )
-        .expect_err("humble db3 should fail");
+        let err = convert_db3(&fixture_path(HUMBLE_TALKER_DB3), &output.path)
+            .expect_err("humble db3 should fail");
 
         assert!(err
             .to_string()
@@ -440,8 +437,7 @@ mod tests {
         let input = temp_input("invalid.db3", b"not sqlite");
         let output = TempOutput::new("invalid-magic");
 
-        let err = convert_ros2_db3_file(&input, &output.path, write_options())
-            .expect_err("invalid sqlite magic should fail");
+        let err = convert_db3(&input, &output.path).expect_err("invalid sqlite magic should fail");
 
         assert!(err.to_string().contains("invalid ROS 2 db3 magic"));
         fs::remove_file(input).expect("remove temp input");
@@ -451,12 +447,8 @@ mod tests {
     fn rejects_humble_talker_db3_without_truncating_existing_output() {
         let output_path = temp_input("existing-output.mcap", b"keep me");
 
-        let err = convert_ros2_db3_file(
-            &fixture_path(HUMBLE_TALKER_DB3),
-            &output_path,
-            write_options(),
-        )
-        .expect_err("humble db3 should fail");
+        let err = convert_db3(&fixture_path(HUMBLE_TALKER_DB3), &output_path)
+            .expect_err("humble db3 should fail");
 
         assert!(err
             .to_string()
@@ -479,8 +471,8 @@ mod tests {
         }
         let output = TempOutput::new("not-a-rosbag2");
 
-        let err = convert_ros2_db3_file(&sqlite_path, &output.path, write_options())
-            .expect_err("non-rosbag2 sqlite should fail");
+        let err =
+            convert_db3(&sqlite_path, &output.path).expect_err("non-rosbag2 sqlite should fail");
 
         assert!(err
             .to_string()
@@ -507,7 +499,7 @@ mod tests {
         }
         let output = TempOutput::new("not-a-rosbag2-no-messages");
 
-        let err = convert_ros2_db3_file(&sqlite_path, &output.path, write_options())
+        let err = convert_db3(&sqlite_path, &output.path)
             .expect_err("sqlite without messages should fail");
 
         assert!(err.to_string().contains("missing 'messages' table"));
