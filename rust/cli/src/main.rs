@@ -52,9 +52,9 @@ mod tests {
         CatFormat, CoalesceChannels, Command, CommonRewriteArgs, CompletionCommand,
         CompressCommand, CompressionFormat, ConvertCommand, DecompressCommand, DoctorCommand,
         DuCommand, FilterCommand, GetAttachmentCommand, GetCommand, GetMetadataCommand,
-        GetSubcommand, InfoCommand, ListAttachmentsCommand, ListChannelsCommand, ListChunksCommand,
-        ListCommand, ListMetadataCommand, ListSchemasCommand, ListSubcommand, MergeCommand,
-        MessageOrder, RecoverCommand, SortCommand, TimeFormat, TimeRangeArgs,
+        GetSubcommand, InfoCommand, InfoFormat, ListAttachmentsCommand, ListChannelsCommand,
+        ListChunksCommand, ListCommand, ListMetadataCommand, ListSchemasCommand, ListSubcommand,
+        MergeCommand, MessageOrder, RecoverCommand, SortCommand, TimeFormat, TimeRangeArgs,
     };
 
     #[test]
@@ -63,6 +63,7 @@ mod tests {
         assert_eq!(
             args.command,
             Command::Info(InfoCommand {
+                format: InfoFormat::Text,
                 file: "demo.mcap".into(),
             })
         );
@@ -244,6 +245,7 @@ mod tests {
         assert_eq!(
             args.command,
             Command::Info(InfoCommand {
+                format: InfoFormat::Text,
                 file: "demo.mcap".into(),
             })
         );
@@ -296,6 +298,7 @@ mod tests {
         assert_eq!(
             args.command,
             Command::Info(InfoCommand {
+                format: InfoFormat::Text,
                 file: "demo.mcap".into(),
             })
         );

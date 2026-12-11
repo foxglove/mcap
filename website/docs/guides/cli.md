@@ -197,6 +197,19 @@ metadata:    0
 
 <!-- cspell: enable -->
 
+Use `--format=json` to get a single JSON object on stdout for scripts. Text is the default and can also be selected with `--format=text`.
+
+```sh
+mcap info demo.mcap --format=json
+```
+
+- `library` and `profile` are strings, or `null` when the header is unavailable.
+- `message_start_time_ns` and `message_end_time_ns` are log timestamps in integer nanoseconds. `duration_ns` is the end minus the start in nanoseconds. The three fields are `null` for empty recordings or when the range is unavailable. JSON always uses this representation, regardless of `--time-format`.
+- `message_count` and all nanosecond fields use decimal strings to preserve full integer precision. `channel_count`, `attachment_count`, `metadata_count`, and IDs are JSON numbers.
+- `channels` lists available channels in ID order. Each entry has `id`, `topic`, `message_encoding`, `schema_id` (`0` for no schema), and `message_count`. Message counts are `null` when unavailable. A Statistics record can provide a file-wide message count while omitting per-channel counts.
+
+For remote files without statistics and without scan permission, the channel, attachment, and metadata counts reflect only the channel records and indexes present in the summary. Compression and chunk statistics, channel rates, and schema details are available in the text summary.
+
 ### Indexed reading
 
 Echo messages for a specific topic to stdout as newline-delimited JSON (one object per message):
@@ -238,7 +251,7 @@ mcap add attachment recording.mcap -f diagnostics.json --log-time 1709146829.659
 
 ### Timestamp formatting
 
-The global `--time-format` flag controls how `cat`, `info`, `list chunks`, and `list attachments` render timestamps. It accepts:
+The global `--time-format` flag controls how `cat`, `info` text output, `list chunks`, and `list attachments` render timestamps. It accepts:
 
 | Value            | Aliases                                | Output                                                                      |
 | ---------------- | -------------------------------------- | --------------------------------------------------------------------------- |

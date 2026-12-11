@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
 
-use crate::cli::{InfoCommand, TimeFormat};
+use crate::cli::{InfoCommand, InfoFormat, TimeFormat};
 use crate::context::CommandContext;
 use crate::{parse, render, source};
 
@@ -12,8 +13,54 @@ pub fn run(ctx: &CommandContext, args: InfoCommand) -> Result<()> {
         &args.file,
         source::SourceOptions::new(ctx.allow_remote_scan()).scan_data_without_statistics(true),
     )?;
-    print!("{}", render_info(&parsed, ctx.time_format()));
+    match args.format {
+        InfoFormat::Text => print!("{}", render_info(&parsed, ctx.time_format())),
+        InfoFormat::Json => {
+            let output = serde_json::to_string_pretty(&info_json(&parsed))
+                .context("failed to serialize MCAP info to JSON")?;
+            println!("{output}");
+        }
+    }
     Ok(())
+}
+
+fn info_json(parsed: &parse::ParsedMcap) -> Value {
+    let header = parsed.header.as_ref();
+    let message_count = message_count(parsed);
+    // Statistics uses a zero time range when there are no messages.
+    let time_range = message_time_range(parsed).filter(|_| message_count != Some(0));
+    // In a Statistics record, an empty map means per-channel counts are unavailable.
+    let counts = channel_message_counts(parsed)
+        .filter(|counts| parsed.statistics.is_none() || !counts.is_empty());
+    let channels: Vec<_> = parsed
+        .channels
+        .values()
+        .map(|channel| {
+            json!({
+                "id": channel.id,
+                "topic": channel.topic,
+                "message_encoding": channel.message_encoding,
+                "schema_id": channel.schema_id,
+                "message_count": counts.map(|counts| {
+                    counts.get(&channel.id).copied().unwrap_or_default().to_string()
+                }),
+            })
+        })
+        .collect();
+
+    // Full-width timestamps and message counts can exceed JSON consumers' safe integer range.
+    json!({
+        "library": header.map(|header| &header.library),
+        "profile": header.map(|header| &header.profile),
+        "message_count": message_count.map(|count| count.to_string()),
+        "message_start_time_ns": time_range.map(|(start, _)| start.to_string()),
+        "message_end_time_ns": time_range.map(|(_, end)| end.to_string()),
+        "duration_ns": time_range.map(|(start, end)| (i128::from(end) - i128::from(start)).to_string()),
+        "channel_count": channel_count(parsed),
+        "attachment_count": attachment_count(parsed),
+        "metadata_count": metadata_count(parsed),
+        "channels": channels,
+    })
 }
 
 fn render_info(parsed: &parse::ParsedMcap, time_format: TimeFormat) -> String {
@@ -382,7 +429,9 @@ fn count_chunk_overlaps(chunks: &[mcap::records::ChunkIndex]) -> (bool, usize, u
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{count_chunk_overlaps, format_duration, render_channel_summary_rows, render_info};
+    use super::{
+        count_chunk_overlaps, format_duration, info_json, render_channel_summary_rows, render_info,
+    };
     use crate::cli::TimeFormat;
     use crate::parse::{ParsedMcap, ParsedSchema};
     use mcap::records::{self, AttachmentIndex, ChunkIndex, Header, MetadataIndex, Statistics};
@@ -482,6 +531,12 @@ mod tests {
         assert!(rendered.contains("max uncompressed size: 3.00 MB"));
         assert!(rendered.contains("channels:"));
         assert!(rendered.contains("/demo"));
+
+        let json = info_json(&parsed);
+        assert_eq!(
+            json["channels"][0].get("message_count"),
+            Some(&serde_json::Value::Null),
+        );
     }
 
     #[test]
