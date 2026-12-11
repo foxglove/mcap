@@ -84,6 +84,38 @@ func TestDB3MCAPConversion(t *testing.T) {
 	}
 }
 
+func TestSkipsMessagesOnNonMessageTopics(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	defer db.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE topics(id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+			serialization_format TEXT NOT NULL, offered_qos_profiles TEXT NOT NULL)`,
+		`CREATE TABLE messages(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL,
+			timestamp INTEGER NOT NULL, data BLOB NOT NULL)`,
+		`INSERT INTO topics VALUES(1, '/chatter', 'std_msgs/msg/String', 'cdr', '')`,
+		`INSERT INTO topics VALUES(2, '/fibonacci/_action/feedback',
+			'example_interfaces/action/Fibonacci_FeedbackMessage', 'cdr', '')`,
+		`INSERT INTO messages VALUES(1, 1, 1, x'000100000600000068656c6c6f00')`,
+		`INSERT INTO messages VALUES(2, 2, 2, x'00010000')`,
+	} {
+		_, err := db.Exec(stmt)
+		require.NoError(t, err)
+	}
+
+	buf := &bytes.Buffer{}
+	err = DB3ToMCAP(buf, db, &mcap.WriterOptions{Chunked: true}, []string{"./testdata/galactic"})
+	require.NoError(t, err)
+
+	reader, err := mcap.NewReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	info, err := reader.Info()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), info.Statistics.MessageCount)
+	assert.Len(t, info.Channels, 1)
+	assert.Equal(t, "/chatter", info.Channels[1].Topic)
+}
+
 func TestMergesNonNewlineDelimitedSchemas(t *testing.T) {
 	schemas, err := getSchemas(
 		[]string{"./testdata/galactic"},
