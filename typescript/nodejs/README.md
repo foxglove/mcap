@@ -32,13 +32,33 @@ import { open } from "fs/promises";
 
 await zstd.isLoaded;
 const fileHandle = await open("file.mcap", "wx");
-const writer = new McapWriter({
-  writable: new FileHandleWritable(fileHandle),
-  compressChunk: (data) => ({
-    compression: "zstd",
-    compressedData: zstd.compress(data),
-  }),
-});
+try {
+  const writer = new McapWriter({
+    writable: new FileHandleWritable(fileHandle),
+    compressChunk: (data) => ({
+      compression: "zstd",
+      compressedData: zstd.compress(data),
+    }),
+  });
+
+  await writer.start();
+  const channelId = await writer.registerChannel({
+    topic: "example",
+    messageEncoding: "json",
+    schemaId: 0,
+    metadata: new Map(),
+  });
+  await writer.addMessage({
+    channelId,
+    sequence: 0,
+    logTime: 0n,
+    publishTime: 0n,
+    data: new TextEncoder().encode('{"message":"hello"}'),
+  });
+  await writer.end();
+} finally {
+  await fileHandle.close();
+}
 ```
 
 ## License
