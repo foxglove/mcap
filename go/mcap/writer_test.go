@@ -975,7 +975,8 @@ func TestStatisticsTimeRangeSkipsCopiedChunksWithoutMessages(t *testing.T) {
 			require.NoError(t, w.WriteSchema(&Schema{ID: 1, Name: "s", Encoding: "jsonschema", Data: []byte("{}")}))
 			require.NoError(t, w.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/a", MessageEncoding: "json"}))
 			// The writer does not read the chunk's records, so any bytes will do.
-			require.NoError(t, w.WriteChunkWithIndexes(&Chunk{MessageStartTime: 7, MessageEndTime: 12, UncompressedSize: 1, Records: []byte{0}}, nil))
+			first := &Chunk{MessageStartTime: 7, MessageEndTime: 12, UncompressedSize: 1, Records: []byte{0}}
+			require.NoError(t, w.WriteChunkWithIndexes(first, nil))
 			var indexes []*MessageIndex
 			if c.indexed {
 				index := &MessageIndex{ChannelID: 1}
