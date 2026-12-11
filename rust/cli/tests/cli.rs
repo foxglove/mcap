@@ -150,6 +150,52 @@ fn exit_code_0_on_valid_file() {
 }
 
 #[test]
+fn exit_code_1_on_local_git_lfs_pointers() {
+    const POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n\
+oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n\
+size 123\n";
+    let dir = TempDir::new().unwrap();
+    let mcap_path = write_temp(&dir, "pointer.mcap", POINTER);
+    let db3_path = write_temp(&dir, "pointer.db3", POINTER);
+    let dest = dir.path().join("out.mcap");
+
+    for args in [
+        &["cat", path_str(&mcap_path)][..],
+        &["doctor", path_str(&mcap_path)],
+        &["convert", path_str(&db3_path), path_str(&dest)],
+    ] {
+        let output = mcap(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("Git LFS pointer"), "{args:?}: {stderr}");
+        assert!(stderr.contains("git lfs pull"), "{args:?}: {stderr}");
+    }
+    assert!(!dest.exists(), "convert wrote an output for a pointer");
+}
+
+#[test]
+fn exit_code_0_on_convert_and_read_local_files() {
+    let dir = TempDir::new().unwrap();
+    let db3_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/db3/talker-iron.db3");
+    let dest = dir.path().join("out.mcap");
+    for args in [
+        &["convert", path_str(&db3_path), path_str(&dest)][..],
+        &["cat", path_str(&dest)],
+        &["doctor", path_str(&dest)],
+    ] {
+        let output = mcap(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args[0] == "cat" {
+            assert_eq!(stdout(&output).lines().count(), 20);
+        }
+    }
+}
+
+#[test]
 fn exit_code_2_on_missing_required_flag() {
     let dir = TempDir::new().unwrap();
     let path = write_temp(&dir, "in.mcap", &build_mcap(1));

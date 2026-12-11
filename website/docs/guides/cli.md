@@ -333,6 +333,8 @@ For GCS and Azure Blob Storage, credentials are read from the standard environme
 
 ### File Diagnostics
 
+If `mcap` reports that a local input is a Git LFS pointer, run `git lfs pull` from the Git checkout that contains the file, then retry the command.
+
 #### List chunks in a file
 
 `mcap list chunks` prints the chunk index: each chunk's byte offset and length, message time range, compression, compressed/uncompressed sizes and ratio, and the size of its message index.
