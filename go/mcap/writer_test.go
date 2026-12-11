@@ -957,6 +957,44 @@ func TestStatisticsTimeRangeOfCopiedChunks(t *testing.T) {
 	}
 }
 
+func TestStatisticsTimeRangeSkipsCopiedChunksWithoutMessages(t *testing.T) {
+	cases := []struct {
+		name    string
+		indexed bool
+		start   uint64
+	}{
+		{"0..0 chunk without message index entries", false, 7},
+		{"0..0 chunk with message index entries", true, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			w, err := NewWriter(buf, &WriterOptions{Chunked: true, OverrideLibrary: true})
+			require.NoError(t, err)
+			require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+			require.NoError(t, w.WriteSchema(&Schema{ID: 1, Name: "s", Encoding: "jsonschema", Data: []byte("{}")}))
+			require.NoError(t, w.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/a", MessageEncoding: "json"}))
+			// The writer does not read the chunk's records, so any bytes will do.
+			require.NoError(t, w.WriteChunkWithIndexes(&Chunk{MessageStartTime: 7, MessageEndTime: 12, UncompressedSize: 1, Records: []byte{0}}, nil))
+			var indexes []*MessageIndex
+			if c.indexed {
+				index := &MessageIndex{ChannelID: 1}
+				index.Add(0, 0)
+				indexes = append(indexes, index)
+			}
+			require.NoError(t, w.WriteChunkWithIndexes(&Chunk{UncompressedSize: 1, Records: []byte{0}}, indexes))
+			require.NoError(t, w.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			info, err := reader.Info()
+			require.NoError(t, err)
+			assert.Equal(t, c.start, info.Statistics.MessageStartTime)
+			assert.Equal(t, uint64(12), info.Statistics.MessageEndTime)
+		})
+	}
+}
+
 func TestStatisticsTimeRangeOfCopiedChunkThenMessages(t *testing.T) {
 	cases := []struct {
 		name       string
