@@ -11,7 +11,7 @@ import lz4.frame
 import pytest
 
 from mcap.opcode import Opcode
-from mcap.reader import make_reader
+from mcap.reader import NonSeekingReader, make_reader
 from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
 from mcap.stream_reader import StreamReader
 from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
@@ -100,6 +100,43 @@ def test_decode_read(compression_type, length):
     with generate_sample_data(compression_type) as t:
         data = t.read()
         assert len(data) == length
+
+
+def test_register_channel_snapshots_metadata():
+    io = BytesIO()
+    writer = Writer(io, compression=CompressionType.NONE)
+    writer.start()
+    metadata = {"frame_id": "camera"}
+    for timestamp, frame_id in enumerate(("camera", "base")):
+        metadata["frame_id"] = frame_id
+        channel_id = writer.register_channel(
+            topic=f"/{frame_id}",
+            message_encoding="json",
+            schema_id=0,
+            metadata=metadata,
+        )
+        writer.add_message(
+            channel_id=channel_id,
+            log_time=timestamp,
+            publish_time=timestamp,
+            data=b"{}",
+        )
+    metadata.clear()
+    writer.finish()
+
+    sequential_channels = [
+        channel
+        for _, channel, _ in NonSeekingReader(BytesIO(io.getvalue())).iter_messages()
+    ]
+    indexed_channels = [
+        channel for _, channel, _ in make_reader(BytesIO(io.getvalue())).iter_messages()
+    ]
+
+    assert [channel.metadata for channel in sequential_channels] == [
+        {"frame_id": "camera"},
+        {"frame_id": "base"},
+    ]
+    assert indexed_channels == sequential_channels
 
 
 def test_out_of_order_messages():

@@ -405,7 +405,7 @@ class Writer:
             topic=topic,
             message_encoding=message_encoding,
             schema_id=schema_id,
-            metadata=metadata,
+            metadata=dict(metadata),
         )
         self.__channels[channel_id] = channel
         self.__statistics.channel_count += 1
