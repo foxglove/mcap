@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::{IsTerminal as _, SeekFrom, Write};
+use std::fs::File;
+use std::io::{ErrorKind, IsTerminal as _, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -159,10 +160,37 @@ impl RemoteMcap {
     }
 }
 
-pub fn map_file(path: &Path) -> anyhow::Result<Mmap> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("couldn't open '{}'", path.display()))?;
-    unsafe { Mmap::map(&file) }.with_context(|| format!("couldn't map '{}'", path.display()))
+/// Checks a newly opened local file for a Git LFS pointer and returns its size.
+/// Successful checks leave the descriptor positioned at the start of the file.
+pub(crate) fn check_local_input(file: &mut File, path: &Path) -> Result<u64> {
+    const LFS_PREFIX: &[u8] = b"version https://git-lfs.github.com";
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("couldn't stat '{}'", path.display()))?;
+    let size = metadata.len();
+    if !metadata.is_file() || size < LFS_PREFIX.len() as u64 {
+        return Ok(size);
+    }
+
+    let mut prefix = [0; LFS_PREFIX.len()];
+    match file.read_exact(&mut prefix) {
+        Ok(()) if prefix.as_slice() == LFS_PREFIX => {
+            bail!(
+                "input '{}' appears to be a Git LFS pointer; run `git lfs pull` and try again",
+                path.display()
+            );
+        }
+        Ok(()) => {}
+        // The file may have shrunk since the metadata was read.
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read input prefix from '{}'", path.display()));
+        }
+    }
+    file.rewind()
+        .with_context(|| format!("failed to rewind input '{}'", path.display()))?;
+    Ok(size)
 }
 
 pub fn ensure_distinct_local_input_output(input: &Path, output: &Path) -> Result<()> {
@@ -297,15 +325,19 @@ pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<Parse
 }
 
 pub fn load_path(path: &Path, options: SourceOptions) -> Result<InputData> {
-    if is_remote_url(path) {
-        let materialized = materialize_input(path, options)?;
-        let mmap = map_file(materialized.path())?;
-        let temp_file = materialized
-            .temp_file
-            .expect("remote materialized input should have a temp file");
-        return Ok(InputData::TempMapped { temp_file, mmap });
+    let input = materialize_input(path, options)?;
+    let path = input.path();
+    let mut file =
+        File::open(path).with_context(|| format!("couldn't open '{}'", path.display()))?;
+    if input.temp_file.is_none() {
+        check_local_input(&mut file, path)?;
     }
-    Ok(InputData::Mapped(map_file(path)?))
+    let mmap = unsafe { Mmap::map(&file) }
+        .with_context(|| format!("couldn't map '{}'", path.display()))?;
+    Ok(match input.temp_file {
+        Some(temp_file) => InputData::TempMapped { temp_file, mmap },
+        None => InputData::Mapped(mmap),
+    })
 }
 
 pub fn materialize_input(path: &Path, options: SourceOptions) -> Result<MaterializedInput> {

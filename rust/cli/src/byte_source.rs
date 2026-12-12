@@ -18,9 +18,9 @@ use anyhow::{bail, Context, Result};
 use tempfile::NamedTempFile;
 
 use crate::source::{
-    is_remote_url, materialize_input, open_remote_range_reader, redacted_display,
-    remote_indexed_read_budget, remote_scan_opt_in_suffix, require_remote_scan_allowed,
-    RemoteRangeReader, SourceOptions, PLEASE_SUPPLY_FILE,
+    check_local_input, is_remote_url, materialize_input, open_remote_range_reader,
+    redacted_display, remote_indexed_read_budget, remote_scan_opt_in_suffix,
+    require_remote_scan_allowed, RemoteRangeReader, SourceOptions, PLEASE_SUPPLY_FILE,
 };
 
 /// Byte-oriented input with optional random access.
@@ -97,13 +97,9 @@ impl LocalFileSource {
         Self::from_file(file, path)
     }
 
-    /// Wraps an already-open descriptor. The caller keeps the descriptor for later work through
-    /// `into_file`, so everything it does sees the same file the source read.
-    pub(crate) fn from_file(file: File, path: &Path) -> Result<Self> {
-        let size = file
-            .metadata()
-            .with_context(|| format!("couldn't stat '{}'", path.display()))?
-            .len();
+    /// Wraps a newly opened local descriptor, which can be recovered via `into_file`.
+    pub(crate) fn from_file(mut file: File, path: &Path) -> Result<Self> {
+        let size = check_local_input(&mut file, path)?;
         Ok(Self {
             reader: BufReader::with_capacity(LOCAL_FILE_BUFFER_BYTES, file),
             pos: Some(0),

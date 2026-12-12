@@ -61,12 +61,10 @@ struct BagRecord {
 }
 
 pub fn convert_ros1_bag_file(
-    input_path: &Path,
+    mut input: File,
     output_path: &Path,
     write_options: mcap::WriteOptions,
 ) -> Result<()> {
-    let mut input = File::open(input_path)
-        .with_context(|| format!("failed to open input '{}'", input_path.display()))?;
     read_and_validate_ros1_bag_magic(&mut input)?;
     let output = File::create(output_path)
         .with_context(|| format!("failed to open output '{}'", output_path.display()))?;
