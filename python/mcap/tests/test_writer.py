@@ -123,7 +123,7 @@ def test_partial_writes_on_forward_only_output():
             return False
 
         def tell(self):
-            raise UnsupportedOperation("tell")
+            raise AssertionError("The writer should track its own position")
 
         def write(self, data):
             return super().write(memoryview(data).cast("B")[:3])
