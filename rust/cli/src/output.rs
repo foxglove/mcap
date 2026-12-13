@@ -27,7 +27,16 @@ fn write_file_inner<T>(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => match fs::metadata(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return write_direct(path, sync, write)
+            }
+            metadata => metadata,
+        },
+        metadata => metadata,
+    };
+    match metadata {
         Ok(metadata) if metadata.is_file() => {
             let mut destination = OpenOptions::new().write(true).open(path)?;
             if !destination.metadata()?.is_file() {
@@ -55,13 +64,6 @@ fn write_file_inner<T>(
             Ok(result)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_symlink() => return write_direct(path, sync, write),
-                Ok(_) => anyhow::bail!("destination appeared while opening it"),
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-
             let mut builder = tempfile::Builder::new();
             #[cfg(unix)]
             {
