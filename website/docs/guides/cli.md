@@ -115,15 +115,18 @@ for how the cutoff applies and how CSV and NDJSON are formatted.
 
 ### Named output files
 
-For a named regular-file output such as `recording.mcap`, `mcap` writes to `recording.mcap.part` in the same directory. If that part path already exists, the command reports it and fails. Generation or validation failures leave the destination untouched. Recovery that finishes with warnings (exit code 3) still publishes its usable result.
+For a named output, `mcap` writes to `<output>.part` beside the destination. If
+the part file already exists, the command fails. Once generation succeeds,
+`mcap` renames the part file to the destination. The `recover` command still
+publishes usable output when it exits with warnings (code 3).
 
-Publication renames the part file over the destination path using the filesystem's rename semantics. The CLI does not coordinate with other programs that change the destination or part path while it is staging. An existing destination must be writable when staging begins. Hard links to the old file continue to refer to the old contents.
+An existing destination must be a writable regular file. For commands that
+support stdout, use shell redirection to write to a pipe or device. The part
+file and final output use normal file creation permissions.
+Replacing a file with mode `0600` can produce mode `0644` under umask `022`.
 
-The part file and the published output use the permissions and metadata of a newly created file in the output directory. On Unix this includes the process umask and any permissions inherited from the directory. Replacing a private file can broaden access. For example, a file with mode `0600` can be replaced by a file with mode `0644` under umask `022`.
-
-Choose a regular-file destination. Use the target's regular-file path to replace the file behind a symbolic link. The CLI rejects named symbolic links so publication cannot replace the link or write through it. For commands that support stdout, use shell redirection to write to a named pipe or a device such as `/dev/null`. A stream receives bytes as they are generated, so a later error can leave it with incomplete output.
-
-Staging requires permission to create a file in the destination directory and room for the full new output. An interrupted run can leave the part file behind on any platform. On Windows, a failed command can also leave it behind. Remove it after confirming the run has stopped.
+An interrupted run can leave the part file behind. On Windows, a failed run can
+also leave it behind. Remove the part file only after the command has stopped.
 
 ### Shell completion
 
