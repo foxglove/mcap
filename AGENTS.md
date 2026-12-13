@@ -23,6 +23,8 @@ This is a **polyglot library monorepo** for the [MCAP](https://mcap.dev) log fil
 
 - **Feel idiomatic, and layer the API by audience.** Each library should read like it belongs in its language — naming, iteration protocols, and error handling included — not like a port of another implementation. Layer the surface so depth matches the reader: a high-level "read the messages" API on top, record-level iteration beneath it, and low-level primitives (parse a record from a byte range at a given offset) at the bottom. Systems languages (C++, Rust) should expose the lower layers for the CLI and power users, clearly marked as advanced; most users should never need to reach past the top.
 
+- **Prefer existing dependencies and the standard library.** In every language, get explicit human approval before adding, building, or running a new direct third-party dependency, even locally and even if it is already a transitive dependency.
+
 ## General prerequisites
 
 - **Git LFS** — test data under `tests/conformance/data/` and `rust/mcap/tests/data/` is stored in Git LFS. Tests will fail with `InvalidMagic` errors if LFS pointers haven't been pulled. Run `git lfs pull` before running tests.
