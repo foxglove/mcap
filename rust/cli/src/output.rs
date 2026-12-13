@@ -1,0 +1,131 @@
+//! Publication of named CLI outputs.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Seek};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+/// Stages regular-file output until `write` succeeds. An existing regular file is updated through
+/// its original descriptor to retain its permissions, metadata, and links. The final copy into an
+/// existing file can fail partway. Special files and dangling symlinks keep direct writes.
+pub(crate) fn write_file<T>(
+    path: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
+    write_file_inner(path, sync, write)
+        .with_context(|| format!("failed to write output '{}'", path.display()))
+}
+
+fn write_file_inner<T>(
+    path: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let mut destination = OpenOptions::new().write(true).open(path)?;
+            if !destination.metadata()?.is_file() {
+                anyhow::bail!("destination changed while opening it");
+            }
+            let mut pending = tempfile::tempfile_in(parent).or_else(|err| {
+                // Writing an existing file can be permitted even when its directory is not writable.
+                if err.kind() == ErrorKind::PermissionDenied {
+                    tempfile::tempfile()
+                } else {
+                    Err(err)
+                }
+            })?;
+            let result = write(&mut pending)?;
+            pending.rewind()?;
+            let bytes = io::copy(&mut pending, &mut destination)
+                .context("failed to publish staged contents to existing file")?;
+            destination.set_len(bytes)?;
+            if sync {
+                destination.sync_all()?;
+            }
+            Ok(result)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_symlink() => return write_direct(path, sync, write),
+                Ok(_) => anyhow::bail!("destination appeared while opening it"),
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Match File::create, including the process umask and directory inheritance.
+                builder.permissions(fs::Permissions::from_mode(0o666));
+            }
+            let mut pending = builder.prefix(".mcap-output-").tempfile_in(parent)?;
+            let result = write(pending.as_file_mut())?;
+            if sync {
+                pending.as_file().sync_all()?;
+            }
+            publish_new_file(pending, path, sync)
+                .context("failed to publish staged contents to new file")?;
+            Ok(result)
+        }
+        Ok(_) => write_direct(path, sync, write),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn publish_new_file(pending: tempfile::NamedTempFile, path: &Path, sync: bool) -> io::Result<()> {
+    match pending.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == ErrorKind::Unsupported => {
+            let mut pending = err.file;
+            pending.rewind()?;
+            let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
+            io::copy(&mut pending, &mut destination)?;
+            if sync {
+                destination.sync_all()?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err.error),
+    }
+}
+
+fn write_direct<T>(
+    path: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
+    let mut destination = File::create(path)?;
+    let result = write(&mut destination)?;
+    if sync {
+        destination.sync_all()?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+
+    #[test]
+    fn new_output_preserves_a_destination_created_during_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mcap");
+        let result = super::write_file(&path, false, |file| {
+            file.write_all(b"staged output")?;
+            fs::write(&path, b"other output")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"other output");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

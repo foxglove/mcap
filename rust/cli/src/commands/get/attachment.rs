@@ -35,43 +35,17 @@ pub fn run(ctx: &CommandContext, args: GetAttachmentCommand) -> Result<()> {
     };
     let start = AttachmentStart::read(input.as_mut(), index, COPY_BLOCK_BYTES)
         .with_context(read_context)?;
-    // Opened once the record's header has checked out, so a bad index leaves an existing output
-    // file as it was.
-    let mut output = open_output(args.output.as_deref())?;
-    start
-        .copy_data(
-            input.as_mut(),
-            index,
-            COPY_BLOCK_BYTES,
-            output.writer.as_mut(),
-            &output.name,
-        )
-        .with_context(read_context)?;
-    Ok(())
-}
-
-/// Where the attachment data goes, and how to name it in a write error.
-struct Output {
-    writer: Box<dyn std::io::Write>,
-    name: String,
-}
-
-fn open_output(output: Option<&std::path::Path>) -> Result<Output> {
-    if let Some(path) = output {
-        let name = format!("'{}'", path.display());
-        let file = std::fs::File::create(path)
-            .with_context(|| format!("failed to write attachment to {name}"))?;
-        Ok(Output {
-            writer: Box::new(file),
-            name,
-        })
-    } else if std::io::stdout().is_terminal() {
-        anyhow::bail!("{PLEASE_REDIRECT}");
-    } else {
-        Ok(Output {
-            writer: Box::new(std::io::stdout().lock()),
-            name: "stdout".to_string(),
-        })
+    let copy = |output: &mut dyn std::io::Write, name: &str| {
+        start
+            .copy_data(input.as_mut(), index, COPY_BLOCK_BYTES, output, name)
+            .with_context(read_context)
+    };
+    match args.output.as_deref() {
+        Some(path) => crate::output::write_file(path, false, |file| {
+            copy(file, &format!("'{}'", path.display()))
+        }),
+        None if std::io::stdout().is_terminal() => anyhow::bail!("{PLEASE_REDIRECT}"),
+        None => copy(&mut std::io::stdout().lock(), "stdout"),
     }
 }
 
@@ -143,8 +117,7 @@ impl AttachmentStart {
     }
 
     /// Writes the attachment's data to `output`, reading `block_bytes` of the record at a time,
-    /// and then checks the record's CRC. The data is written before the CRC can be checked, so a
-    /// CRC failure leaves the damaged data in the output.
+    /// and then checks the record's CRC. Bytes reach a streaming output before the CRC is known.
     fn copy_data(
         self,
         source: &mut dyn ByteSource,

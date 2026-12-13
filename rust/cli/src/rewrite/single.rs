@@ -28,8 +28,9 @@ pub(crate) fn run(args: RewriteOptions, source_options: SourceOptions) -> Result
         None => byte_source::open_stdin_byte_source()?,
     };
 
-    let (sink, disable_seeking) = common::open_output(opts.output.as_deref())?;
-    filter_to_writer(input.as_mut(), sink, &opts, disable_seeking)
+    common::write_output(opts.output.as_deref(), |sink, disable_seeking| {
+        filter_to_writer(input.as_mut(), sink, &opts, disable_seeking)
+    })
 }
 
 fn filter_to_writer<W: Write + Seek>(

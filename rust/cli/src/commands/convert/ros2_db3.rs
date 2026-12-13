@@ -39,9 +39,11 @@ pub fn convert_ros2_db3_file(
     let db = open_db(input, input_path)?;
     let plan = read_conversion_plan(&db)?;
 
-    let output = File::create(output_path)
-        .with_context(|| format!("failed to open output '{}'", output_path.display()))?;
-    convert_open_ros2_db3(BufWriter::new(output), &db, plan, write_options)
+    crate::output::write_file(output_path, false, |file| {
+        let mut output = BufWriter::new(file);
+        convert_open_ros2_db3(&mut output, &db, plan, write_options)?;
+        output.flush().context("failed to flush converted MCAP")
+    })
 }
 
 fn open_db(input: File, input_path: &Path) -> Result<Connection> {

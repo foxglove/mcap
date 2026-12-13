@@ -109,6 +109,12 @@ Learn more:
 MCAP is an open source project by Foxglove (https://foxglove.dev).
 ```
 
+### Named output files
+
+When writing to a regular file, `mcap` stages the result before publishing it. A command that fails while generating or validating its output leaves the destination alone. Recovery that finishes with warnings (exit code 3) still publishes its usable result.
+
+An existing file is updated through its original open file so its permissions and links are preserved. A new destination is published only if it is still absent. Some filesystems require a final copy for new files too. An I/O error during a final copy can leave a partial result. Standard output, special files, and dangling symbolic links keep their direct-write behavior.
+
 ### Shell completion
 
 Generate a shell completion script with `mcap completion <shell>` (supports `bash`, `zsh`, `fish`, `elvish`, and `powershell`). For example, to enable completions in the current `bash` session:

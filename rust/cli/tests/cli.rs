@@ -229,13 +229,94 @@ fn exit_code_3_on_lossy_recover() {
     // Truncate mid-file so chunk data is cut off: some messages are lost, which recover signals
     // with exit code 3 while still producing a valid output file.
     let input = write_temp(&dir, "truncated.mcap", &full[..full.len() / 2]);
-    let output_path = dir.path().join("recovered.mcap");
+    let output_path = write_temp(&dir, "recovered.mcap", b"old destination");
     let output = mcap(&["recover", path_str(&input), "-o", path_str(&output_path)]);
     assert_eq!(output.status.code(), Some(3));
     let recovered = std::fs::read(&output_path).expect("recover should write output");
     assert!(
         looks_like_mcap(&recovered),
         "recovered file should be valid MCAP"
+    );
+}
+
+#[test]
+fn exit_code_1_leaves_rewrite_destinations_untouched() {
+    let dir = TempDir::new().unwrap();
+    let input = write_temp(&dir, "invalid.mcap", b"not an MCAP");
+    let existing = write_temp(&dir, "existing.mcap", b"old destination");
+    let absent = dir.path().join("absent.mcap");
+
+    for path in [&existing, &absent] {
+        let output = mcap(&["filter", path_str(&input), "-o", path_str(path)]);
+        assert_eq!(output.status.code(), Some(1));
+    }
+    assert_eq!(std::fs::read(existing).unwrap(), b"old destination");
+    assert!(!absent.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn exit_code_1_leaves_attachment_destination_untouched_on_bad_crc() {
+    let mut bytes = Vec::new();
+    let payload = b"attachment data";
+    let record_end = {
+        let mut writer = mcap::WriteOptions::new()
+            .calculate_attachment_crcs(true)
+            .create(Cursor::new(&mut bytes))
+            .unwrap();
+        writer
+            .attach(&mcap::Attachment {
+                log_time: 1,
+                create_time: 1,
+                name: "fixture".into(),
+                media_type: "application/octet-stream".into(),
+                data: std::borrow::Cow::Borrowed(payload),
+            })
+            .unwrap();
+        let summary = writer.finish().unwrap();
+        let index = &summary.attachment_indexes[0];
+        usize::try_from(index.offset + index.length).unwrap()
+    };
+    bytes[record_end - 1] ^= 1;
+
+    let dir = TempDir::new().unwrap();
+    let input = write_temp(&dir, "bad-attachment.mcap", &bytes);
+    let destination = write_temp(&dir, "attachment.bin", b"old destination");
+    let args = ["get", "attachment", path_str(&input), "-n", "fixture"];
+    let output = mcap(&[&args[..], &["-o", path_str(&destination)]].concat());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read(destination).unwrap(), b"old destination");
+
+    let output = mcap(&args);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, payload);
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_code_0_replaces_regular_output_through_links() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TempDir::new().unwrap();
+    let input = write_temp(&dir, "in.mcap", &build_mcap(1));
+    let destination = write_temp(&dir, "out.mcap", &[0; 4096]);
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let hard_link = dir.path().join("hard.mcap");
+    std::fs::hard_link(&destination, &hard_link).unwrap();
+    let symbolic_link = dir.path().join("symbolic.mcap");
+    symlink(&destination, &symbolic_link).unwrap();
+
+    let output = mcap(&["filter", path_str(&input), "-o", path_str(&symbolic_link)]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(std::fs::symlink_metadata(symbolic_link)
+        .unwrap()
+        .is_symlink());
+    let bytes = std::fs::read(&destination).unwrap();
+    assert!(looks_like_mcap(&bytes));
+    assert_eq!(std::fs::read(hard_link).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+        0o640
     );
 }
 

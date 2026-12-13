@@ -50,12 +50,12 @@ pub(crate) fn create_writer<W: Write + Seek>(
 
 /// The output a rewrite writes to: a file, or stdout wrapped so the writer treats it as
 /// non-seekable. A single type lets both entrypoints hand any output to the same generic writer.
-pub(crate) enum OutputSink {
-    File(std::fs::File),
+pub(crate) enum OutputSink<'a> {
+    File(&'a mut std::fs::File),
     Stdout(mcap::write::NoSeek<std::io::StdoutLock<'static>>),
 }
 
-impl Write for OutputSink {
+impl Write for OutputSink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             OutputSink::File(file) => file.write(buf),
@@ -71,7 +71,7 @@ impl Write for OutputSink {
     }
 }
 
-impl Seek for OutputSink {
+impl Seek for OutputSink<'_> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         match self {
             OutputSink::File(file) => file.seek(pos),
@@ -80,22 +80,21 @@ impl Seek for OutputSink {
     }
 }
 
-/// Opens the destination for a rewrite: the given path, or stdout when `None`. Returns the sink and
-/// whether the writer must disable seeking (stdout can't seek). Errors if stdout is a terminal, to
-/// avoid dumping binary there.
-pub(crate) fn open_output(output: Option<&Path>) -> Result<(OutputSink, bool)> {
+/// Runs a rewrite against the named file or redirected stdout, with a flag to disable seeking.
+pub(crate) fn write_output(
+    output: Option<&Path>,
+    write: impl FnOnce(OutputSink<'_>, bool) -> Result<()>,
+) -> Result<()> {
     match output {
         Some(path) => {
-            let file = std::fs::File::create(path)
-                .with_context(|| format!("failed to open '{}' for writing", path.display()))?;
-            Ok((OutputSink::File(file), false))
+            crate::output::write_file(path, false, |file| write(OutputSink::File(file), false))
         }
         None => {
             if std::io::stdout().is_terminal() {
                 bail!("{}", crate::source::PLEASE_REDIRECT);
             }
             let stdout = mcap::write::NoSeek::new(std::io::stdout().lock());
-            Ok((OutputSink::Stdout(stdout), true))
+            write(OutputSink::Stdout(stdout), true)
         }
     }
 }

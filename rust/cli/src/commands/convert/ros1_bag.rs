@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -66,9 +66,11 @@ pub fn convert_ros1_bag_file(
     write_options: mcap::WriteOptions,
 ) -> Result<()> {
     read_and_validate_ros1_bag_magic(&mut input)?;
-    let output = File::create(output_path)
-        .with_context(|| format!("failed to open output '{}'", output_path.display()))?;
-    convert_validated_ros1_bag(BufWriter::new(output), input, write_options)
+    crate::output::write_file(output_path, false, |file| {
+        let mut output = BufWriter::new(file);
+        convert_validated_ros1_bag(&mut output, input, write_options)?;
+        output.flush().context("failed to flush converted MCAP")
+    })
 }
 
 fn convert_validated_ros1_bag<W: std::io::Write + Seek, R: Read + Seek>(
