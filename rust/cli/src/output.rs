@@ -55,6 +55,8 @@ fn write_file_inner<T>(
             })?;
             let result = write(&mut pending)?;
             pending.rewind()?;
+            #[cfg(target_os = "linux")]
+            check_existing_destination(path, &destination)?;
             // Once publication starts, an interrupted copy must not leave the old footer behind.
             destination.set_len(0)?;
             io::copy(&mut pending, &mut destination)
@@ -84,6 +86,30 @@ fn write_file_inner<T>(
         Ok(_) => write_direct(path, sync, write),
         Err(err) => Err(err.into()),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn check_existing_destination(path: &Path, destination: &File) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let identity = |metadata: fs::Metadata| (metadata.dev(), metadata.ino());
+    let original = identity(destination.metadata()?);
+    anyhow::ensure!(
+        identity(fs::metadata(path)?) == original,
+        "destination changed while staging output"
+    );
+    // Linux checks protected_regular only for opens with O_CREAT. Match File::create's check
+    // without truncating or writing through a different descriptor.
+    let checked = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    anyhow::ensure!(
+        identity(checked.metadata()?) == original,
+        "destination changed while staging output"
+    );
+    Ok(())
 }
 
 fn publish_new_file(pending: tempfile::NamedTempFile, path: &Path, sync: bool) -> io::Result<()> {
@@ -192,5 +218,24 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(path).unwrap(), b"other output");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_refuses_a_destination_replaced_during_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mcap");
+        let renamed = dir.path().join("renamed.mcap");
+        fs::write(&path, b"old destination").unwrap();
+
+        let result = super::write_file(&path, false, |file| {
+            file.write_all(b"staged output")?;
+            fs::rename(&path, &renamed)?;
+            fs::write(&path, b"replacement destination")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"replacement destination");
+        assert_eq!(fs::read(renamed).unwrap(), b"old destination");
     }
 }
