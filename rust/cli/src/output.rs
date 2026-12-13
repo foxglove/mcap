@@ -22,9 +22,24 @@ fn write_file_inner<T>(
     write: impl FnOnce(&mut File) -> Result<T>,
 ) -> Result<T> {
     let destination = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(metadata) if metadata.is_file() => {
+            // Rename checks the directory. Retain the write-access requirement for the old file.
+            #[cfg(unix)]
+            {
+                use rustix::fs::{accessat, Access, AtFlags, CWD};
+
+                accessat(CWD, path, Access::WRITE_OK, AtFlags::EACCESS)
+                    .context("existing output is not writable")?;
+            }
+            #[cfg(not(unix))]
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .context("existing output is not writable")?;
+            Some(metadata)
+        }
         Ok(metadata) if metadata.is_symlink() => bail!("output is a symbolic link"),
-        Ok(_) => bail!("output is not a regular file; use stdout to write to a pipe"),
+        Ok(_) => bail!("output is not a regular file"),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
@@ -79,7 +94,9 @@ impl PartFile {
                     || (err.kind() == ErrorKind::PermissionDenied
                         && fs::symlink_metadata(&path).is_ok()) =>
             {
-                bail!("part file '{}' already exists", path.display());
+                bail!(
+                    "part file {path:?} already exists; remove it only after confirming no command is using it"
+                );
             }
             Err(err) => {
                 return Err(err)
@@ -204,7 +221,9 @@ mod tests {
             let error = write_file::<()>(&path, false, |_| panic!("should not write")).unwrap_err();
             assert_eq!(
                 error.root_cause().to_string(),
-                format!("part file '{}' already exists", part.display())
+                format!(
+                    "part file {part:?} already exists; remove it only after confirming no command is using it"
+                )
             );
             assert!(!path.exists());
         };
@@ -228,6 +247,26 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error:#}").contains("failed to publish part file"));
         assert!(path.is_dir());
+        assert!(!dir.path().join("recording.mcap.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_an_existing_destination_without_write_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mcap");
+        fs::write(&path, b"old destination").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            // Elevated users may still have write access to this file.
+            return;
+        }
+
+        let error = write_file::<()>(&path, false, |_| panic!("should not write")).unwrap_err();
+        assert!(format!("{error:#}").contains("existing output is not writable"));
+        assert_eq!(fs::read(&path).unwrap(), b"old destination");
         assert!(!dir.path().join("recording.mcap.part").exists());
     }
 

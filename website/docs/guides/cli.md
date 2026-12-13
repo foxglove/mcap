@@ -113,9 +113,9 @@ MCAP is an open source project by Foxglove (https://foxglove.dev).
 
 For a named regular-file output such as `recording.mcap`, `mcap` writes to `recording.mcap.part` in the same directory. If that part path already exists, the command reports it and fails. Generation or validation failures leave the destination untouched. Recovery that finishes with warnings (exit code 3) still publishes its usable result.
 
-Publication renames the part file over the destination path using the filesystem's rename semantics. The CLI does not coordinate with other programs writing the destination, including programs that create it while the CLI is staging. Basic Unix permissions carry over when replacing an existing regular file. Hard links to the old file continue to refer to the old contents.
+Publication renames the part file over the destination path using the filesystem's rename semantics. The CLI does not coordinate with other programs writing the destination, including programs that create it while the CLI is staging. An existing destination must be writable when staging begins. Basic Unix permissions carry over. Hard links to the old file continue to refer to the old contents.
 
-Choose a regular-file destination. The CLI rejects existing symbolic links, directories, and special files. To write to a named pipe, redirect stdout in the shell. Staging applies only to named outputs.
+Choose a regular-file destination. Use the target's regular-file path to replace the file behind a symbolic link. The CLI rejects named symbolic links so publication cannot replace the link or write through it. For commands that support stdout, use shell redirection to write to a named pipe or a device such as `/dev/null`. A stream receives bytes as they are generated, so a later error can leave it with incomplete output.
 
 Staging requires permission to create a file in the destination directory and room for the full new output. An interrupted run can leave the part file behind. Remove it after confirming the run has stopped.
 
