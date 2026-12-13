@@ -239,6 +239,65 @@ fn exit_code_3_on_lossy_recover() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn named_outputs_use_creation_permissions_even_when_replacing() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().unwrap();
+    let destination = dir.path().join("recovered.mcap");
+    let part = dir.path().join("recovered.mcap.part");
+    let input = build_mcap(3);
+
+    for replace in [false, true] {
+        if replace {
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Set the umask in the child. Recovery creates the part before reading stdin, so keep the
+        // pipe open while checking the staged permissions.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "umask 022 && exec \"$@\"",
+                "sh",
+                env!("CARGO_BIN_EXE_mcap"),
+                "recover",
+                "-o",
+                path_str(&destination),
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !part.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let staged = fs::metadata(&part);
+        if staged.is_ok() {
+            child.stdin.take().unwrap().write_all(&input).unwrap();
+        } else {
+            let _ = child.kill();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{staged:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(staged.unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(looks_like_mcap(&fs::read(&destination).unwrap()));
+        assert!(!part.exists());
+    }
+}
+
 #[test]
 fn exit_code_1_leaves_attachment_destination_untouched_on_bad_crc() {
     let mut bytes = Vec::new();

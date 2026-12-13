@@ -21,7 +21,7 @@ fn write_file_inner<T>(
     sync: bool,
     write: impl FnOnce(&mut File) -> Result<T>,
 ) -> Result<T> {
-    let destination = match fs::symlink_metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             // Rename checks the directory. Retain the write-access requirement for the old file.
             #[cfg(unix)]
@@ -36,13 +36,10 @@ fn write_file_inner<T>(
                 .write(true)
                 .open(path)
                 .context("existing output is not writable")?;
-            #[cfg(target_os = "linux")]
-            check_shared_directory_owner(path, &metadata)?;
-            Some(metadata)
         }
         Ok(metadata) if metadata.is_symlink() => bail!("output is a symbolic link"),
         Ok(_) => bail!("output is not a regular file"),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     };
 
@@ -51,57 +48,14 @@ fn write_file_inner<T>(
         .context("output needs a filename")?
         .to_owned();
     name.push(".part");
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if destination.is_some() {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        // Keep the staged replacement private until it is ready to publish.
-        options.mode(0o600);
-    }
-    let mut part = PartFile::create(path.with_file_name(name), &options)?;
+    let mut part = PartFile::create(path.with_file_name(name))?;
     let result = write(&mut part.file)?;
-
-    #[cfg(unix)]
-    if let Some(destination) = destination {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mode = destination.permissions().mode() & 0o777;
-        part.file
-            .set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = destination;
 
     if sync {
         part.file.sync_all()?;
     }
     part.publish(path)?;
     Ok(result)
-}
-
-#[cfg(target_os = "linux")]
-fn check_shared_directory_owner(path: &Path, destination: &fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    if destination.uid() == rustix::process::geteuid().as_raw() {
-        return Ok(());
-    }
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let directory = fs::metadata(parent)?;
-    let shared_sticky = directory.mode() & 0o1000 != 0 && directory.mode() & 0o022 != 0;
-    // Linux can protect foreign-owned files in shared sticky directories when opening with O_CREAT.
-    // Rename does not repeat that check, so refuse before staging or using the old file's mode.
-    ensure!(
-        !shared_sticky || directory.uid() == destination.uid(),
-        "existing output in a shared sticky directory belongs to another user"
-    );
-    Ok(())
 }
 
 struct PartFile {
@@ -111,8 +65,8 @@ struct PartFile {
 }
 
 impl PartFile {
-    fn create(path: PathBuf, options: &OpenOptions) -> Result<Self> {
-        let file = match options.open(&path) {
+    fn create(path: PathBuf) -> Result<Self> {
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
             Err(err)
                 if err.kind() == ErrorKind::AlreadyExists
@@ -297,23 +251,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn publication_preserves_mode_and_replaces_only_the_output_name() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn publication_replaces_only_the_output_name() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.mcap");
         let hard_link = dir.path().join("hard.mcap");
         fs::write(&path, b"old").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         fs::hard_link(&path, &hard_link).unwrap();
 
         write_file(&path, false, |file| Ok(file.write_all(b"new")?)).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(hard_link).unwrap(), b"old");
-        assert_eq!(
-            fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
     }
 
     #[cfg(unix)]
