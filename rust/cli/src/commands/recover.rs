@@ -1148,6 +1148,23 @@ mod tests {
     }
 
     #[test]
+    fn out_of_order_channels_charge_metadata_against_byte_limit() {
+        let plain = fixture_channel(7, 9);
+        let mut with_metadata = plain.clone();
+        with_metadata
+            .metadata
+            .insert("unit".into(), "meters".into());
+        let plain_bytes = std::mem::size_of::<(mcap::records::Channel, usize)>()
+            + plain.topic.capacity()
+            + plain.message_encoding.capacity();
+        let mut pending = super::PendingChannels::new(plain_bytes, 8);
+
+        assert!(pending.defer(with_metadata).is_err());
+        pending.defer(plain.clone()).unwrap();
+        assert_eq!(pending.take(9).collect::<Vec<_>>(), [plain]);
+    }
+
+    #[test]
     fn out_of_order_channels_count_cap_rejections_and_unresolved_entries() {
         let mut records = Vec::new();
         append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(1, 11), &[]);
