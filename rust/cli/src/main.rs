@@ -54,7 +54,7 @@ mod tests {
         DuCommand, FilterCommand, GetAttachmentCommand, GetCommand, GetMetadataCommand,
         GetSubcommand, InfoCommand, ListAttachmentsCommand, ListChannelsCommand, ListChunksCommand,
         ListCommand, ListMetadataCommand, ListSchemasCommand, ListSubcommand, MergeCommand,
-        MessageOrder, RecoverCommand, SortCommand, TimeFormat,
+        MessageOrder, RecoverCommand, SortCommand, TimeFormat, TimeRangeArgs,
     };
 
     #[test]
@@ -77,10 +77,7 @@ mod tests {
             Command::Cat(CatCommand {
                 files: vec!["a.mcap".into(), "b.mcap".into()],
                 topics: String::new(),
-                start_secs: 0,
-                start_nsecs: 0,
-                end_secs: 0,
-                end_nsecs: 0,
+                time_range: TimeRangeArgs::default(),
                 format: CatFormat::Text,
                 json: false,
             })
@@ -95,10 +92,7 @@ mod tests {
             Command::Cat(CatCommand {
                 files: Vec::new(),
                 topics: String::new(),
-                start_secs: 0,
-                start_nsecs: 0,
-                end_secs: 0,
-                end_nsecs: 0,
+                time_range: TimeRangeArgs::default(),
                 format: CatFormat::Text,
                 json: false,
             })
@@ -113,10 +107,10 @@ mod tests {
             "demo.mcap",
             "--topics",
             "/tf,/odom",
-            "--start-secs",
+            "--start",
             "10",
-            "--end-nsecs",
-            "20000000000",
+            "--end",
+            "20000000000ns",
             "--format=ndjson",
         ])
         .expect("cat should parse");
@@ -125,10 +119,10 @@ mod tests {
             Command::Cat(CatCommand {
                 files: vec!["demo.mcap".into()],
                 topics: "/tf,/odom".to_string(),
-                start_secs: 10,
-                start_nsecs: 0,
-                end_secs: 0,
-                end_nsecs: 20_000_000_000,
+                time_range: TimeRangeArgs {
+                    start: Some("10".to_string()),
+                    end: Some("20000000000ns".to_string()),
+                },
                 format: CatFormat::Ndjson,
                 json: false,
             })
@@ -146,10 +140,7 @@ mod tests {
             Command::Cat(CatCommand {
                 files: vec!["demo.mcap".into()],
                 topics: String::new(),
-                start_secs: 0,
-                start_nsecs: 0,
-                end_secs: 0,
-                end_nsecs: 0,
+                time_range: TimeRangeArgs::default(),
                 format: CatFormat::Text,
                 json: true,
             })
@@ -166,30 +157,25 @@ mod tests {
     }
 
     #[test]
-    fn cat_rejects_conflicting_time_units() {
-        let parse_err = Args::try_parse_from([
-            "mcap",
-            "cat",
-            "demo.mcap",
-            "--start-secs",
-            "1",
-            "--start-nsecs",
-            "1",
-        ])
-        .expect_err("start seconds and nanoseconds should conflict");
-        assert_eq!(parse_err.kind(), clap::error::ErrorKind::ArgumentConflict);
-
-        let parse_err = Args::try_parse_from([
-            "mcap",
-            "cat",
-            "demo.mcap",
-            "--end-secs",
-            "1",
-            "--end-nsecs",
-            "1",
-        ])
-        .expect_err("end seconds and nanoseconds should conflict");
-        assert_eq!(parse_err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn rejects_removed_timestamp_flags() {
+        for command in ["cat", "filter"] {
+            for flag in [
+                "--start-secs",
+                "--end-secs",
+                "--start-nsecs",
+                "--end-nsecs",
+                "-s",
+                "-e",
+            ] {
+                let err = Args::try_parse_from(["mcap", command, "demo.mcap", flag, "1"])
+                    .expect_err("split timestamp flags should be rejected");
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{command} {flag}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -208,10 +194,7 @@ mod tests {
             Command::Cat(CatCommand {
                 files: vec!["demo.mcap".into()],
                 topics: "/tf".to_string(),
-                start_secs: 0,
-                start_nsecs: 0,
-                end_secs: 0,
-                end_nsecs: 0,
+                time_range: TimeRangeArgs::default(),
                 format: CatFormat::Csv,
                 json: false,
             })
@@ -723,12 +706,10 @@ mod tests {
                 include_topic_regex: vec!["camera.*".to_string()],
                 exclude_topic_regex: vec![],
                 last_per_channel_topic_regex: vec!["camera_.*".to_string()],
-                start: Some("100".to_string()),
-                start_secs: 0,
-                start_nsecs: 0,
-                end: Some("200".to_string()),
-                end_secs: 0,
-                end_nsecs: 0,
+                time_range: TimeRangeArgs {
+                    start: Some("100".to_string()),
+                    end: Some("200".to_string()),
+                },
                 exclude_metadata: false,
                 exclude_attachments: false,
                 include_metadata: true,
