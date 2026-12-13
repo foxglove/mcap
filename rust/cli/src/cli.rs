@@ -603,8 +603,8 @@ pub struct FilterCommand {
     /// Include messages with log time at or after this timestamp
     ///
     /// Accepts integer nanoseconds, RFC3339, decimal seconds, or a value with s, ms, us, or ns.
-    /// For example, 250ms is measured from the recording clock's zero. RFC3339 uses the
-    /// Unix epoch. If omitted, starts at the beginning.
+    /// Numeric bounds compare directly with the stored log time. On a Unix-epoch recording,
+    /// 250ms means 1970-01-01T00:00:00.25Z. If omitted, starts at the beginning.
     #[arg(short = 'S', long = "start")]
     pub start: Option<String>,
 
@@ -624,7 +624,7 @@ pub struct FilterCommand {
     /// Include messages with log time before this timestamp
     ///
     /// Accepts integer nanoseconds, RFC3339, decimal seconds, or a value with s, ms, us, or ns.
-    /// For example, 1.5s. Zero or omission means no upper bound.
+    /// Numeric bounds compare directly with the stored log time. Zero or omission means no upper bound.
     #[arg(short = 'E', long = "end")]
     pub end: Option<String>,
 
@@ -754,8 +754,12 @@ pub(crate) fn parse_timestamp_or_nanos(value: &str) -> Result<u64> {
             .with_context(|| format!("failed to parse timestamp '{value}'"));
     }
 
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
-        .with_context(|| format!("failed to parse timestamp '{value}'"))?;
+    let parsed = chrono::DateTime::parse_from_rfc3339(value).with_context(|| {
+        format!(
+            "failed to parse timestamp '{value}': expected integer nanoseconds, decimal seconds, \
+             a value with s, ms, us, or ns, or RFC3339 with a timezone"
+        )
+    })?;
     let seconds = parsed.timestamp();
     anyhow::ensure!(seconds >= 0, "timestamp is before unix epoch: '{value}'");
     let seconds = seconds as u64;
@@ -843,7 +847,10 @@ mod tests {
     #[test]
     fn rejects_invalid_timestamp() {
         let err = parse_timestamp_or_nanos("not-a-time").expect_err("invalid time should fail");
-        assert!(err.to_string().contains("failed to parse timestamp"));
+        let message = err.to_string();
+        assert!(message.contains("failed to parse timestamp"));
+        assert!(message.contains("decimal seconds"));
+        assert!(message.contains("RFC3339 with a timezone"));
     }
 
     #[test]

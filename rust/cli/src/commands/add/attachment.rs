@@ -64,3 +64,55 @@ fn system_time_to_nanos(time: SystemTime) -> Result<u64> {
         .and_then(|v| v.checked_add(duration.subsec_nanos() as u64))
         .context("timestamp is out of range")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{run, AddAttachmentCommand, CommandContext};
+
+    #[test]
+    fn stores_exact_attachment_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recording.mcap");
+        let attachment_file = dir.path().join("diagnostics.json");
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = mcap::WriteOptions::new().create(cursor).unwrap();
+        writer.finish().unwrap();
+        fs::write(&file, writer.into_inner().into_inner()).unwrap();
+        fs::write(&attachment_file, b"{}").unwrap();
+
+        for (name, log_time, creation_time, expected) in [
+            (
+                "sample",
+                "1709146829.659264519",
+                "1709146829659264518ns",
+                (1_709_146_829_659_264_519, 1_709_146_829_659_264_518),
+            ),
+            ("epoch", "0s", "1.001us", (0, 1_001)),
+        ] {
+            run(
+                &CommandContext::default(),
+                AddAttachmentCommand {
+                    file: file.clone(),
+                    attachment_file: attachment_file.clone(),
+                    name: Some(name.to_string()),
+                    content_type: "application/json".to_string(),
+                    log_time: Some(log_time.to_string()),
+                    creation_time: Some(creation_time.to_string()),
+                },
+            )
+            .unwrap();
+
+            let bytes = fs::read(&file).unwrap();
+            let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+            let index = summary
+                .attachment_indexes
+                .iter()
+                .find(|index| index.name == name)
+                .unwrap();
+            let attachment = mcap::read::attachment(&bytes, index).unwrap();
+            assert_eq!((attachment.log_time, attachment.create_time), expected);
+        }
+    }
+}

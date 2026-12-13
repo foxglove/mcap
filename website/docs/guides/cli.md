@@ -201,18 +201,20 @@ $ mcap cat demo.mcap --topics /tf --format=ndjson | head -n 10
 `filter --start/--end` and `add attachment --log-time/--creation-time` accept RFC3339
 with a timezone, integer nanoseconds, decimal seconds, and values with a unit
 suffix (`s`, `ms`, `us`, or `ns`). A bare `1` means one nanosecond, while `1.0`
-means one second. Decimal and unit-suffixed values must
-resolve to a whole number of nanoseconds.
+means one second. Decimal and unit-suffixed values must resolve to a whole number
+of nanoseconds.
+
+Numeric filter bounds compare directly with the stored log time. For a recording
+whose log times use the Unix epoch, `250ms` means `1970-01-01T00:00:00.25Z`.
+For a recording whose log times use boot time, `250ms` means 250 milliseconds after boot.
 
 ```sh
-mcap filter boot.mcap --start 250ms --end 1.5s -o window.mcap
+mcap filter recording.mcap --start 1709146829.659264519 --end 1709146830.5s -o window.mcap
 mcap add attachment recording.mcap -f diagnostics.json --log-time 1709146829.659264519s
 ```
 
-The filter range includes the start, excludes the end, and uses message log time.
-An omitted or zero end leaves the range open. Numeric values use the recording's
-time base directly, so `250ms` selects the timestamp 250 milliseconds after that
-clock's zero. RFC3339 uses the Unix epoch. The legacy filter flags `--start-secs`,
+The filter range includes the start and excludes the end. An omitted or zero end
+leaves the range open. RFC3339 uses the Unix epoch. The legacy filter flags `--start-secs`,
 `--end-secs`, `--start-nsecs`, and `--end-nsecs` still accept their original integer units.
 
 ### Timestamp formatting

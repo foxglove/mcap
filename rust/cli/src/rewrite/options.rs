@@ -289,6 +289,20 @@ mod tests {
     }
 
     #[test]
+    fn build_filter_options_accepts_exact_timestamps() {
+        let mut args = default_filter_command();
+        args.start = Some("250ms".to_string());
+        args.start_secs = 9;
+        args.end = Some("1.5".to_string());
+        let opts = build_filter_options(&args).expect("options");
+        assert_eq!((opts.start, opts.end), (250_000_000, 1_500_000_000));
+
+        args.end = Some("0ns".to_string());
+        let opts = build_filter_options(&args).expect("options");
+        assert_eq!(opts.end, u64::MAX);
+    }
+
+    #[test]
     fn include_topic_honors_include_then_exclude() {
         let opts = ResolvedOptions {
             output: None,
