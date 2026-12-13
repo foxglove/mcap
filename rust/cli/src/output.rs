@@ -35,7 +35,10 @@ fn write_file_inner<T>(
             }
             let mut pending = tempfile::tempfile_in(parent).or_else(|err| {
                 // Writing an existing file can be permitted even when its directory is not writable.
-                if err.kind() == ErrorKind::PermissionDenied {
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) {
                     tempfile::tempfile()
                 } else {
                     Err(err)
