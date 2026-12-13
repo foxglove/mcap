@@ -200,6 +200,31 @@ $ mcap cat demo.mcap --topics /tf --format=ndjson | head -n 10
 {"topic":"/tf","sequence":22,"log_time":"2017-03-22T02:26:20.196638030Z","publish_time":"2017-03-22T02:26:20.196638030Z","data":{"transforms":[{"header":{"seq":0,"stamp":1490149580.207699065,"frame_id":"base_link"},"child_frame_id":"radar","transform":{"translation":{"x":3.835,"y":0,"z":0},"rotation":{"x":0,"y":0,"z":0,"w":1}}}]}}
 ```
 
+### Sorting large recordings
+
+To read one topic repeatedly without decompressing unrelated camera or lidar data,
+group the messages by channel with `--order topic`.
+
+```sh
+mcap sort recording.mcap --order topic -o grouped.mcap
+```
+
+Channels are ordered by topic name, then channel ID. By default, each channel
+gets its own chunks. Within a channel, messages are sorted by log time and
+keep their file order when timestamps match.
+
+For `sort`, `filter`, `compress`, and `decompress`, `--order topic` sorts in
+batches targeting 64 MiB of uncompressed messages and bookkeeping. If the
+selection needs multiple batches, the CLI writes the sorted batches to one
+temporary file and merges them into the output. The same applies to
+`--order log_time` when the input lacks a usable index. Peak memory also
+depends on the largest message, chunk buffers, and indexes.
+
+Allow temporary space for the selected uncompressed payloads plus 30 bytes per
+message, in addition to the output and any copy of stdin or a remote input.
+On Unix, set `TMPDIR` to a disk-backed directory with enough space if your
+default temporary directory is small or backed by RAM.
+
 ### Entering timestamps
 
 The Rust CLI accepts the same timestamp syntax for `mcap cat --start/--end`,
