@@ -181,8 +181,9 @@ pub(crate) fn run(opts: MergeOptions, source_options: SourceOptions) -> Result<(
         sources.push(source);
     }
 
-    let (sink, disable_seeking) = common::open_output(opts.output.as_deref())?;
-    merge_inputs(&inputs, &mut sources, sink, &opts, disable_seeking)
+    common::write_output(opts.output.as_deref(), |sink, disable_seeking| {
+        merge_inputs(&inputs, &mut sources, sink, &opts, disable_seeking)
+    })
 }
 
 /// Every input stays open for the whole merge, so a merge of more inputs than the process's

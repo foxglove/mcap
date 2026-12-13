@@ -208,13 +208,11 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
     let compression = resolve_compression(&args.compression)?;
 
     let stats = if let Some(output) = &args.output {
-        let file = std::fs::File::create(output)
-            .with_context(|| format!("failed to open '{}' for writing", output.display()))?;
-        let (stats, file) =
-            recover_to_sink(input.as_mut(), file, compression, args.chunk_size, false)?;
-        file.sync_all()
-            .context("failed to flush output file contents")?;
-        stats
+        crate::output::write_file(output, true, |file| {
+            let (stats, _) =
+                recover_to_sink(input.as_mut(), file, compression, args.chunk_size, false)?;
+            Ok(stats)
+        })?
     } else {
         if std::io::stdout().is_terminal() {
             bail!("{}", source::PLEASE_REDIRECT);

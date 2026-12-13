@@ -3,6 +3,7 @@ mod cli;
 mod commands;
 mod context;
 mod logsetup;
+mod output;
 mod parse;
 mod render;
 mod rewrite;

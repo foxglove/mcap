@@ -229,7 +229,7 @@ fn exit_code_3_on_lossy_recover() {
     // Truncate mid-file so chunk data is cut off: some messages are lost, which recover signals
     // with exit code 3 while still producing a valid output file.
     let input = write_temp(&dir, "truncated.mcap", &full[..full.len() / 2]);
-    let output_path = dir.path().join("recovered.mcap");
+    let output_path = write_temp(&dir, "recovered.mcap", b"old destination");
     let output = mcap(&["recover", path_str(&input), "-o", path_str(&output_path)]);
     assert_eq!(output.status.code(), Some(3));
     let recovered = std::fs::read(&output_path).expect("recover should write output");
@@ -237,6 +237,102 @@ fn exit_code_3_on_lossy_recover() {
         looks_like_mcap(&recovered),
         "recovered file should be valid MCAP"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn named_outputs_use_creation_permissions_even_when_replacing() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().unwrap();
+    let destination = dir.path().join("recovered.mcap");
+    let part = dir.path().join("recovered.mcap.part");
+    let input = build_mcap(3);
+
+    for replace in [false, true] {
+        if replace {
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Set the umask in the child. Recovery creates the part before reading stdin, so keep the
+        // pipe open while checking the staged permissions.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "umask 022 && exec \"$@\"",
+                "sh",
+                env!("CARGO_BIN_EXE_mcap"),
+                "recover",
+                "-o",
+                path_str(&destination),
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !part.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let staged = fs::metadata(&part);
+        if staged.is_ok() {
+            child.stdin.take().unwrap().write_all(&input).unwrap();
+        } else {
+            let _ = child.kill();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{staged:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(staged.unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(looks_like_mcap(&fs::read(&destination).unwrap()));
+        assert!(!part.exists());
+    }
+}
+
+#[test]
+fn exit_code_1_leaves_attachment_destination_untouched_on_bad_crc() {
+    let mut bytes = Vec::new();
+    let payload = b"attachment data";
+    let record_end = {
+        let mut writer = mcap::WriteOptions::new()
+            .calculate_attachment_crcs(true)
+            .create(Cursor::new(&mut bytes))
+            .unwrap();
+        writer
+            .attach(&mcap::Attachment {
+                log_time: 1,
+                create_time: 1,
+                name: "fixture".into(),
+                media_type: "application/octet-stream".into(),
+                data: std::borrow::Cow::Borrowed(payload),
+            })
+            .unwrap();
+        let summary = writer.finish().unwrap();
+        let index = &summary.attachment_indexes[0];
+        usize::try_from(index.offset + index.length).unwrap()
+    };
+    bytes[record_end - 1] ^= 1;
+
+    let dir = TempDir::new().unwrap();
+    let input = write_temp(&dir, "bad-attachment.mcap", &bytes);
+    let destination = write_temp(&dir, "attachment.bin", b"old destination");
+    let args = ["get", "attachment", path_str(&input), "-n", "fixture"];
+    let output = mcap(&[&args[..], &["-o", path_str(&destination)]].concat());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read(destination).unwrap(), b"old destination");
+
+    let output = mcap(&args);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, payload);
 }
 
 #[test]

@@ -113,6 +113,21 @@ For text and tables, `--time-format=auto` uses the `2000-01-01T00:00:00Z` cutoff
 to choose between decimal seconds and RFC3339. See [Timestamp formatting](#timestamp-formatting)
 for how the cutoff applies and how CSV and NDJSON are formatted.
 
+### Named output files
+
+For a named output, `mcap` writes to `<output>.part` beside the destination. If
+the part file already exists, the command fails. Once generation succeeds,
+`mcap` renames the part file to the destination. The `recover` command still
+publishes usable output when it exits with warnings (code 3).
+
+An existing destination must be a writable regular file. For commands that
+support stdout, use shell redirection to write to a pipe or device. The part
+file and final output use normal file creation permissions.
+Replacing a file with mode `0600` can produce mode `0644` under umask `022`.
+
+An interrupted run can leave the part file behind. On Windows, a failed run can
+also leave it behind. Remove the part file only after the command has stopped.
+
 ### Shell completion
 
 Generate a shell completion script with `mcap completion <shell>` (supports `bash`, `zsh`, `fish`, `elvish`, and `powershell`). For example, to enable completions in the current `bash` session:
