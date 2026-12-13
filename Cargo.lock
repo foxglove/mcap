@@ -1895,8 +1895,6 @@ dependencies = [
  "prost-reflect",
  "regex",
  "rusqlite",
- "rustix",
- "same-file",
  "serde_json",
  "simplelog",
  "tempfile",

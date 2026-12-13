@@ -1,7 +1,7 @@
 //! Publication of named CLI outputs.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -24,14 +24,6 @@ fn write_file_inner<T>(
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             // Rename checks the directory. Retain the write-access requirement for the old file.
-            #[cfg(unix)]
-            {
-                use rustix::fs::{accessat, Access, AtFlags, CWD};
-
-                accessat(CWD, path, Access::WRITE_OK, AtFlags::EACCESS)
-                    .context("existing output is not writable")?;
-            }
-            #[cfg(not(unix))]
             OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -61,6 +53,7 @@ fn write_file_inner<T>(
 struct PartFile {
     path: PathBuf,
     file: File,
+    #[cfg(unix)]
     published: bool,
 }
 
@@ -85,6 +78,7 @@ impl PartFile {
         Ok(Self {
             path,
             file,
+            #[cfg(unix)]
             published: false,
         })
     }
@@ -99,11 +93,14 @@ impl PartFile {
         );
         fs::rename(&self.path, destination)
             .with_context(|| format!("failed to publish part file '{}'", self.path.display()))?;
-        self.published = true;
+        #[cfg(unix)]
+        {
+            self.published = true;
+        }
         Ok(())
     }
 
-    fn path_names_file(&self) -> io::Result<bool> {
+    fn path_names_file(&self) -> std::io::Result<bool> {
         let metadata = fs::symlink_metadata(&self.path)?;
         if !metadata.is_file() {
             return Ok(false);
@@ -117,13 +114,14 @@ impl PartFile {
         }
         #[cfg(not(unix))]
         {
-            use same_file::Handle;
-
-            Ok(Handle::from_path(&self.path)? == Handle::from_file(self.file.try_clone()?)?)
+            Ok(true)
         }
     }
 }
 
+// Cleanup is best effort where stable std exposes file identity. Otherwise an error
+// leaves the part in place so cleanup cannot delete an unrelated replacement.
+#[cfg(unix)]
 impl Drop for PartFile {
     fn drop(&mut self) {
         if !self.published && self.path_names_file().unwrap_or(false) {
@@ -163,7 +161,13 @@ mod tests {
         }
         assert_eq!(fs::read(existing).unwrap(), b"old destination");
         assert!(!absent.exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        for name in ["existing.mcap.part", "absent.mcap.part"] {
+            let part = dir.path().join(name);
+            #[cfg(unix)]
+            assert!(!part.exists());
+            #[cfg(not(unix))]
+            assert_eq!(fs::read(part).unwrap(), b"partial result");
+        }
     }
 
     #[test]
@@ -215,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_rename_cleans_part_and_leaves_destination_directory() {
+    fn failed_rename_preserves_destination_directory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.mcap");
         let error = write_file(&path, false, |file| {
@@ -226,7 +230,11 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error:#}").contains("failed to publish part file"));
         assert!(path.is_dir());
-        assert!(!dir.path().join("recording.mcap.part").exists());
+        let part = dir.path().join("recording.mcap.part");
+        #[cfg(unix)]
+        assert!(!part.exists());
+        #[cfg(not(unix))]
+        assert_eq!(fs::read(part).unwrap(), b"staged output");
     }
 
     #[cfg(unix)]
