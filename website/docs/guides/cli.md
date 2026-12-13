@@ -113,7 +113,7 @@ MCAP is an open source project by Foxglove (https://foxglove.dev).
 
 For a named regular-file output such as `recording.mcap`, `mcap` writes to `recording.mcap.part` in the same directory. If that part path already exists, the command reports it and fails. Generation or validation failures leave the destination untouched. Recovery that finishes with warnings (exit code 3) still publishes its usable result.
 
-Publication renames the part file over the destination path using the filesystem's rename semantics. The CLI does not coordinate with other programs writing the destination, including programs that create it while the CLI is staging. An existing destination must be writable when staging begins. Basic Unix permissions carry over. Hard links to the old file continue to refer to the old contents.
+Publication renames the part file over the destination path using the filesystem's rename semantics. The CLI does not coordinate with other programs writing the destination, including programs that create it while the CLI is staging. An existing destination must be writable when staging begins. On Linux, an existing destination in a group- or world-writable sticky directory must belong to you or to the directory's owner. Basic Unix permission bits carry over. Hard links to the old file continue to refer to the old contents.
 
 Choose a regular-file destination. Use the target's regular-file path to replace the file behind a symbolic link. The CLI rejects named symbolic links so publication cannot replace the link or write through it. For commands that support stdout, use shell redirection to write to a named pipe or a device such as `/dev/null`. A stream receives bytes as they are generated, so a later error can leave it with incomplete output.
 

@@ -36,6 +36,8 @@ fn write_file_inner<T>(
                 .write(true)
                 .open(path)
                 .context("existing output is not writable")?;
+            #[cfg(target_os = "linux")]
+            check_shared_directory_owner(path, &metadata)?;
             Some(metadata)
         }
         Ok(metadata) if metadata.is_symlink() => bail!("output is a symbolic link"),
@@ -77,6 +79,29 @@ fn write_file_inner<T>(
     }
     part.publish(path)?;
     Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+fn check_shared_directory_owner(path: &Path, destination: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if destination.uid() == rustix::process::geteuid().as_raw() {
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = fs::metadata(parent)?;
+    let shared_sticky = directory.mode() & 0o1000 != 0 && directory.mode() & 0o022 != 0;
+    // Linux can protect foreign-owned files in shared sticky directories when opening with O_CREAT.
+    // Rename does not repeat that check, so refuse before staging or using the old file's mode.
+    ensure!(
+        !shared_sticky || directory.uid() == destination.uid(),
+        "existing output in a shared sticky directory belongs to another user"
+    );
+    Ok(())
 }
 
 struct PartFile {
