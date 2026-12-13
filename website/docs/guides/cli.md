@@ -111,11 +111,13 @@ MCAP is an open source project by Foxglove (https://foxglove.dev).
 
 ### Named output files
 
-When writing to a regular file, `mcap` stages the result before publishing it. A command that fails while generating or validating its output leaves the destination alone. Recovery that finishes with warnings (exit code 3) still publishes its usable result.
+For a named regular-file output such as `recording.mcap`, `mcap` writes to `recording.mcap.part` in the same directory. If that part path already exists, the command reports it and fails. Generation or validation failures leave the destination untouched. Recovery that finishes with warnings (exit code 3) still publishes its usable result.
 
-An existing file is updated through its original open file so its permissions and links are preserved. A new destination is published only if it is still absent. Some filesystems require a final copy for new files too. An I/O error or interruption during a final copy can leave a partial result. Standard output, special files, and dangling symbolic links keep their direct-write behavior.
+Publication renames the part file over the destination path using the filesystem's rename semantics. The CLI does not coordinate with other programs writing the destination, including programs that create it while the CLI is staging. Basic Unix permissions carry over when replacing an existing regular file. Hard links to the old file continue to refer to the old contents.
 
-Staging needs free space for the full new output while any existing destination stays in place. For an existing output in a directory where you cannot create files, staging uses the system temporary directory. An interrupted run can leave a hidden `.mcap-output-*` file in the destination directory. Remove that file after confirming the run has stopped.
+Choose a regular-file destination. The CLI rejects existing symbolic links, directories, and special files. To write to a named pipe, redirect stdout in the shell. Staging applies only to named outputs.
+
+Staging requires permission to create a file in the destination directory and room for the full new output. An interrupted run can leave the part file behind. Remove it after confirming the run has stopped.
 
 ### Shell completion
 

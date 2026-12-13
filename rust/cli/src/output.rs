@@ -1,14 +1,12 @@
 //! Publication of named CLI outputs.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Seek};
-use std::path::Path;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
-/// Stages regular-file output until `write` succeeds. An existing regular file is updated through
-/// its original descriptor to retain its permissions, metadata, and links. The final copy into an
-/// existing file can fail partway. Special files and dangling symlinks keep direct writes.
+/// Writes to an exclusively created sibling part file and renames it after generation succeeds.
 pub(crate) fn write_file<T>(
     path: &Path,
     sync: bool,
@@ -23,134 +21,132 @@ fn write_file_inner<T>(
     sync: bool,
     write: impl FnOnce(&mut File) -> Result<T>,
 ) -> Result<T> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_symlink() => match fs::metadata(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return write_direct(path, sync, write)
-            }
-            metadata => metadata,
-        },
-        metadata => metadata,
+    let destination = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(metadata) if metadata.is_symlink() => bail!("output is a symbolic link"),
+        Ok(_) => bail!("output is not a regular file; use stdout to write to a pipe"),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
     };
-    match metadata {
-        Ok(metadata) if metadata.is_file() => {
-            let mut destination = OpenOptions::new().write(true).open(path)?;
-            if !destination.metadata()?.is_file() {
-                anyhow::bail!("destination changed while opening it");
-            }
-            let mut pending = tempfile::tempfile_in(parent).or_else(|err| {
-                // Writing an existing file can be permitted even when its directory is not writable.
-                if matches!(
-                    err.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                ) {
-                    tempfile::tempfile()
-                } else {
-                    Err(err)
-                }
-            })?;
-            let result = write(&mut pending)?;
-            pending.rewind()?;
-            #[cfg(target_os = "linux")]
-            check_existing_destination(path, &destination)?;
-            // Once publication starts, an interrupted copy must not leave the old footer behind.
-            destination.set_len(0)?;
-            io::copy(&mut pending, &mut destination)
-                .context("failed to publish staged contents to existing file")?;
-            if sync {
-                destination.sync_all()?;
-            }
-            Ok(result)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut builder = tempfile::Builder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                // Match File::create, including the process umask and directory inheritance.
-                builder.permissions(fs::Permissions::from_mode(0o666));
-            }
-            let mut pending = builder.prefix(".mcap-output-").tempfile_in(parent)?;
-            let result = write(pending.as_file_mut())?;
-            if sync {
-                pending.as_file().sync_all()?;
-            }
-            publish_new_file(pending, path, sync)
-                .context("failed to publish staged contents to new file")?;
-            Ok(result)
-        }
-        Ok(_) => write_direct(path, sync, write),
-        Err(err) => Err(err.into()),
+
+    let mut name = path
+        .file_name()
+        .context("output needs a filename")?
+        .to_owned();
+    name.push(".part");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if destination.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Keep the staged replacement private until it is ready to publish.
+        options.mode(0o600);
     }
-}
+    let mut part = PartFile::create(path.with_file_name(name), &options)?;
+    let result = write(&mut part.file)?;
 
-#[cfg(target_os = "linux")]
-fn check_existing_destination(path: &Path, destination: &File) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    if let Some(destination) = destination {
+        use std::os::unix::fs::PermissionsExt;
 
-    let identity = |metadata: fs::Metadata| (metadata.dev(), metadata.ino());
-    let original = identity(destination.metadata()?);
-    anyhow::ensure!(
-        identity(fs::metadata(path)?) == original,
-        "destination changed while staging output"
-    );
-    // Linux checks protected_regular only for opens with O_CREAT. Match File::create's check
-    // without truncating or writing through a different descriptor.
-    let checked = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    anyhow::ensure!(
-        identity(checked.metadata()?) == original,
-        "destination changed while staging output"
-    );
-    Ok(())
-}
-
-fn publish_new_file(pending: tempfile::NamedTempFile, path: &Path, sync: bool) -> io::Result<()> {
-    match pending.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(err)
-            if matches!(
-                err.error.kind(),
-                ErrorKind::Unsupported | ErrorKind::PermissionDenied
-            ) =>
-        {
-            let mut pending = err.file;
-            pending.rewind()?;
-            let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
-            io::copy(&mut pending, &mut destination)?;
-            if sync {
-                destination.sync_all()?;
-            }
-            Ok(())
-        }
-        Err(err) => Err(err.error),
+        let mode = destination.permissions().mode() & 0o777;
+        part.file
+            .set_permissions(fs::Permissions::from_mode(mode))?;
     }
-}
+    #[cfg(not(unix))]
+    let _ = destination;
 
-fn write_direct<T>(
-    path: &Path,
-    sync: bool,
-    write: impl FnOnce(&mut File) -> Result<T>,
-) -> Result<T> {
-    let mut destination = File::create(path)?;
-    let result = write(&mut destination)?;
     if sync {
-        destination.sync_all()?;
+        part.file.sync_all()?;
     }
+    part.publish(path)?;
     Ok(result)
+}
+
+struct PartFile {
+    path: PathBuf,
+    file: File,
+    published: bool,
+}
+
+impl PartFile {
+    fn create(path: PathBuf, options: &OpenOptions) -> Result<Self> {
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(err)
+                if err.kind() == ErrorKind::AlreadyExists
+                    || (err.kind() == ErrorKind::PermissionDenied
+                        && fs::symlink_metadata(&path).is_ok()) =>
+            {
+                bail!("part file '{}' already exists", path.display());
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create part file '{}'", path.display()));
+            }
+        };
+        Ok(Self {
+            path,
+            file,
+            published: false,
+        })
+    }
+
+    fn publish(&mut self, destination: &Path) -> Result<()> {
+        ensure!(
+            self.path_names_file().with_context(|| {
+                format!("failed to check staged part file '{}'", self.path.display())
+            })?,
+            "part path '{}' no longer names the staged file",
+            self.path.display()
+        );
+        fs::rename(&self.path, destination)
+            .with_context(|| format!("failed to publish part file '{}'", self.path.display()))?;
+        self.published = true;
+        Ok(())
+    }
+
+    fn path_names_file(&self) -> io::Result<bool> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let opened = self.file.metadata()?;
+            Ok((metadata.dev(), metadata.ino()) == (opened.dev(), opened.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            use same_file::Handle;
+
+            Ok(Handle::from_path(&self.path)? == Handle::from_file(self.file.try_clone()?)?)
+        }
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.published && self.path_names_file().unwrap_or(false) {
+            if let Err(err) = fs::remove_file(&self.path) {
+                log::warn!(
+                    "failed to remove part file '{}': {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::io::Write;
+
+    use super::write_file;
 
     #[test]
     fn generation_failure_leaves_existing_and_absent_destinations_untouched() {
@@ -160,7 +156,7 @@ mod tests {
         fs::write(&existing, b"old destination").unwrap();
 
         for path in [&existing, &absent] {
-            let result: anyhow::Result<()> = super::write_file(path, false, |file| {
+            let result: anyhow::Result<()> = write_file(path, false, |file| {
                 file.write_all(b"partial result")?;
                 anyhow::bail!("synthetic output failure");
             });
@@ -175,67 +171,129 @@ mod tests {
     }
 
     #[test]
-    fn shorter_output_replaces_the_entire_existing_file() {
+    fn publishes_named_part_over_existing_or_newly_created_output() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.mcap");
-        fs::write(&path, b"old destination is much longer").unwrap();
-        super::write_file(&path, false, |file| Ok(file.write_all(b"new")?)).unwrap();
-        assert_eq!(fs::read(path).unwrap(), b"new");
+        let part = dir.path().join("recording.mcap.part");
+        for already_exists in [false, true] {
+            write_file(&path, false, |file| {
+                file.write_all(b"new")?;
+                assert_eq!(fs::read(&part)?, b"new");
+                if !already_exists {
+                    assert!(!path.exists());
+                    fs::write(&path, b"another writer added a longer destination")?;
+                } else {
+                    assert_eq!(fs::read(&path)?, b"old destination is much longer");
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert!(!part.exists());
+            fs::write(&path, b"old destination is much longer").unwrap();
+        }
+    }
+
+    #[test]
+    fn part_collision_preserves_existing_file_or_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mcap");
+        let part = dir.path().join("recording.mcap.part");
+        fs::write(&part, b"existing part").unwrap();
+        let assert_collision = || {
+            let error = write_file::<()>(&path, false, |_| panic!("should not write")).unwrap_err();
+            assert_eq!(
+                error.root_cause().to_string(),
+                format!("part file '{}' already exists", part.display())
+            );
+            assert!(!path.exists());
+        };
+        assert_collision();
+        assert_eq!(fs::read(&part).unwrap(), b"existing part");
+        fs::remove_file(&part).unwrap();
+        fs::create_dir(&part).unwrap();
+        assert_collision();
+        assert!(part.is_dir());
+    }
+
+    #[test]
+    fn failed_rename_cleans_part_and_leaves_destination_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mcap");
+        let error = write_file(&path, false, |file| {
+            file.write_all(b"staged output")?;
+            fs::create_dir(&path)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("failed to publish part file"));
+        assert!(path.is_dir());
+        assert!(!dir.path().join("recording.mcap.part").exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn publication_preserves_links_and_permissions() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+    fn publication_preserves_mode_and_replaces_only_the_output_name() {
+        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join("recording.mcap");
-        fs::write(&destination, b"old").unwrap();
-        fs::set_permissions(&destination, fs::Permissions::from_mode(0o640)).unwrap();
+        let path = dir.path().join("recording.mcap");
         let hard_link = dir.path().join("hard.mcap");
-        fs::hard_link(&destination, &hard_link).unwrap();
-        let symbolic_link = dir.path().join("symbolic.mcap");
-        symlink(&destination, &symbolic_link).unwrap();
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::hard_link(&path, &hard_link).unwrap();
 
-        super::write_file(&symbolic_link, false, |file| Ok(file.write_all(b"new")?)).unwrap();
-        assert_eq!(fs::read_link(symbolic_link).unwrap(), destination);
-        assert_eq!(fs::read(hard_link).unwrap(), b"new");
+        write_file(&path, false, |file| Ok(file.write_all(b"new")?)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(hard_link).unwrap(), b"old");
         assert_eq!(
-            fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o640
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn new_output_preserves_a_destination_created_during_staging() {
+    fn symbolic_destinations_are_rejected() {
+        use std::os::unix::fs::symlink;
+
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("recording.mcap");
-        let result = super::write_file(&path, false, |file| {
-            file.write_all(b"staged output")?;
-            fs::write(&path, b"other output")?;
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert_eq!(fs::read(path).unwrap(), b"other output");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let path = dir.path().join("link.mcap");
+        let target = dir.path().join("target.mcap");
+        symlink(&target, &path).unwrap();
+        for target_exists in [false, true] {
+            if target_exists {
+                fs::write(&target, b"old").unwrap();
+            }
+            let error = write_file::<()>(&path, false, |_| panic!("should not write")).unwrap_err();
+            assert_eq!(error.root_cause().to_string(), "output is a symbolic link");
+            assert_eq!(fs::read_link(&path).unwrap(), target);
+            if target_exists {
+                assert_eq!(fs::read(&target).unwrap(), b"old");
+            } else {
+                assert!(!target.exists());
+            }
+            assert!(!dir.path().join("link.mcap.part").exists());
+        }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn publication_refuses_a_destination_replaced_during_staging() {
+    fn a_replaced_part_is_neither_published_nor_removed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.mcap");
-        let renamed = dir.path().join("renamed.mcap");
-        fs::write(&path, b"old destination").unwrap();
+        let part = dir.path().join("recording.mcap.part");
+        let moved = dir.path().join("moved.part");
 
-        let result = super::write_file(&path, false, |file| {
+        let error = write_file(&path, false, |file| {
             file.write_all(b"staged output")?;
-            fs::rename(&path, &renamed)?;
-            fs::write(&path, b"replacement destination")?;
+            fs::rename(&part, &moved)?;
+            fs::write(&part, b"other writer's part")?;
             Ok(())
-        });
-        assert!(result.is_err());
-        assert_eq!(fs::read(path).unwrap(), b"replacement destination");
-        assert_eq!(fs::read(renamed).unwrap(), b"old destination");
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no longer names the staged file"));
+        assert_eq!(fs::read(part).unwrap(), b"other writer's part");
+        assert!(!path.exists());
     }
 }
