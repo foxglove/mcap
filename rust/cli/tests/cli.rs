@@ -240,22 +240,6 @@ fn exit_code_3_on_lossy_recover() {
 }
 
 #[test]
-fn exit_code_1_leaves_rewrite_destinations_untouched() {
-    let dir = TempDir::new().unwrap();
-    let input = write_temp(&dir, "invalid.mcap", b"not an MCAP");
-    let existing = write_temp(&dir, "existing.mcap", b"old destination");
-    let absent = dir.path().join("absent.mcap");
-
-    for path in [&existing, &absent] {
-        let output = mcap(&["filter", path_str(&input), "-o", path_str(path)]);
-        assert_eq!(output.status.code(), Some(1));
-    }
-    assert_eq!(std::fs::read(existing).unwrap(), b"old destination");
-    assert!(!absent.exists());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-}
-
-#[test]
 fn exit_code_1_leaves_attachment_destination_untouched_on_bad_crc() {
     let mut bytes = Vec::new();
     let payload = b"attachment data";
@@ -290,34 +274,6 @@ fn exit_code_1_leaves_attachment_destination_untouched_on_bad_crc() {
     let output = mcap(&args);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, payload);
-}
-
-#[cfg(unix)]
-#[test]
-fn exit_code_0_replaces_regular_output_through_links() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
-
-    let dir = TempDir::new().unwrap();
-    let input = write_temp(&dir, "in.mcap", &build_mcap(1));
-    let destination = write_temp(&dir, "out.mcap", &[0; 4096]);
-    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let hard_link = dir.path().join("hard.mcap");
-    std::fs::hard_link(&destination, &hard_link).unwrap();
-    let symbolic_link = dir.path().join("symbolic.mcap");
-    symlink(&destination, &symbolic_link).unwrap();
-
-    let output = mcap(&["filter", path_str(&input), "-o", path_str(&symbolic_link)]);
-    assert!(output.status.success(), "{:?}", output.stderr);
-    assert!(std::fs::symlink_metadata(symbolic_link)
-        .unwrap()
-        .is_symlink());
-    let bytes = std::fs::read(&destination).unwrap();
-    assert!(looks_like_mcap(&bytes));
-    assert_eq!(std::fs::read(hard_link).unwrap(), bytes);
-    assert_eq!(
-        std::fs::metadata(destination).unwrap().permissions().mode() & 0o777,
-        0o640
-    );
 }
 
 #[test]

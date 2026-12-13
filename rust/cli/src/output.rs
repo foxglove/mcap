@@ -126,6 +126,60 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn generation_failure_leaves_existing_and_absent_destinations_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.mcap");
+        let absent = dir.path().join("absent.mcap");
+        fs::write(&existing, b"old destination").unwrap();
+
+        for path in [&existing, &absent] {
+            let result: anyhow::Result<()> = super::write_file(path, false, |file| {
+                file.write_all(b"partial result")?;
+                anyhow::bail!("synthetic output failure");
+            });
+            assert_eq!(
+                result.unwrap_err().root_cause().to_string(),
+                "synthetic output failure"
+            );
+        }
+        assert_eq!(fs::read(existing).unwrap(), b"old destination");
+        assert!(!absent.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn shorter_output_replaces_the_entire_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mcap");
+        fs::write(&path, b"old destination is much longer").unwrap();
+        super::write_file(&path, false, |file| Ok(file.write_all(b"new")?)).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_preserves_links_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("recording.mcap");
+        fs::write(&destination, b"old").unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o640)).unwrap();
+        let hard_link = dir.path().join("hard.mcap");
+        fs::hard_link(&destination, &hard_link).unwrap();
+        let symbolic_link = dir.path().join("symbolic.mcap");
+        symlink(&destination, &symbolic_link).unwrap();
+
+        super::write_file(&symbolic_link, false, |file| Ok(file.write_all(b"new")?)).unwrap();
+        assert_eq!(fs::read_link(symbolic_link).unwrap(), destination);
+        assert_eq!(fs::read(hard_link).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
     fn new_output_preserves_a_destination_created_during_staging() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recording.mcap");
