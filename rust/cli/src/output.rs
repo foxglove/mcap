@@ -83,7 +83,12 @@ fn write_file_inner<T>(
 fn publish_new_file(pending: tempfile::NamedTempFile, path: &Path, sync: bool) -> io::Result<()> {
     match pending.persist_noclobber(path) {
         Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == ErrorKind::Unsupported => {
+        Err(err)
+            if matches!(
+                err.error.kind(),
+                ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) =>
+        {
             let mut pending = err.file;
             pending.rewind()?;
             let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
