@@ -338,7 +338,7 @@ fn cat_csv_warns_when_existing_topic_has_no_messages() {
         "--format=csv",
         "--topics",
         "/example",
-        "--start-secs",
+        "--start",
         "9999",
     ]);
     assert!(

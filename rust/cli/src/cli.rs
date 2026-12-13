@@ -258,25 +258,8 @@ pub struct CatCommand {
     )]
     pub topics: String,
 
-    /// Include messages with log time at or after this time (seconds)
-    #[arg(
-        long = "start-secs",
-        default_value_t = 0,
-        conflicts_with = "start_nsecs"
-    )]
-    pub start_secs: u64,
-
-    /// Include messages with log time at or after this time (nanoseconds)
-    #[arg(long = "start-nsecs", default_value_t = 0)]
-    pub start_nsecs: u64,
-
-    /// Include messages with log time before this time (seconds); 0 (the default) means no upper bound
-    #[arg(long = "end-secs", default_value_t = 0, conflicts_with = "end_nsecs")]
-    pub end_secs: u64,
-
-    /// Include messages with log time before this time (nanoseconds)
-    #[arg(long = "end-nsecs", default_value_t = 0)]
-    pub end_nsecs: u64,
+    #[command(flatten)]
+    pub time_range: TimeRangeArgs,
 
     /// Output format.
     #[arg(long = "format", value_enum, default_value_t = CatFormat::Text)]
@@ -320,6 +303,48 @@ pub enum AddSubcommand {
     Metadata(AddMetadataCommand),
 }
 
+/// Log-time bounds shared by commands that select messages.
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimeRangeArgs {
+    /// Include messages with log time at or after this timestamp (bare values are seconds)
+    ///
+    /// Accepts integer or decimal seconds, RFC3339, or a value with s, ms, us, or ns.
+    /// Numeric bounds compare directly with stored log times. If omitted, starts at the beginning.
+    #[arg(short = 'S', long, value_name = "TIME")]
+    pub start: Option<String>,
+
+    /// Include messages with log time before this timestamp (bare values are seconds)
+    ///
+    /// Accepts integer or decimal seconds, RFC3339, or a value with s, ms, us, or ns.
+    /// Zero or omission means no upper bound.
+    #[arg(short = 'E', long, value_name = "TIME")]
+    pub end: Option<String>,
+}
+
+impl TimeRangeArgs {
+    pub(crate) fn resolve(&self) -> Result<(u64, Option<u64>)> {
+        let start = self
+            .start
+            .as_deref()
+            .map(parse_timestamp)
+            .transpose()
+            .context("invalid start")?
+            .unwrap_or(0);
+        let end = self
+            .end
+            .as_deref()
+            .map(parse_timestamp)
+            .transpose()
+            .context("invalid end")?
+            .filter(|&end| end != 0);
+        anyhow::ensure!(
+            end.is_none_or(|end| end >= start),
+            "invalid time range query, end-time is before start-time"
+        );
+        Ok((start, end))
+    }
+}
+
 /// Arguments for `add attachment`.
 #[derive(clap::Args, Debug, PartialEq, Eq)]
 pub struct AddAttachmentCommand {
@@ -338,15 +363,15 @@ pub struct AddAttachmentCommand {
     #[arg(long = "content-type", default_value = "application/octet-stream")]
     pub content_type: String,
 
-    /// Attachment log time as integer nanoseconds, RFC3339, or exact seconds such as 1.5s
+    /// Attachment log time as integer or decimal seconds, RFC3339, or a value with s, ms, us, or ns
     ///
-    /// Supports decimal seconds and the s, ms, us, and ns suffixes. Defaults to the current time.
+    /// Defaults to the current time.
     #[arg(long = "log-time")]
     pub log_time: Option<String>,
 
-    /// Attachment creation time as integer nanoseconds, RFC3339, or exact seconds such as 1.5s
+    /// Attachment creation time as integer or decimal seconds, RFC3339, or a value with s, ms, us, or ns
     ///
-    /// Supports decimal seconds and the s, ms, us, and ns suffixes. Defaults to the attachment file's modification time.
+    /// Defaults to the attachment file's modification time.
     #[arg(long = "creation-time")]
     pub creation_time: Option<String>,
 }
@@ -451,10 +476,9 @@ impl CompressionFormat {
 /// Timestamp rendering policy for CLI output (`info`, `cat`, `list`, …).
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimeFormat {
-    /// RFC3339 for timestamps after 2000-01-01, else decimal seconds
+    /// Text uses decimal seconds or RFC3339. CSV and NDJSON use RFC3339
     ///
-    /// The RFC3339-vs-decimal choice is latched once per command invocation (see
-    /// [`crate::render::TimeRenderer`]).
+    /// Text and tables choose once per command. Times at or after 2000-01-01 select RFC3339.
     #[default]
     #[value(name = "auto")]
     Auto,
@@ -600,46 +624,8 @@ pub struct FilterCommand {
     #[arg(short = 'l', long = "last-per-channel-topic-regex")]
     pub last_per_channel_topic_regex: Vec<String>,
 
-    /// Include messages with log time at or after this timestamp
-    ///
-    /// Accepts integer nanoseconds, RFC3339, decimal seconds, or a value with s, ms, us, or ns.
-    /// Numeric bounds compare directly with the stored log time. On a Unix-epoch recording,
-    /// 250ms means 1970-01-01T00:00:00.25Z. If omitted, starts at the beginning.
-    #[arg(short = 'S', long = "start")]
-    pub start: Option<String>,
-
-    /// Include messages with log time at or after this time (seconds)
-    #[arg(
-        short = 's',
-        long = "start-secs",
-        default_value_t = 0,
-        conflicts_with = "start_nsecs"
-    )]
-    pub start_secs: u64,
-
-    /// Deprecated: include messages with log time at or after this time (nanoseconds)
-    #[arg(long = "start-nsecs", default_value_t = 0, hide = true)]
-    pub start_nsecs: u64,
-
-    /// Include messages with log time before this timestamp
-    ///
-    /// Accepts integer nanoseconds, RFC3339, decimal seconds, or a value with s, ms, us, or ns.
-    /// Numeric bounds compare directly with the stored log time. Zero or omission means no upper bound.
-    #[arg(short = 'E', long = "end")]
-    pub end: Option<String>,
-
-    /// Include messages with log time before this time (seconds); 0 (the default) means no upper bound
-    #[arg(
-        short = 'e',
-        long = "end-secs",
-        default_value_t = 0,
-        conflicts_with = "end_nsecs"
-    )]
-    pub end_secs: u64,
-
-    /// Deprecated: include messages with log time before this time (nanoseconds)
-    #[arg(long = "end-nsecs", default_value_t = 0, hide = true)]
-    pub end_nsecs: u64,
+    #[command(flatten)]
+    pub time_range: TimeRangeArgs,
 
     /// Exclude metadata records from the output (metadata is included by default)
     #[arg(long = "exclude-metadata", default_value_t = false)]
@@ -730,24 +716,18 @@ pub type ListChunksCommand = FileCommand;
 pub type ListMetadataCommand = FileCommand;
 pub type ListSchemasCommand = FileCommand;
 
-/// Parse integer nanoseconds, RFC3339, decimal seconds, or a unit-suffixed timestamp.
-///
-/// Shared by commands that accept timestamps on the command line (for example
-/// `add attachment` and `filter`).
-pub(crate) fn parse_timestamp_or_nanos(value: &str) -> Result<u64> {
-    if let Ok(nanos) = value.parse::<u64>() {
-        return Ok(nanos);
-    }
-    // Check the longer suffixes before "s". A bare decimal always denotes seconds.
+/// Parse seconds, RFC3339, or a number with an explicit unit into stored nanoseconds.
+pub(crate) fn parse_timestamp(value: &str) -> Result<u64> {
+    // Check longer suffixes before "s". A number without an explicit unit is in seconds.
+    let numeric = value.strip_prefix('+').unwrap_or(value);
     let scaled = [("ms", 6), ("us", 3), ("ns", 0), ("s", 9)]
         .into_iter()
-        .find_map(|(suffix, scale)| value.strip_suffix(suffix).map(|number| (number, scale)))
+        .find_map(|(suffix, scale)| numeric.strip_suffix(suffix).map(|number| (number, scale)))
         .or_else(|| {
-            (value.contains('.')
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'.'))
-            .then_some((value, 9))
+            numeric
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                .then_some((numeric, 9))
         });
     if let Some((number, scale)) = scaled {
         return parse_scaled_timestamp(number, scale)
@@ -756,7 +736,7 @@ pub(crate) fn parse_timestamp_or_nanos(value: &str) -> Result<u64> {
 
     let parsed = chrono::DateTime::parse_from_rfc3339(value).with_context(|| {
         format!(
-            "failed to parse timestamp '{value}': expected integer nanoseconds, decimal seconds, \
+            "failed to parse timestamp '{value}': expected integer or decimal seconds, \
              a value with s, ms, us, or ns, or RFC3339 with a timezone"
         )
     })?;
@@ -827,7 +807,7 @@ fn help_footer() -> clap::builder::StyledStr {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_timestamp_or_nanos;
+    use super::parse_timestamp;
 
     #[test]
     fn library_identifier_pairs_cli_and_crate_identifiers() {
@@ -838,15 +818,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_nanos_or_rfc3339() {
-        assert_eq!(parse_timestamp_or_nanos("123").expect("nanos"), 123);
-        let ts = parse_timestamp_or_nanos("2023-07-25T15:27:30.132545471Z").expect("rfc3339");
+    fn parses_seconds_or_rfc3339() {
+        assert_eq!(parse_timestamp("123").expect("seconds"), 123_000_000_000);
+        let ts = parse_timestamp("2023-07-25T15:27:30.132545471Z").expect("rfc3339");
         assert_eq!(ts, 1_690_298_850_132_545_471);
     }
 
     #[test]
     fn rejects_invalid_timestamp() {
-        let err = parse_timestamp_or_nanos("not-a-time").expect_err("invalid time should fail");
+        let err = parse_timestamp("not-a-time").expect_err("invalid time should fail");
         let message = err.to_string();
         assert!(message.contains("failed to parse timestamp"));
         assert!(message.contains("decimal seconds"));
@@ -856,8 +836,8 @@ mod tests {
     #[test]
     fn parses_exact_timestamp_values() {
         for (input, expected) in [
-            ("1", 1),
-            ("+1", 1),
+            ("1", 1_000_000_000),
+            ("+1", 1_000_000_000),
             ("1.0", 1_000_000_000),
             ("1.23456789", 1_234_567_890),
             ("1.5s", 1_500_000_000),
@@ -869,7 +849,8 @@ mod tests {
             ("1.000000000000ns", 1),
             ("0.0000000010", 1),
             ("0.0s", 0),
-            ("18446744073709551615", u64::MAX),
+            ("18446744073", 18_446_744_073_000_000_000),
+            ("18446744073.709551615", u64::MAX),
             ("18446744073709551615ns", u64::MAX),
             ("18446744073.709551615s", u64::MAX),
             ("2554-07-21T23:34:33.709551615Z", u64::MAX),
@@ -877,11 +858,26 @@ mod tests {
             ("1970-01-01T00:00:00.1234567899Z", 123_456_789),
             ("2016-12-31T23:59:60Z", 1_483_228_800_000_000_000),
         ] {
-            assert_eq!(
-                parse_timestamp_or_nanos(input).unwrap(),
-                expected,
-                "{input}"
-            );
+            assert_eq!(parse_timestamp(input).unwrap(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn rendered_timestamps_round_trip() {
+        use super::TimeFormat;
+        use crate::render::TimeRenderer;
+
+        for time in [0, 1_000_000_001, 1_709_146_829_659_264_519, u64::MAX] {
+            for format in [TimeFormat::Auto, TimeFormat::Seconds, TimeFormat::Rfc3339] {
+                let renderer = TimeRenderer::new(format);
+                assert_eq!(parse_timestamp(&renderer.format(time)).unwrap(), time);
+                assert_eq!(
+                    parse_timestamp(&renderer.format_machine(time)).unwrap(),
+                    time
+                );
+            }
+            let nanos = TimeRenderer::new(TimeFormat::Nanoseconds).format(time);
+            assert_eq!(parse_timestamp(&format!("{nanos}ns")).unwrap(), time);
         }
     }
 
@@ -892,7 +888,8 @@ mod tests {
             "0.0000001ms",
             "0.0001us",
             "0.1ns",
-            "18446744073709551616",
+            "18446744074",
+            "18446744073709551615",
             "18446744073709551616ns",
             "18446744074s",
             "18446744073.709551616s",
@@ -908,7 +905,7 @@ mod tests {
             "1.s",
             ".1s",
         ] {
-            assert!(parse_timestamp_or_nanos(input).is_err(), "{input}");
+            assert!(parse_timestamp(input).is_err(), "{input}");
         }
     }
 }

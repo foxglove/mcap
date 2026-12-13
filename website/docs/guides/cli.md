@@ -86,7 +86,7 @@ Options:
           How to render timestamps in command output
 
           Possible values:
-          - auto:        RFC3339 for timestamps after 2000-01-01, else decimal seconds
+          - auto:        Text uses decimal seconds or RFC3339. CSV and NDJSON use RFC3339
           - rfc3339:     RFC3339 UTC timestamp [alias: iso8601]
           - seconds:     Decimal seconds with 9 fractional digits [alias: s]
           - nanoseconds: Integer nanoseconds [alias: ns]
@@ -198,42 +198,61 @@ $ mcap cat demo.mcap --topics /tf --format=ndjson | head -n 10
 
 ### Entering timestamps
 
-`filter --start/--end` and `add attachment --log-time/--creation-time` accept RFC3339
-with a timezone, integer nanoseconds, decimal seconds, and values with a unit
-suffix (`s`, `ms`, `us`, or `ns`). A bare `1` means one nanosecond, while `1.0`
-means one second. Decimal and unit-suffixed values must resolve to a whole number
-of nanoseconds.
+In the Rust CLI, `cat --start/--end`, `filter --start/--end`, and
+`add attachment --log-time/--creation-time` accept seconds as an integer or
+decimal, RFC3339 with a timezone, or a number with an explicit unit (`s`, `ms`,
+`us`, or `ns`). Both `1` and `1.0` mean one second. Numeric values must resolve
+to a whole number of nanoseconds.
 
-Numeric filter bounds compare directly with the stored log time. For a recording
-whose log times use the Unix epoch, `250ms` means `1970-01-01T00:00:00.25Z`.
-For a recording whose log times use boot time, `250ms` means 250 milliseconds after boot.
+The bounds select messages by their stored log time. The range includes the start
+and excludes the end. Zero or an omitted end leaves the range open. On a
+Unix-epoch recording, `250ms` means `1970-01-01T00:00:00.25Z`. On a boot-time
+recording, it means 250 milliseconds after boot.
 
 ```sh
-mcap filter recording.mcap --start 1709146829.659264519 --end 1709146830.5s -o window.mcap
-mcap add attachment recording.mcap -f diagnostics.json --log-time 1709146829.659264519s
+mcap cat boot.mcap --start 250ms --end 1.5
+mcap filter recording.mcap --start 2024-02-28T19:00:29.659264519Z --end 1709146830.5s -o window.mcap
+mcap add attachment recording.mcap -f diagnostics.json --log-time 1709146829.659264519
 ```
 
-The filter range includes the start and excludes the end. An omitted or zero end
-leaves the range open. RFC3339 uses the Unix epoch. The legacy filter flags `--start-secs`,
-`--end-secs`, `--start-nsecs`, and `--end-nsecs` still accept their original integer units.
+#### Migrating from earlier Rust CLI versions
+
+Bare integers on `filter` and `add attachment` previously meant nanoseconds.
+Append `ns` to preserve their old meaning. On `cat` and `filter`, use the
+consolidated range flags as follows.
+
+| Earlier syntax                                        | New syntax                                                |
+| ----------------------------------------------------- | --------------------------------------------------------- |
+| `--start-secs 2 --end-secs 3`                         | `--start 2 --end 3`                                       |
+| `--start-nsecs 250000000 --end-nsecs 1500000000`      | `--start 250000000ns --end 1500000000ns`                  |
+| `filter -s 2 -e 3`                                    | `filter -S 2 -E 3`                                        |
+| `filter --start 250000000`                            | `filter --start 250000000ns`                              |
+| `add attachment … --log-time 123 --creation-time 456` | `add attachment … --log-time 123ns --creation-time 456ns` |
+
+The Go CLI retains its own flags and units.
 
 ### Timestamp formatting
 
 The global `--time-format` flag controls how `cat`, `info`, `list chunks`, and `list attachments` render timestamps. It accepts:
 
-| Value            | Aliases                                | Output                                                                                                          |
-| ---------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `auto` (default) |                                        | RFC3339 UTC for real wall-clock times, decimal seconds otherwise; ndjson output always uses RFC3339 (see below) |
-| `rfc3339`        | `iso8601`                              | RFC3339 UTC, e.g. `2017-03-22T02:26:20.103843113Z`                                                              |
-| `seconds`        | `s`, `sec`, `secs`                     | decimal seconds, e.g. `1490149580.103843113`                                                                    |
-| `nanoseconds`    | `ns`, `nano`, `nanos`, `nsec`, `nsecs` | integer nanoseconds, e.g. `1490149580103843113`                                                                 |
+| Value            | Aliases                                | Output                                                                                       |
+| ---------------- | -------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `auto` (default) |                                        | Human-facing output uses RFC3339 or decimal seconds. CSV and NDJSON use RFC3339 (see below). |
+| `rfc3339`        | `iso8601`                              | RFC3339 UTC, e.g. `2017-03-22T02:26:20.103843113Z`                                           |
+| `seconds`        | `s`, `sec`, `secs`                     | decimal seconds, e.g. `1490149580.103843113`                                                 |
+| `nanoseconds`    | `ns`, `nano`, `nanos`, `nsec`, `nsecs` | integer nanoseconds, e.g. `1490149580103843113`                                              |
 
 ```
 $ mcap cat demo.mcap --time-format=seconds
 $ mcap info demo.mcap --time-format=nanoseconds
 ```
 
-Under `auto`, human-facing output (the default `cat` text, `info`, and `list` tables) renders timestamps at or after `2000-01-01T00:00:00Z` as RFC3339 dates, and smaller values (typical of relative or monotonic recordings that start near zero) as decimal seconds — so a real recording shows `2017-03-22T02:26:20.103843113Z` while a relative one shows `1.000000000` instead of a misleading `1970` date. This choice is made **once per command** from the recording's start time and applied to every timestamp, so a file whose clock jumps across the cutoff (for example when GPS time is acquired mid-recording) still renders uniformly. To force real dates regardless of the cutoff, use `--time-format=rfc3339`.
+Under `auto`, human-facing output (`cat` text, `info`, and the `list` tables) chooses
+one format per command. A reference timestamp at or after `2000-01-01T00:00:00Z`
+selects RFC3339. Earlier values select decimal seconds, so a boot-time recording
+can show `1.000000000`. Based on the command, the reference is the start time
+(where available) or the first relevant record. Use `--time-format=rfc3339` to
+force dates or `--time-format=seconds` to force decimal seconds.
 
 Machine-facing output (`cat --format=ndjson`, and the `log_time`/`publish_time` columns of `--format=csv`) is different: under `auto` it **always** uses RFC3339, with no cutoff, so the field has a single predictable shape a parser can rely on. In ndjson, `log_time` and `publish_time` are always emitted as quoted JSON strings (never bare numbers) to avoid floating-point and large-integer precision loss, so a nanosecond-aware parser (pandas, Apache Arrow, DuckDB, …) can read them back without loss. Because there is no cutoff, a relative recording renders as `1970`-relative timestamps, which still round-trip exactly:
 
@@ -242,9 +261,19 @@ $ mcap cat relative.mcap --format=ndjson | head -n 1
 {"topic":"/data","sequence":1,"log_time":"1970-01-01T00:00:01.000000000Z","publish_time":"1970-01-01T00:00:01.000000000Z","data":{"value":1}}
 ```
 
-For a numeric column instead, use `--time-format=nanoseconds` (integer nanoseconds, parseable as a JavaScript `BigInt`) or `--time-format=seconds` (a fixed-point decimal string); both stay quoted strings, so full precision survives rather than being lost to JSON numbers. Explicit `--time-format` values are always honored as-is, in every command.
+For numeric output, use `--time-format=nanoseconds` (alias `ns`) for integer
+nanoseconds or `--time-format=seconds` for fixed-point seconds. NDJSON keeps
+both as strings.
 
-`--time-format` only changes how timestamps are **displayed**; it does not alter the nanosecond values stored in files, and the rewrite commands (`filter`, `compress`, `decompress`, `merge`, `convert`, `recover`, `sort`) ignore it.
+**Copying output into a timestamp argument:** Pass RFC3339 or decimal seconds
+directly. Append `ns` to an integer printed in nanoseconds, for example
+`--start 1490149580103843113ns`. For a message range, use `log_time` from CSV or NDJSON.
+The `duration` in `info` is an elapsed span, and offsets in the list tables are
+byte positions. Timestamp fields in `doctor` diagnostics use stored nanoseconds.
+
+The formatting flag changes display only. Files store nanoseconds, and timestamp
+arguments always use the input syntax above. The flag applies to displayed
+timestamps in the four commands listed here.
 
 ### CSV output
 

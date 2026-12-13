@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-use crate::cli::{parse_timestamp_or_nanos, AddAttachmentCommand};
+use crate::cli::{parse_timestamp, AddAttachmentCommand};
 use crate::commands::add::shared::{self, AttachmentToAdd};
 use crate::context::CommandContext;
 
@@ -16,7 +16,7 @@ pub fn run(_ctx: &CommandContext, args: AddAttachmentCommand) -> Result<()> {
     })?;
 
     let create_time = match args.creation_time.as_deref() {
-        Some(value) => parse_timestamp_or_nanos(value)?,
+        Some(value) => parse_timestamp(value)?,
         None => {
             let metadata = fs::metadata(&args.attachment_file).with_context(|| {
                 format!(
@@ -35,7 +35,7 @@ pub fn run(_ctx: &CommandContext, args: AddAttachmentCommand) -> Result<()> {
     };
 
     let log_time = match args.log_time.as_deref() {
-        Some(value) => parse_timestamp_or_nanos(value)?,
+        Some(value) => parse_timestamp(value)?,
         None => system_time_to_nanos(SystemTime::now())?,
     };
 
