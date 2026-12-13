@@ -55,9 +55,10 @@ fn write_file_inner<T>(
             })?;
             let result = write(&mut pending)?;
             pending.rewind()?;
-            let bytes = io::copy(&mut pending, &mut destination)
+            // Once publication starts, an interrupted copy must not leave the old footer behind.
+            destination.set_len(0)?;
+            io::copy(&mut pending, &mut destination)
                 .context("failed to publish staged contents to existing file")?;
-            destination.set_len(bytes)?;
             if sync {
                 destination.sync_all()?;
             }
