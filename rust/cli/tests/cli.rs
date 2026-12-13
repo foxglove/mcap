@@ -453,6 +453,88 @@ fn stdin_pipe_filter() {
 }
 
 #[test]
+fn filter_accepts_exact_timestamp_arguments() {
+    let dir = TempDir::new().unwrap();
+    let log_times = [249_999_999, 250_000_000, 1_499_999_999, 1_500_000_000];
+    for use_chunks in [false, true] {
+        let input = write_temp(
+            &dir,
+            "in.mcap",
+            &build_mcap_with_options(use_chunks, &log_times),
+        );
+        for (bounds, expected) in [
+            (
+                &["--start", "250000000", "--end", "1500000000"][..],
+                &log_times[1..3],
+            ),
+            (
+                &["--start", "250ms", "--start-secs", "9", "--end", "1.5"],
+                &log_times[1..3],
+            ),
+            (&["--start", "250ms", "--end", "0ns"], &log_times[1..]),
+        ] {
+            let mut args = vec!["filter", path_str(&input)];
+            args.extend_from_slice(bounds);
+            let output = mcap(&args);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let actual: Vec<_> = mcap::MessageStream::new(&output.stdout)
+                .unwrap()
+                .map(|message| message.unwrap().log_time)
+                .collect();
+            assert_eq!(actual, expected, "{args:?}, chunks: {use_chunks}");
+        }
+    }
+}
+
+#[test]
+fn add_attachment_stores_exact_timestamp_arguments() {
+    let dir = TempDir::new().unwrap();
+    let input = write_temp(&dir, "in.mcap", &build_mcap(1));
+    let payload = write_temp(&dir, "diagnostics.json", b"{}");
+    for (name, log_time, creation_time, expected) in [
+        (
+            "sample",
+            "1709146829.659264519",
+            "1709146829659264518ns",
+            (1_709_146_829_659_264_519, 1_709_146_829_659_264_518),
+        ),
+        ("epoch", "0s", "1.001us", (0, 1_001)),
+    ] {
+        let output = mcap(&[
+            "add",
+            "attachment",
+            path_str(&input),
+            "-f",
+            path_str(&payload),
+            "-n",
+            name,
+            "--log-time",
+            log_time,
+            "--creation-time",
+            creation_time,
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = std::fs::read(&input).unwrap();
+        let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+        let index = summary
+            .attachment_indexes
+            .iter()
+            .find(|index| index.name == name)
+            .unwrap();
+        let attachment = mcap::read::attachment(&bytes, index).unwrap();
+        assert_eq!((attachment.log_time, attachment.create_time), expected);
+    }
+}
+
+#[test]
 fn stdin_pipe_compress() {
     let dir = TempDir::new().unwrap();
     let out_path = dir.path().join("compressed.mcap");

@@ -338,11 +338,15 @@ pub struct AddAttachmentCommand {
     #[arg(long = "content-type", default_value = "application/octet-stream")]
     pub content_type: String,
 
-    /// Attachment log time in nanoseconds or RFC3339 format
+    /// Attachment log time as integer nanoseconds, RFC3339, or exact seconds such as 1.5s
+    ///
+    /// Supports decimal seconds and the s, ms, us, and ns suffixes. Defaults to the current time.
     #[arg(long = "log-time")]
     pub log_time: Option<String>,
 
-    /// Attachment creation time in nanoseconds or RFC3339 format
+    /// Attachment creation time as integer nanoseconds, RFC3339, or exact seconds such as 1.5s
+    ///
+    /// Supports decimal seconds and the s, ms, us, and ns suffixes. Defaults to the attachment file's modification time.
     #[arg(long = "creation-time")]
     pub creation_time: Option<String>,
 }
@@ -596,7 +600,11 @@ pub struct FilterCommand {
     #[arg(short = 'l', long = "last-per-channel-topic-regex")]
     pub last_per_channel_topic_regex: Vec<String>,
 
-    /// Include messages with log time at or after this time (nanoseconds since the Unix epoch, or RFC3339). If omitted, starts at the beginning.
+    /// Include messages with log time at or after this timestamp
+    ///
+    /// Accepts integer nanoseconds, RFC3339, decimal seconds, or a value with s, ms, us, or ns.
+    /// For example, 250ms is measured from the recording clock's zero. RFC3339 uses the
+    /// Unix epoch. If omitted, starts at the beginning.
     #[arg(short = 'S', long = "start")]
     pub start: Option<String>,
 
@@ -613,7 +621,10 @@ pub struct FilterCommand {
     #[arg(long = "start-nsecs", default_value_t = 0, hide = true)]
     pub start_nsecs: u64,
 
-    /// Include messages with log time before this time (nanoseconds since the Unix epoch, or RFC3339). If omitted, no upper bound.
+    /// Include messages with log time before this timestamp
+    ///
+    /// Accepts integer nanoseconds, RFC3339, decimal seconds, or a value with s, ms, us, or ns.
+    /// For example, 1.5s. Zero or omission means no upper bound.
     #[arg(short = 'E', long = "end")]
     pub end: Option<String>,
 
@@ -719,13 +730,28 @@ pub type ListChunksCommand = FileCommand;
 pub type ListMetadataCommand = FileCommand;
 pub type ListSchemasCommand = FileCommand;
 
-/// Parse a CLI-supplied timestamp as either integer nanoseconds or an RFC3339 string.
+/// Parse integer nanoseconds, RFC3339, decimal seconds, or a unit-suffixed timestamp.
 ///
 /// Shared by commands that accept timestamps on the command line (for example
 /// `add attachment` and `filter`).
 pub(crate) fn parse_timestamp_or_nanos(value: &str) -> Result<u64> {
     if let Ok(nanos) = value.parse::<u64>() {
         return Ok(nanos);
+    }
+    // Check the longer suffixes before "s". A bare decimal always denotes seconds.
+    let scaled = [("ms", 6), ("us", 3), ("ns", 0), ("s", 9)]
+        .into_iter()
+        .find_map(|(suffix, scale)| value.strip_suffix(suffix).map(|number| (number, scale)))
+        .or_else(|| {
+            (value.contains('.')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.'))
+            .then_some((value, 9))
+        });
+    if let Some((number, scale)) = scaled {
+        return parse_scaled_timestamp(number, scale)
+            .with_context(|| format!("failed to parse timestamp '{value}'"));
     }
 
     let parsed = chrono::DateTime::parse_from_rfc3339(value)
@@ -738,6 +764,38 @@ pub(crate) fn parse_timestamp_or_nanos(value: &str) -> Result<u64> {
         .checked_mul(1_000_000_000)
         .and_then(|v| v.checked_add(nanos))
         .with_context(|| format!("timestamp is out of range: '{value}'"))
+}
+
+fn parse_scaled_timestamp(number: &str, scale: u32) -> Result<u64> {
+    let (whole, fraction) = match number.split_once('.') {
+        Some((whole, fraction)) => {
+            anyhow::ensure!(
+                !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()),
+                "expected digits after the decimal point"
+            );
+            (whole, fraction.trim_end_matches('0'))
+        }
+        None => (number, ""),
+    };
+    anyhow::ensure!(
+        !whole.is_empty() && whole.bytes().all(|byte| byte.is_ascii_digit()),
+        "expected an unsigned decimal number"
+    );
+    anyhow::ensure!(
+        fraction.len() <= scale as usize,
+        "timestamp is finer than one nanosecond"
+    );
+    let fraction_nanos = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>()? * 10_u64.pow(scale - fraction.len() as u32)
+    };
+    whole
+        .parse::<u64>()
+        .context("timestamp is out of range")?
+        .checked_mul(10_u64.pow(scale))
+        .and_then(|nanos| nanos.checked_add(fraction_nanos))
+        .context("timestamp is out of range")
 }
 
 /// Footer shown at the bottom of the root `mcap --help`.
@@ -786,5 +844,64 @@ mod tests {
     fn rejects_invalid_timestamp() {
         let err = parse_timestamp_or_nanos("not-a-time").expect_err("invalid time should fail");
         assert!(err.to_string().contains("failed to parse timestamp"));
+    }
+
+    #[test]
+    fn parses_exact_timestamp_values() {
+        for (input, expected) in [
+            ("1", 1),
+            ("+1", 1),
+            ("1.0", 1_000_000_000),
+            ("1.23456789", 1_234_567_890),
+            ("1.5s", 1_500_000_000),
+            ("250ms", 250_000_000),
+            ("1.000001ms", 1_000_001),
+            ("1.001us", 1_001),
+            ("1709146829659264519ns", 1_709_146_829_659_264_519),
+            ("1709146829.659264519", 1_709_146_829_659_264_519),
+            ("1.000000000000ns", 1),
+            ("0.0000000010", 1),
+            ("0.0s", 0),
+            ("18446744073709551615", u64::MAX),
+            ("18446744073709551615ns", u64::MAX),
+            ("18446744073.709551615s", u64::MAX),
+            ("2554-07-21T23:34:33.709551615Z", u64::MAX),
+            ("1970-01-01T01:00:00.123456789+01:00", 123_456_789),
+            ("1970-01-01T00:00:00.1234567899Z", 123_456_789),
+            ("2016-12-31T23:59:60Z", 1_483_228_800_000_000_000),
+        ] {
+            assert_eq!(
+                parse_timestamp_or_nanos(input).unwrap(),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_inexact_overflowing_or_malformed_timestamps() {
+        for input in [
+            "0.0000000001",
+            "0.0000001ms",
+            "0.0001us",
+            "0.1ns",
+            "18446744073709551616",
+            "18446744073709551616ns",
+            "18446744074s",
+            "18446744073.709551616s",
+            "2554-07-21T23:34:33.709551616Z",
+            "1970-01-01T00:00:00.5+01:00",
+            "2026-12-13T01:00:00",
+            "-1s",
+            "1e3s",
+            "1,5s",
+            "1s250ms",
+            "1m",
+            "1.2.3s",
+            "1.s",
+            ".1s",
+        ] {
+            assert!(parse_timestamp_or_nanos(input).is_err(), "{input}");
+        }
     }
 }
