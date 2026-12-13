@@ -722,16 +722,25 @@ pub(crate) fn parse_timestamp(value: &str) -> Result<u64> {
     let numeric = value.strip_prefix('+').unwrap_or(value);
     let scaled = [("ms", 6), ("us", 3), ("ns", 0), ("s", 9)]
         .into_iter()
-        .find_map(|(suffix, scale)| numeric.strip_suffix(suffix).map(|number| (number, scale)))
-        .or_else(|| {
-            numeric
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
-                .then_some((numeric, 9))
-        });
+        .find_map(|(suffix, scale)| numeric.strip_suffix(suffix).map(|number| (number, scale)));
     if let Some((number, scale)) = scaled {
         return parse_scaled_timestamp(number, scale)
             .with_context(|| format!("failed to parse timestamp '{value}'"));
+    }
+    if !numeric.is_empty()
+        && numeric
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return parse_scaled_timestamp(numeric, 9).with_context(|| {
+            if numeric.parse::<u64>().is_ok() {
+                format!(
+                    "failed to parse timestamp '{value}' as seconds (append ns for nanoseconds)"
+                )
+            } else {
+                format!("failed to parse timestamp '{value}' as seconds")
+            }
+        });
     }
 
     let parsed = chrono::DateTime::parse_from_rfc3339(value).with_context(|| {
@@ -878,6 +887,24 @@ mod tests {
             }
             let nanos = TimeRenderer::new(TimeFormat::Nanoseconds).format(time);
             assert_eq!(parse_timestamp(&format!("{nanos}ns")).unwrap(), time);
+        }
+    }
+
+    #[test]
+    fn bare_integer_overflow_suggests_the_nanoseconds_suffix() {
+        let err = parse_timestamp("1709146829659264519").expect_err("seconds should overflow");
+        assert!(err.to_string().contains("append ns for nanoseconds"));
+        assert_eq!(
+            parse_timestamp("1709146829659264519ns").unwrap(),
+            1_709_146_829_659_264_519
+        );
+        for input in [
+            "18446744073709551616",
+            "18446744073709551616ns",
+            "0.0000000001",
+        ] {
+            let err = parse_timestamp(input).expect_err("invalid timestamp");
+            assert!(!err.to_string().contains("append ns"), "{input}");
         }
     }
 
