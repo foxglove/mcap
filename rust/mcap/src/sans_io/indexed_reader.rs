@@ -177,6 +177,10 @@ impl IndexedReader {
                 let Some(channel_ids) = &channel_ids else {
                     return true;
                 };
+                // No message can match an empty set of channels, with or without message indexes.
+                if channel_ids.is_empty() {
+                    return false;
+                }
                 // NOTE: if there are no message indexes, we can't reject this chunk because
                 // the file may not have message indexes included.
                 if chunk_index.message_index_offsets.is_empty() {
@@ -1289,6 +1293,12 @@ mod tests {
         let mcap = make_mcap_with(options, &[&[(0, 1), (0, 2)]]);
         let messages = read_mcap(IndexedReaderOptions::new().include_topics(["even"]), &mcap);
         assert_eq!(&messages, &[(0, 1), (0, 2)]);
+
+        // A filter that matches no channel cannot match any message, so no chunk is requested.
+        let summary = crate::Summary::read(&mcap).unwrap().unwrap();
+        let options = IndexedReaderOptions::new().include_topics(["missing"]);
+        let mut reader = IndexedReader::new_with_options(&summary, options).unwrap();
+        assert!(reader.next_event().is_none());
     }
 
     #[test]
