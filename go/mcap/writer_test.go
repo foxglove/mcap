@@ -892,62 +892,34 @@ func TestStatisticsMessageTimeRange(t *testing.T) {
 	}
 }
 
-func TestStatisticsTimeRangeOfCopiedChunks(t *testing.T) {
-	type copiedChunk struct {
-		start, end uint64
-		indexed    bool
-	}
-	cases := []struct {
-		name       string
-		chunks     []copiedChunk
-		logTimes   []uint64
-		start, end uint64
-	}{
-		{"earlier start second", []copiedChunk{{20, 30, false}, {7, 12, false}}, nil, 7, 30},
-		{"first chunk starts at zero", []copiedChunk{{0, 5, false}, {10, 20, false}}, nil, 0, 20},
-		{"0..0 chunk without message index entries", []copiedChunk{{7, 12, false}, {0, 0, false}}, nil, 7, 12},
-		{"0..0 chunk with message index entries", []copiedChunk{{7, 12, false}, {0, 0, true}}, nil, 0, 12},
-		{"message before the copied range", []copiedChunk{{7, 12, false}}, []uint64{3}, 3, 12},
-		{"copied range starts at zero, then a message", []copiedChunk{{0, 5, false}}, []uint64{10}, 0, 10},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			buf := &bytes.Buffer{}
-			w, err := NewWriter(buf, &WriterOptions{Chunked: true, OverrideLibrary: true})
-			require.NoError(t, err)
-			require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
-			// The schema and channel records go out in a chunk of their own when the writer
-			// closes. That chunk has no messages and must not change the range.
-			require.NoError(t, w.WriteSchema(&Schema{ID: 1, Name: "s", Encoding: "jsonschema", Data: []byte("{}")}))
-			require.NoError(t, w.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/a", MessageEncoding: "json"}))
-			for _, chunk := range c.chunks {
-				var indexes []*MessageIndex
-				if chunk.indexed {
-					index := &MessageIndex{ChannelID: 1}
-					index.Add(chunk.start, 0)
-					indexes = append(indexes, index)
-				}
-				// The writer does not read the chunk's records, so any bytes will do.
-				require.NoError(t, w.WriteChunkWithIndexes(&Chunk{
-					MessageStartTime: chunk.start,
-					MessageEndTime:   chunk.end,
-					UncompressedSize: 1,
-					Records:          []byte{0},
-				}, indexes))
-			}
-			for _, logTime := range c.logTimes {
-				require.NoError(t, w.WriteMessage(&Message{
-					ChannelID: 1, LogTime: logTime, PublishTime: logTime, Data: []byte("x"),
-				}))
-			}
-			require.NoError(t, w.Close())
+func TestStatisticsTimeRangeWithCopiedChunk(t *testing.T) {
+	buf := &bytes.Buffer{}
+	w, err := NewWriter(buf, &WriterOptions{Chunked: true, OverrideLibrary: true})
+	require.NoError(t, err)
+	require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+	require.NoError(t, w.WriteChannel(&Channel{ID: 1, Topic: "/a", MessageEncoding: "json"}))
+	// The writer does not read the chunk's records, so any bytes will do.
+	require.NoError(t, w.WriteChunkWithIndexes(&Chunk{
+		MessageStartTime: 7,
+		MessageEndTime:   12,
+		UncompressedSize: 1,
+		Records:          []byte{0},
+	}, nil))
+	assert.Equal(t, uint32(1), w.Statistics.ChunkCount)
+	assert.Equal(t, uint64(0), w.Statistics.MessageStartTime)
+	assert.Equal(t, uint64(0), w.Statistics.MessageEndTime)
 
-			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
-			require.NoError(t, err)
-			info, err := reader.Info()
-			require.NoError(t, err)
-			assert.Equal(t, c.start, info.Statistics.MessageStartTime)
-			assert.Equal(t, c.end, info.Statistics.MessageEndTime)
-		})
-	}
+	// The caller sets the message statistics of the copied chunk, and later messages extend them.
+	w.Statistics.MessageCount = 2
+	w.Statistics.MessageStartTime = 7
+	w.Statistics.MessageEndTime = 12
+	require.NoError(t, w.WriteMessage(&Message{ChannelID: 1, LogTime: 3, PublishTime: 3, Data: []byte("x")}))
+	require.NoError(t, w.Close())
+
+	reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	info, err := reader.Info()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(3), info.Statistics.MessageStartTime)
+	assert.Equal(t, uint64(12), info.Statistics.MessageEndTime)
 }

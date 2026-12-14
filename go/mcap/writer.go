@@ -40,10 +40,6 @@ type Writer struct {
 	currentChunkEndTime      uint64
 	currentChunkMessageCount uint64
 
-	// hasMessageTimeRange is set once the statistics' message time range holds a range, from a written message
-	// or a copied chunk. A start time of zero is a valid time, so the time itself cannot say whether it is set.
-	hasMessageTimeRange bool
-
 	opts *WriterOptions
 
 	closed bool
@@ -240,7 +236,12 @@ func (w *Writer) WriteMessage(m *Message) error {
 			return err
 		}
 	}
-	w.extendMessageTimeRange(m.LogTime, m.LogTime)
+	if m.LogTime > w.Statistics.MessageEndTime {
+		w.Statistics.MessageEndTime = m.LogTime
+	}
+	if m.LogTime < w.Statistics.MessageStartTime || w.Statistics.MessageCount <= 1 {
+		w.Statistics.MessageStartTime = m.LogTime
+	}
 	return nil
 }
 
@@ -441,38 +442,14 @@ func (w *Writer) WriteDataEnd(e *DataEnd) error {
 }
 
 // WriteChunkWithIndexes writes a chunk record with the associated message indexes to the output.
-// The chunk's message time range is folded into the statistics, so chunks copied from another
-// file without decompressing them keep their range. A chunk without messages has a range of 0..0
-// in its header, so a chunk with that range and no entries in its message indexes is not counted
-// in the time range.
+// It counts the chunk in the statistics. The statistics' message counts and time range are
+// maintained by WriteMessage, so a caller that passes in a chunk built elsewhere must set them
+// on Statistics itself.
 func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex) error {
 	if c.UncompressedSize == 0 {
 		return nil
 	}
-	if err := w.writeChunkWithIndexes(c, messageIndexes); err != nil {
-		return err
-	}
-	if c.MessageStartTime == 0 && c.MessageEndTime == 0 && !hasMessageIndexEntries(messageIndexes) {
-		return nil
-	}
-	w.extendMessageTimeRange(c.MessageStartTime, c.MessageEndTime)
-	return nil
-}
 
-// extendMessageTimeRange widens the statistics' message time range to include [start, end].
-func (w *Writer) extendMessageTimeRange(start, end uint64) {
-	if !w.hasMessageTimeRange || start < w.Statistics.MessageStartTime {
-		w.Statistics.MessageStartTime = start
-	}
-	if !w.hasMessageTimeRange || end > w.Statistics.MessageEndTime {
-		w.Statistics.MessageEndTime = end
-	}
-	w.hasMessageTimeRange = true
-}
-
-// writeChunkWithIndexes writes the chunk and its indexes and counts the chunk in the statistics.
-// It leaves the statistics time range alone.
-func (w *Writer) writeChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex) error {
 	compressedlen := len(c.Records)
 	uncompressedlen := c.UncompressedSize
 
@@ -541,15 +518,6 @@ func (w *Writer) writeChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex)
 	return nil
 }
 
-func hasMessageIndexEntries(messageIndexes []*MessageIndex) bool {
-	for _, messageIndex := range messageIndexes {
-		if !messageIndex.IsEmpty() {
-			return true
-		}
-	}
-	return false
-}
-
 func (w *Writer) flushActiveChunk() error {
 	if w.compressedWriter.Size() == 0 {
 		return nil
@@ -591,7 +559,7 @@ func (w *Writer) flushActiveChunk() error {
 		}
 	}
 
-	err = w.writeChunkWithIndexes(&chunk, messageIndexes)
+	err = w.WriteChunkWithIndexes(&chunk, messageIndexes)
 	if err != nil {
 		return err
 	}
