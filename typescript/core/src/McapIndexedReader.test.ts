@@ -343,7 +343,7 @@ describe("McapIndexedReader", () => {
           ...record(Opcode.CHUNK, [
             ...uint64LE(0n), // start time
             ...uint64LE(0n), // end time
-            ...uint64LE(0n), // decompressed size
+            ...uint64LE(BigInt(chunkContents.length)), // decompressed size
             ...uint32LE(crc32(new Uint8Array(chunkContents))), // decompressed crc32
             ...string(""), // compression
             ...uint64LE(BigInt(chunkContents.length)),
@@ -1646,4 +1646,80 @@ describe("McapIndexedReader", () => {
     expect(receivedOptions.length).toBeGreaterThan(0);
     expect(receivedOptions.every((options) => options === readAttachmentsOptions)).toBe(true);
   });
+
+  it.each([false, true])(
+    "rejects chunk with mismatched uncompressedSize (compressed: %s)",
+    async (compressed) => {
+      const channelRecord = record(Opcode.CHANNEL, [
+        ...uint16LE(42), // channel id
+        ...uint16LE(0), // schema id
+        ...string("myTopic"), // topic
+        ...string("plain/text"), // message encoding
+        ...keyValues(string, string, []), // user data
+      ]);
+      const messageRecord = record(Opcode.MESSAGE, [
+        ...uint16LE(42), // channel id
+        ...uint32LE(1), // sequence
+        ...uint64LE(10n), // log time
+        ...uint64LE(10n), // publish time
+        1,
+        2,
+        3,
+      ]);
+      const payload = compressed ? new TextEncoder().encode("compressed") : messageRecord;
+      const compression = compressed ? "xyz" : "";
+
+      const data: number[] = [
+        ...MCAP_MAGIC,
+        ...record(Opcode.HEADER, [...string(""), ...string("")]),
+      ];
+      const chunkStartOffset = BigInt(data.length);
+      data.push(
+        ...record(Opcode.CHUNK, [
+          ...uint64LE(10n), // start time
+          ...uint64LE(10n), // end time
+          ...uint64LE(BigInt(messageRecord.byteLength + 16)), // mismatched uncompressed size
+          ...uint32LE(0), // decompressed crc32
+          ...string(compression), // compression
+          ...uint64LE(BigInt(payload.byteLength)),
+          ...payload,
+        ]),
+      );
+      const chunkLength = BigInt(data.length) - chunkStartOffset;
+      const messageIndexOffset = BigInt(data.length);
+      data.push(
+        ...record(Opcode.MESSAGE_INDEX, [
+          ...uint16LE(42), // channel id
+          ...keyValues(uint64LE, uint64LE, [[10n, 0n]]),
+        ]),
+      );
+      const messageIndexLength = BigInt(data.length) - messageIndexOffset;
+      data.push(...record(Opcode.DATA_END, [...uint32LE(0)]));
+      const summaryStart = BigInt(data.length);
+      data.push(
+        ...channelRecord,
+        ...record(Opcode.CHUNK_INDEX, [
+          ...uint64LE(10n), // start time
+          ...uint64LE(10n), // end time
+          ...uint64LE(chunkStartOffset),
+          ...uint64LE(chunkLength),
+          ...keyValues(uint16LE, uint64LE, [[42, messageIndexOffset]]),
+          ...uint64LE(messageIndexLength),
+          ...string(compression),
+          ...uint64LE(BigInt(payload.byteLength)),
+          ...uint64LE(BigInt(messageRecord.byteLength)),
+        ]),
+        ...record(Opcode.FOOTER, [...uint64LE(summaryStart), ...uint64LE(0n), ...uint32LE(0)]),
+        ...MCAP_MAGIC,
+      );
+
+      const reader = await McapIndexedReader.Initialize({
+        readable: makeReadable(new Uint8Array(data)),
+        decompressHandlers: compressed ? { xyz: () => messageRecord } : undefined,
+      });
+      await expect(collect(reader.readMessages())).rejects.toThrow(
+        /Incorrect chunk uncompressed size/,
+      );
+    },
+  );
 });
