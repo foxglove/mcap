@@ -4,7 +4,7 @@ import json
 import os
 import struct
 import zlib
-from io import BytesIO, UnsupportedOperation
+from io import BytesIO
 from tempfile import TemporaryFile
 from typing import List, cast
 
@@ -13,7 +13,7 @@ import pytest
 
 from mcap.opcode import Opcode
 from mcap.reader import make_reader
-from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Message, Statistics
+from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
 from mcap.stream_reader import StreamReader
 from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
 
@@ -117,39 +117,27 @@ def test_pipe_output_matches_seekable_output(use_chunking: bool):
         assert source.read() == expected.getvalue()
 
 
-def test_partial_writes_on_forward_only_output():
-    class ShortWriter(BytesIO):
-        def seekable(self):
-            return False
-
-        def tell(self):
-            raise AssertionError("The writer should track its own position")
+def test_output_without_tell():
+    class Sink:
+        def __init__(self):
+            self.data = bytearray()
 
         def write(self, data):
-            return super().write(memoryview(data).cast("B")[:3])
+            self.data += data
 
-    payload = array.array("I", [1000, 42])
-    sink = ShortWriter()
-    writer = Writer(sink, use_chunking=False, enable_data_crcs=True)
-    writer.start()
-    channel = writer.register_channel("/depth", "raw", 0)
-    writer.add_message(channel, 1, cast(bytes, payload), 1)
-    writer.finish()
-    records = StreamReader(BytesIO(sink.getvalue()), validate_crcs=True).records
-    assert [r.data for r in records if isinstance(r, Message)] == [bytes(payload)]
+    def record(output):
+        writer = Writer(output)
+        writer.start()
+        channel = writer.register_channel("/scan", "raw", 0)
+        writer.add_message(channel, 1, b"data", 1)
+        writer.add_attachment(2, 3, "calibration", "text/plain", b"data")
+        writer.finish()
 
-
-@pytest.mark.parametrize("result", [0, None])
-def test_forward_only_output_must_make_progress(result):
-    class StalledWriter(BytesIO):
-        def tell(self):
-            raise UnsupportedOperation("tell")
-
-        def write(self, data):
-            return result
-
-    with pytest.raises(BlockingIOError):
-        Writer(StalledWriter()).start()
+    expected = BytesIO()
+    record(expected)
+    sink = Sink()
+    record(sink)
+    assert bytes(sink.data) == expected.getvalue()
 
 
 @pytest.mark.parametrize(

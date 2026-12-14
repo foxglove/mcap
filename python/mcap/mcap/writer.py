@@ -463,18 +463,9 @@ class Writer:
         self.__write_data(self.__record_builder.end())
 
     def __write(self, data: Union[bytes, bytearray]):
-        # Short writes and offsets are measured in bytes, even for multi-byte elements.
-        remaining = (
-            data if isinstance(data, (bytes, bytearray)) else memoryview(data).cast("B")
-        )
-        while remaining:
-            written = self.__stream.write(remaining)
-            if written is None or written <= 0:
-                raise BlockingIOError("MCAP output requires a blocking stream")
-            self.__offset += written
-            if written == len(remaining):
-                return
-            remaining = memoryview(remaining)[written:]
+        self.__stream.write(data)
+        # Byte count, not len(): unchunked message data can be a numpy array or array.array.
+        self.__offset += memoryview(data).nbytes  # cspell:disable-line
 
     def __write_data(self, data: Union[bytes, bytearray]):
         """Writes to the data section, keeping its CRC up to date."""
