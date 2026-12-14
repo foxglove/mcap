@@ -53,12 +53,14 @@ function makeReadable(data: Uint8Array) {
 function writeChunkWithMessageIndexes(
   builder: McapRecordBuilder,
   chunk: ChunkBuilder,
+  /** Size declared in the Chunk record; the returned ChunkIndex always carries the actual size. */
+  uncompressedSize = BigInt(chunk.buffer.length),
 ): TypedMcapRecords["ChunkIndex"] {
   const chunkStartOffset = BigInt(builder.length);
   const chunkLength = builder.writeChunk({
     messageStartTime: chunk.messageStartTime,
     messageEndTime: chunk.messageEndTime,
-    uncompressedSize: BigInt(chunk.buffer.length),
+    uncompressedSize,
     uncompressedCrc: 0,
     compression: "",
     records: chunk.buffer,
@@ -343,7 +345,7 @@ describe("McapIndexedReader", () => {
           ...record(Opcode.CHUNK, [
             ...uint64LE(0n), // start time
             ...uint64LE(0n), // end time
-            ...uint64LE(0n), // decompressed size
+            ...uint64LE(BigInt(chunkContents.length)), // decompressed size
             ...uint32LE(crc32(new Uint8Array(chunkContents))), // decompressed crc32
             ...string(""), // compression
             ...uint64LE(BigInt(chunkContents.length)),
@@ -1645,5 +1647,42 @@ describe("McapIndexedReader", () => {
     ).resolves.toEqual([{ ...attachment, type: "Attachment" }]);
     expect(receivedOptions.length).toBeGreaterThan(0);
     expect(receivedOptions.every((options) => options === readAttachmentsOptions)).toBe(true);
+  });
+
+  it("rejects chunk with mismatched uncompressedSize", async () => {
+    const chunk = new ChunkBuilder({ useMessageIndex: true });
+    chunk.addChannel({
+      id: 1,
+      schemaId: 0,
+      topic: "a",
+      messageEncoding: "utf12",
+      metadata: new Map(),
+    });
+    chunk.addMessage({
+      channelId: 1,
+      sequence: 1,
+      logTime: 1n,
+      publishTime: 0n,
+      data: new Uint8Array(),
+    });
+
+    const builder = new McapRecordBuilder();
+    builder.writeMagic();
+    builder.writeHeader({ profile: "", library: "" });
+    const chunkIndex = writeChunkWithMessageIndexes(
+      builder,
+      chunk,
+      BigInt(chunk.buffer.length) + 16n,
+    );
+    builder.writeDataEnd({ dataSectionCrc: 0 });
+    const summaryStart = BigInt(builder.length);
+    builder.writeChunkIndex(chunkIndex);
+    builder.writeFooter({ summaryStart, summaryOffsetStart: 0n, summaryCrc: 0 });
+    builder.writeMagic();
+
+    const reader = await McapIndexedReader.Initialize({ readable: makeReadable(builder.buffer) });
+    await expect(collect(reader.readMessages())).rejects.toThrow(
+      /Incorrect chunk uncompressed size/,
+    );
   });
 });

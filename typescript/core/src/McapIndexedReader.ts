@@ -639,6 +639,11 @@ export class McapIndexedReader<TReadOptions = unknown> {
       }
       buffer = decompress(buffer, chunk.uncompressedSize);
     }
+    if (BigInt(buffer.byteLength) !== chunk.uncompressedSize) {
+      throw this.#errorWithLibrary(
+        `Incorrect chunk uncompressed size ${buffer.byteLength} (expected ${chunk.uncompressedSize})`,
+      );
+    }
     if (chunk.uncompressedCrc !== 0 && options?.validateCrcs !== false) {
       const chunkCrc = crc32(buffer);
       if (chunkCrc !== chunk.uncompressedCrc) {
