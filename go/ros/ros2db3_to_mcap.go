@@ -297,6 +297,7 @@ func DB3ToMCAP(w io.Writer,
 		return err
 	}
 	// for each topic, write a schema and channel info to the output.
+	channelIDs := make(map[uint16]bool, len(topics))
 	for i, t := range topics {
 		schemaID := uint16(i + 1)
 		schema, ok := schemas[t.typ]
@@ -326,6 +327,7 @@ func DB3ToMCAP(w io.Writer,
 		if err != nil {
 			return fmt.Errorf("failed to write channel info: %w", err)
 		}
+		channelIDs[t.id] = true
 	}
 	seq := make(map[uint16]uint32)
 	err = transformMessages(db, func(rows *sql.Rows) error {
@@ -339,6 +341,11 @@ func DB3ToMCAP(w io.Writer,
 		)
 		if err != nil {
 			return err
+		}
+		// getTopics skips topics that are not message topics, such as action
+		// topics, so their messages have no channel to be written to.
+		if !channelIDs[topicID] {
+			return nil
 		}
 		err = writer.WriteMessage(&mcap.Message{
 			ChannelID:   topicID,
