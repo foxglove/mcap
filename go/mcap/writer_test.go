@@ -846,3 +846,80 @@ func BenchmarkManyWriterAllocs(b *testing.B) {
 		})
 	}
 }
+
+func TestStatisticsMessageTimeRange(t *testing.T) {
+	cases := []struct {
+		name         string
+		chunked      bool
+		chunkSize    int64
+		logTimes     []uint64
+		trailingChan bool
+		start, end   uint64
+	}{
+		{"unchunked", false, 0, []uint64{5, 10}, false, 5, 10},
+		{"time zero then later chunk", true, 1, []uint64{0, 10, 20}, false, 0, 20},
+		{"out of order across chunks", true, 1, []uint64{10, 20, 5}, false, 5, 20},
+		{"channel after last chunk", true, 1, []uint64{5, 10}, true, 5, 10},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			w, err := NewWriter(buf, &WriterOptions{
+				Chunked:         c.chunked,
+				ChunkSize:       c.chunkSize,
+				OverrideLibrary: true,
+			})
+			require.NoError(t, err)
+			require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+			require.NoError(t, w.WriteChannel(&Channel{ID: 1, Topic: "/a", MessageEncoding: "json"}))
+			for i, lt := range c.logTimes {
+				require.NoError(t, w.WriteMessage(&Message{
+					ChannelID: 1, Sequence: uint32(i), LogTime: lt, PublishTime: lt, Data: []byte("x"),
+				}))
+			}
+			if c.trailingChan {
+				require.NoError(t, w.WriteChannel(&Channel{ID: 2, Topic: "/b", MessageEncoding: "json"}))
+			}
+			require.NoError(t, w.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			info, err := reader.Info()
+			require.NoError(t, err)
+			assert.Equal(t, c.start, info.Statistics.MessageStartTime)
+			assert.Equal(t, c.end, info.Statistics.MessageEndTime)
+		})
+	}
+}
+
+func TestStatisticsTimeRangeWithCopiedChunk(t *testing.T) {
+	buf := &bytes.Buffer{}
+	w, err := NewWriter(buf, &WriterOptions{Chunked: true, OverrideLibrary: true})
+	require.NoError(t, err)
+	require.NoError(t, w.WriteHeader(&Header{Profile: "p", Library: libraryString}))
+	require.NoError(t, w.WriteChannel(&Channel{ID: 1, Topic: "/a", MessageEncoding: "json"}))
+	// The writer does not read the chunk's records, so any bytes will do.
+	require.NoError(t, w.WriteChunkWithIndexes(&Chunk{
+		MessageStartTime: 7,
+		MessageEndTime:   12,
+		UncompressedSize: 1,
+		Records:          []byte{0},
+	}, nil))
+	assert.Equal(t, uint32(1), w.Statistics.ChunkCount)
+	assert.Equal(t, uint64(0), w.Statistics.MessageStartTime)
+	assert.Equal(t, uint64(0), w.Statistics.MessageEndTime)
+
+	// The caller sets the message statistics of the copied chunk, and later messages extend them.
+	w.Statistics.MessageCount = 2
+	w.Statistics.MessageStartTime = 7
+	w.Statistics.MessageEndTime = 12
+	require.NoError(t, w.WriteMessage(&Message{ChannelID: 1, LogTime: 3, PublishTime: 3, Data: []byte("x")}))
+	require.NoError(t, w.Close())
+
+	reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	info, err := reader.Info()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(3), info.Statistics.MessageStartTime)
+	assert.Equal(t, uint64(12), info.Statistics.MessageEndTime)
+}
