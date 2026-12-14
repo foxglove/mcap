@@ -152,17 +152,16 @@ impl IndexedReader {
         if bounds.is_crossed() {
             return Err(McapError::EndBeforeStart);
         }
-        let channel_ids = if let Some(include_topics) = options.include_topics {
-            let mut set = BTreeSet::new();
-            for (id, channel) in summary.channels.iter() {
-                if include_topics.contains(&channel.topic) {
-                    set.insert(*id);
-                }
-            }
-            set
-        } else {
-            BTreeSet::new()
-        };
+        // `None` means no topic filter. `Some` with an empty set is a filter that matches no
+        // channel in this file, so it yields nothing.
+        let channel_ids = options.include_topics.map(|include_topics| {
+            summary
+                .channels
+                .iter()
+                .filter(|(_, channel)| include_topics.contains(&channel.topic))
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<u16>>()
+        });
 
         // filter out chunks that we won't use
         let mut chunk_indexes: Vec<crate::records::ChunkIndex> = summary
@@ -175,8 +174,12 @@ impl IndexedReader {
                 ) {
                     return false;
                 }
-                if channel_ids.is_empty() {
+                let Some(channel_ids) = &channel_ids else {
                     return true;
+                };
+                // No message can match an empty set of channels, with or without message indexes.
+                if channel_ids.is_empty() {
+                    return false;
                 }
                 // NOTE: if there are no message indexes, we can't reject this chunk because
                 // the file may not have message indexes included.
@@ -438,8 +441,8 @@ impl IndexedReader {
 struct Filter {
     // log time bounds, with the deprecated fields already folded in
     bounds: LogTimeBounds,
-    // If non-empty, only channels with these IDs will be yielded
-    channel_ids: BTreeSet<u16>,
+    // If Some, only channels with these IDs will be yielded
+    channel_ids: Option<BTreeSet<u16>>,
 }
 
 /// A lower bound on message log times.
@@ -727,7 +730,11 @@ fn index_messages(
             offset = next_offset;
             continue;
         }
-        if !filter.channel_ids.is_empty() && !filter.channel_ids.contains(&msg.channel_id) {
+        if filter
+            .channel_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&msg.channel_id))
+        {
             offset = next_offset;
             continue;
         }
@@ -1265,6 +1272,20 @@ mod tests {
     }
 
     #[test]
+    fn test_channel_filter_with_no_matching_topics() {
+        // A topic filter that matches no channel in the file must yield no messages, rather than
+        // being treated as "no filter".
+        let mcap = make_mcap(None, &[&[(0, 1), (1, 2)], &[(2, 3), (1, 4)]]);
+        for options in [
+            IndexedReaderOptions::new().include_topics(["missing"]),
+            IndexedReaderOptions::new().include_topics(Vec::<String>::new()),
+        ] {
+            assert_eq!(read_mcap(options.clone(), &mcap), &[]);
+            assert_eq!(read_mcap_noseek(options, &mcap), &[]);
+        }
+    }
+
+    #[test]
     fn test_channel_filter_without_message_indexes() {
         // Without message indexes the chunk index cannot say which channels a chunk holds, so a
         // topic query must still read the chunk.
@@ -1272,6 +1293,12 @@ mod tests {
         let mcap = make_mcap_with(options, &[&[(0, 1), (0, 2)]]);
         let messages = read_mcap(IndexedReaderOptions::new().include_topics(["even"]), &mcap);
         assert_eq!(&messages, &[(0, 1), (0, 2)]);
+
+        // A filter that matches no channel cannot match any message, so no chunk is requested.
+        let summary = crate::Summary::read(&mcap).unwrap().unwrap();
+        let options = IndexedReaderOptions::new().include_topics(["missing"]);
+        let mut reader = IndexedReader::new_with_options(&summary, options).unwrap();
+        assert!(reader.next_event().is_none());
     }
 
     #[test]
