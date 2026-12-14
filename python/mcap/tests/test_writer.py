@@ -1,6 +1,7 @@
 import array
 import contextlib
 import json
+import os
 import struct
 import zlib
 from io import BytesIO
@@ -90,6 +91,53 @@ def test_default_library_identifier():
 
     assert header.library == LIBRARY_IDENTIFIER
     assert header.library.startswith("mcap-python/")
+
+
+@pytest.mark.parametrize("use_chunking", [True, False])
+def test_pipe_output_matches_seekable_output(use_chunking: bool):
+    def record(output):
+        writer = Writer(output, use_chunking=use_chunking, enable_data_crcs=True)
+        writer.start()
+        schema = writer.register_schema("scan", "custom", b"definition")
+        channel = writer.register_channel("/scan", "raw", schema)
+        writer.add_message(channel, 2, b"first", 1)
+        writer.flush()
+        writer.add_metadata("sensor", {"frame": "laser"})
+        writer.add_attachment(3, 4, "calibration", "text/plain", b"data")
+        writer.add_message(channel, 5, b"second", 4)
+        writer.finish()
+
+    expected = BytesIO()
+    record(expected)
+    rx, tx = os.pipe()
+    with os.fdopen(rx, "rb") as source:
+        with os.fdopen(tx, "wb", buffering=0) as sink:
+            record(sink)
+            assert not sink.closed
+        assert source.read() == expected.getvalue()
+
+
+def test_output_without_tell():
+    class Sink:
+        def __init__(self):
+            self.data = bytearray()
+
+        def write(self, data):
+            self.data += data
+
+    def record(output):
+        writer = Writer(output)
+        writer.start()
+        channel = writer.register_channel("/scan", "raw", 0)
+        writer.add_message(channel, 1, b"data", 1)
+        writer.add_attachment(2, 3, "calibration", "text/plain", b"data")
+        writer.finish()
+
+    expected = BytesIO()
+    record(expected)
+    sink = Sink()
+    record(sink)
+    assert bytes(sink.data) == expected.getvalue()
 
 
 @pytest.mark.parametrize(
