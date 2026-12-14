@@ -17,6 +17,7 @@ from .data_stream import ReadDataStream
 from .exceptions import (
     EndOfFile,
     InvalidMagic,
+    McapError,
     RecordLengthLimitExceeded,
     UnsupportedCompressionError,
 )
@@ -119,8 +120,16 @@ def _get_chunk_data(chunk: Chunk, validate_crc: bool = False) -> bytes:
         if lz4 is None:
             raise UnsupportedCompressionError("lz4")
         data: bytes = lz4.decompress(chunk.data)  # type: ignore
-    else:
+    elif chunk.compression == "":
         data = chunk.data
+    else:
+        raise UnsupportedCompressionError(chunk.compression)
+
+    if len(data) != chunk.uncompressed_size:
+        raise McapError(
+            f"chunk uncompressed size mismatch: expected {chunk.uncompressed_size}, "
+            f"got {len(data)}"
+        )
 
     if validate_crc and chunk.uncompressed_crc != 0:
         calculated_crc = zlib.crc32(data)
