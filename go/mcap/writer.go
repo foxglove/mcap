@@ -459,15 +459,6 @@ func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex)
 	return nil
 }
 
-func hasMessageIndexEntries(messageIndexes []*MessageIndex) bool {
-	for _, messageIndex := range messageIndexes {
-		if !messageIndex.IsEmpty() {
-			return true
-		}
-	}
-	return false
-}
-
 // extendMessageTimeRange widens the statistics' message time range to include [start, end].
 func (w *Writer) extendMessageTimeRange(start, end uint64) {
 	if !w.hasMessageTimeRange || start < w.Statistics.MessageStartTime {
@@ -548,6 +539,15 @@ func (w *Writer) writeChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex)
 	w.Statistics.ChunkCount++
 
 	return nil
+}
+
+func hasMessageIndexEntries(messageIndexes []*MessageIndex) bool {
+	for _, messageIndex := range messageIndexes {
+		if !messageIndex.IsEmpty() {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Writer) flushActiveChunk() error {
