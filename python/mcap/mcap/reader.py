@@ -28,6 +28,7 @@ from .records import (
     Channel,
     Chunk,
     ChunkIndex,
+    DataEnd,
     Footer,
     Header,
     McapRecord,
@@ -134,6 +135,7 @@ def _read_summary_from_stream_reader(stream_reader: StreamReader) -> Optional[Su
 
 def _chunks_matching_topics(
     summary: Summary,
+    find_channel: Callable[[int], Channel],
     topics: Optional[Iterable[str]],
     starting_at: Optional[float],
     ending_before: Optional[float],
@@ -141,6 +143,7 @@ def _chunks_matching_topics(
     """returns candidate ChunkIndex records that may include messages of the given topics.
 
     :param summary: the summary of this MCAP.
+    :param find_channel: returns the Channel record with a given id.
     :param topics: topics to match. If None, all chunk indices in the summary are returned.
     :param starting_at: if not None, messages from before this unix timestamp are not included.
     :param ending_before: if not None, messages at or after this unix timestamp are not included.
@@ -162,7 +165,7 @@ def _chunks_matching_topics(
             out.append(chunk_index)
             continue
         for channel_id in chunk_index.message_index_offsets.keys():
-            if summary.channels[channel_id].topic in topics:
+            if find_channel(channel_id).topic in topics:
                 out.append(chunk_index)
                 break
     return out
@@ -353,6 +356,11 @@ class SeekingReader(McapReader):
         self._validate_crcs = validate_crcs
         self._summary: Optional[Summary] = None
         self._record_size_limit = record_size_limit
+        # The summary section's schemas and channels, plus the data section's once
+        # _load_data_section_channels() has run.
+        self._schemas: Dict[int, Schema] = {}
+        self._channels: Dict[int, Channel] = {}
+        self._data_section_channels_loaded = False
 
     def iter_messages(
         self,
@@ -397,7 +405,7 @@ class SeekingReader(McapReader):
             return
 
         chunk_indexes = _chunks_matching_topics(
-            summary, topics, starting_at, ending_before
+            summary, self._find_channel, topics, starting_at, ending_before
         )
         if not log_time_order:
             if reverse:
@@ -456,8 +464,6 @@ class SeekingReader(McapReader):
         chunk = Chunk.read(ReadDataStream(self._stream))
         data = _get_chunk_data(chunk, validate_crc=self._validate_crcs)
         records = _parse_chunk_records(data)
-        channels = summary.channels
-        schemas = summary.schemas
         # Per channel: the (schema, channel) pair, or False when the topic is filtered out.
         resolved: Dict[int, Any] = {}
         chunk_offset = chunk_index.chunk_start_offset
@@ -467,6 +473,13 @@ class SeekingReader(McapReader):
         append = out.append
         for index, record in enumerate(records):
             if not isinstance(record, Message):
+                # Keep the chunk's own schemas and channels, so that a file whose summary
+                # does not repeat them only needs _load_data_section_channels() for a
+                # record in a chunk that has not been read.
+                if isinstance(record, Channel):
+                    self._channels.setdefault(record.id, record)
+                elif isinstance(record, Schema):
+                    self._schemas.setdefault(record.id, record)
                 continue
             log_time = record.log_time
             if starting_at is not None and log_time < starting_at:
@@ -476,14 +489,14 @@ class SeekingReader(McapReader):
             channel_id = record.channel_id
             pair = resolved.get(channel_id)
             if pair is None:
-                channel = channels[channel_id]
+                channel = self._find_channel(channel_id)
                 if topics is not None and channel.topic not in topics:
                     resolved[channel_id] = False
                     continue
                 if channel.schema_id == 0:
                     schema = None
                 else:
-                    schema = schemas[channel.schema_id]
+                    schema = self._find_schema(channel.schema_id)
                 pair = resolved[channel_id] = (schema, channel)
             elif pair is False:
                 continue
@@ -492,6 +505,42 @@ class SeekingReader(McapReader):
             else:
                 append((log_time, chunk_offset, index, (pair[0], pair[1], record)))
         return out, data
+
+    def _find_channel(self, channel_id: int) -> Channel:
+        channel = self._channels.get(channel_id)
+        if channel is None:
+            self._load_data_section_channels()
+            channel = self._channels.get(channel_id)
+            if channel is None:
+                raise McapError(f"no channel record found with id {channel_id}")
+        return channel
+
+    def _find_schema(self, schema_id: int) -> Schema:
+        schema = self._schemas.get(schema_id)
+        if schema is None:
+            self._load_data_section_channels()
+            schema = self._schemas.get(schema_id)
+            if schema is None:
+                raise McapError(f"no schema record found with id {schema_id}")
+        return schema
+
+    def _load_data_section_channels(self):
+        """Reads the schemas and channels in the data section, for a file whose summary
+        section does not repeat all of them. This reads every chunk, and happens at most
+        once."""
+        if self._data_section_channels_loaded:
+            return
+        self._data_section_channels_loaded = True
+        self._stream.seek(0, io.SEEK_SET)
+        for record in StreamReader(
+            self._stream, record_size_limit=self._record_size_limit
+        ).records:
+            if isinstance(record, Schema):
+                self._schemas.setdefault(record.id, record)
+            elif isinstance(record, Channel):
+                self._channels.setdefault(record.id, record)
+            elif isinstance(record, DataEnd):
+                break
 
     def get_header(self) -> Header:
         """Reads the Header record from the beginning of the MCAP file."""
@@ -533,6 +582,9 @@ class SeekingReader(McapReader):
                 self._stream, skip_magic=True, record_size_limit=self._record_size_limit
             )
         )
+        if self._summary is not None:
+            self._schemas.update(self._summary.schemas)
+            self._channels.update(self._summary.channels)
         return self._summary
 
     def _scan_data_section(self, opcode: Opcode) -> Iterator[McapRecord]:

@@ -240,6 +240,7 @@ private:
 #endif
 
 struct LinearMessageView;
+struct IndexedMessageReader;
 
 /**
  * @brief Options for reading messages out of an MCAP file.
@@ -650,6 +651,7 @@ public:
 private:
   using ChunkInterval = internal::Interval<ByteOffset, ChunkIndex>;
   friend LinearMessageView;
+  friend IndexedMessageReader;
 
   IReadable* input_ = nullptr;
   std::FILE* file_ = nullptr;
@@ -667,6 +669,9 @@ private:
   ByteOffset dataStart_ = 0;
   ByteOffset dataEnd_ = EndOffset;
   bool parsedSummary_ = false;
+  // Set once `schemas_` and `channels_` are known to hold the schema and channel of every
+  // message in the file.
+  bool hasAllChannels_ = false;
 
   void reset_();
   // The span of the indexed chunks overlapping `options`' time range, or the whole data
@@ -674,6 +679,14 @@ private:
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
   Status readSummarySection_(IReadable& reader);
   Status readSummaryFromScan_(IReadable& reader);
+  bool hasChannelAndSchema_(ChannelId channelId) const;
+  // Whether the summary section leaves out the Channel or Schema record of a message.
+  bool summaryLacksChannels_() const;
+  // Reads the schemas and channels in the data section, for a file whose summary section does
+  // not repeat all of them. This reads every chunk.
+  Status readDataSectionChannels_();
+  // Adds the Schema and Channel records in a chunk's decompressed records.
+  Status addChunkChannels_(const std::byte* data, uint64_t size);
 };
 
 /**
@@ -850,6 +863,9 @@ private:
 #endif
   ReadMessageOptions options_;
   std::unordered_set<ChannelId> selectedChannels_;
+  // Set when the summary section leaves out channels and there is no topic filter, so every
+  // channel is selected and the channels are found as chunks are read.
+  bool selectAllChannels_ = false;
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;

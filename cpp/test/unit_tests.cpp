@@ -1617,6 +1617,64 @@ TEST_CASE("time range bounds with duplicate log times", "[reader]") {
 }
 
 #ifndef MCAP_COMPRESSION_NO_LZ4
+TEST_CASE("summary without repeated schemas and channels", "[reader]") {
+  Buffer buffer;
+
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.noRepeatedSchemas = true;
+  opts.noRepeatedChannels = true;
+  // One chunk per message, so the later chunks hold no schema or channel.
+  opts.chunkSize = 1;
+  writer.open(buffer, opts);
+  mcap::Schema schema("schema", "schemaEncoding", "ab");
+  writer.addSchema(schema);
+  mcap::Channel channelA("a", "messageEncoding", schema.id);
+  writer.addChannel(channelA);
+  mcap::Channel channelB("b", "messageEncoding", schema.id);
+  writer.addChannel(channelB);
+  for (uint64_t t = 0; t < 4; t++) {
+    WriteMsg(writer, t % 2 == 0 ? channelA.id : channelB.id, 0, t, t, std::vector<std::byte>(8));
+  }
+  writer.close();
+
+  using ReadOrder = mcap::ReadMessageOptions::ReadOrder;
+  auto logTimes = [&](ReadOrder readOrder, mcap::Timestamp startingAt, bool onlyB) {
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    REQUIRE(reader.chunkIndexes().size() == 4);
+    REQUIRE(reader.channels().empty());
+    REQUIRE(reader.schemas().empty());
+    const auto onProblem = [](const mcap::Status& status) {
+      FAIL("Status " + std::to_string((int)status.code) + ": " + status.message);
+    };
+    mcap::ReadMessageOptions options;
+    options.readOrder = readOrder;
+    options.startingAt(startingAt);
+    if (onlyB) {
+      options.topicFilter = [](std::string_view topic) {
+        return topic == "b";
+      };
+    }
+    std::vector<mcap::Timestamp> times;
+    for (const auto& msgView : reader.readMessages(onProblem, options)) {
+      REQUIRE(msgView.channel->topic == (msgView.message.logTime % 2 == 0 ? "a" : "b"));
+      REQUIRE(msgView.schema->name == "schema");
+      times.push_back(msgView.message.logTime);
+    }
+    return times;
+  };
+
+  using Times = std::vector<mcap::Timestamp>;
+  REQUIRE(logTimes(ReadOrder::LogTimeOrder, 0, false) == Times{0, 1, 2, 3});
+  REQUIRE(logTimes(ReadOrder::LogTimeOrder, 2, false) == Times{2, 3});
+  REQUIRE(logTimes(ReadOrder::LogTimeOrder, 2, true) == Times{3});
+  REQUIRE(logTimes(ReadOrder::ReverseLogTimeOrder, 0, false) == Times{3, 2, 1, 0});
+  REQUIRE(logTimes(ReadOrder::FileOrder, 2, false) == Times{2, 3});
+  REQUIRE(logTimes(ReadOrder::FileOrder, 2, true) == Times{3});
+}
+
 TEST_CASE("LZ4 compression", "[reader][writer]") {
   SECTION("Roundtrip") {
     Buffer buffer;

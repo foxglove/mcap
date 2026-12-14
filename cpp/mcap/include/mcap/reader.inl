@@ -392,6 +392,7 @@ void McapReader::reset_() {
   dataStart_ = 0;
   dataEnd_ = EndOffset;
   parsedSummary_ = false;
+  hasAllChannels_ = false;
 }
 
 Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& onProblem) {
@@ -583,8 +584,80 @@ Status McapReader::readSummaryFromScan_(IReadable& reader) {
   statistics.metadataCount = (uint32_t)(metadataIndexes_.size());
   statistics.chunkCount = (uint32_t)(chunkIndexes_.size());
   statistics_ = std::move(statistics);
+  hasAllChannels_ = true;
 
   return StatusCode::Success;
+}
+
+bool McapReader::hasChannelAndSchema_(ChannelId channelId) const {
+  const auto channel = channels_.find(channelId);
+  if (channel == channels_.end()) {
+    return false;
+  }
+  const SchemaId schemaId = channel->second->schemaId;
+  return schemaId == 0 || schemas_.find(schemaId) != schemas_.end();
+}
+
+bool McapReader::summaryLacksChannels_() const {
+  if (statistics_ && (statistics_->channelCount > channels_.size() ||
+                      statistics_->schemaCount > schemas_.size())) {
+    return true;
+  }
+  for (const auto& chunkIndex : chunkIndexes_) {
+    for (const auto& [channelId, offset] : chunkIndex.messageIndexOffsets) {
+      (void)offset;
+      if (!hasChannelAndSchema_(channelId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+Status McapReader::readDataSectionChannels_() {
+  bool done = false;
+  TypedRecordReader typedReader{*input_, dataStart_, dataEnd_};
+  typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
+    schemas_.try_emplace(schemaPtr->id, schemaPtr);
+  };
+  typedReader.onChannel = [&](ChannelPtr channelPtr, ByteOffset, std::optional<ByteOffset>) {
+    channels_.try_emplace(channelPtr->id, channelPtr);
+  };
+  typedReader.onDataEnd = [&](const DataEnd&, ByteOffset) {
+    done = true;
+  };
+  while (!done && typedReader.next()) {
+    if (!typedReader.status().ok()) {
+      return typedReader.status();
+    }
+  }
+  if (!typedReader.status().ok()) {
+    return typedReader.status();
+  }
+  hasAllChannels_ = true;
+  return StatusCode::Success;
+}
+
+Status McapReader::addChunkChannels_(const std::byte* data, uint64_t size) {
+  BufferReader buffer;
+  buffer.reset(data, size, size);
+  RecordReader records{buffer, 0, size};
+  for (auto record = records.next(); record != std::nullopt; record = records.next()) {
+    if (record->opcode == OpCode::Schema) {
+      auto schemaPtr = std::make_shared<Schema>();
+      if (auto status = ParseSchema(*record, schemaPtr.get()); !status.ok()) {
+        return status;
+      }
+      schemas_.try_emplace(schemaPtr->id, schemaPtr);
+    } else if (record->opcode == OpCode::Channel) {
+      auto channelPtr = std::make_shared<Channel>();
+      if (auto status = ParseChannel(*record, channelPtr.get()); !status.ok()) {
+        return status;
+      }
+      channels_.try_emplace(channelPtr->id, channelPtr);
+    }
+  }
+  return records.status();
 }
 
 bool ReadMessageOptions::lowerBoundIncludes_(Timestamp logTime) const {
@@ -1813,6 +1886,18 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   auto dataEnd = view.dataEnd_;
   auto readMessageOptions = view.readMessageOptions_;
   if (readMessageOptions.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
+    auto& mcapReader = view_.mcapReader_;
+    if (mcapReader.parsedSummary_ && !mcapReader.hasAllChannels_ &&
+        dataStart > mcapReader.dataStart_) {
+      // This read starts partway through the data section, after the Schema and Channel records
+      // that come before the first chunk it reads.
+      if (!mcapReader.summaryLacksChannels_()) {
+        mcapReader.hasAllChannels_ = true;
+      } else if (auto status = mcapReader.readDataSectionChannels_(); !status.ok()) {
+        view_.reportProblem(status);
+        return;
+      }
+    }
     recordReader_.emplace(*(view_.mcapReader_.dataSource()), dataStart, dataEnd);
 
     recordReader_->onSchema = [this](const SchemaPtr schema, ByteOffset,
@@ -2022,6 +2107,19 @@ IndexedMessageReader::IndexedMessageReader(
                      "cannot read MCAP in time order with no message indexes");
     return;
   }
+  if (!mcapReader_.hasAllChannels_) {
+    if (!mcapReader_.summaryLacksChannels_()) {
+      mcapReader_.hasAllChannels_ = true;
+    } else if (options_.topicFilter) {
+      // The topic of a channel that is not in the summary section is in the data section.
+      status_ = mcapReader_.readDataSectionChannels_();
+      if (!status_.ok()) {
+        return;
+      }
+    } else {
+      selectAllChannels_ = true;
+    }
+  }
   for (const auto& [channelId, channel] : mcapReader_.channels()) {
     if (!options_.topicFilter || options_.topicFilter(channel->topic)) {
       selectedChannels_.insert(channelId);
@@ -2033,17 +2131,22 @@ IndexedMessageReader::IndexedMessageReader(
       // chunk lies entirely outside the requested time range, skip it.
       continue;
     }
-    for (const auto& channelId : selectedChannels_) {
-      if (chunkIndex.messageIndexOffsets.find(channelId) != chunkIndex.messageIndexOffsets.end()) {
-        internal::DecompressChunkJob job;
-        job.chunkStartOffset = chunkIndex.chunkStartOffset;
-        job.messageIndexEndOffset =
-          chunkIndex.chunkStartOffset + chunkIndex.chunkLength + chunkIndex.messageIndexLength;
-        job.messageStartTime = chunkIndex.messageStartTime;
-        job.messageEndTime = chunkIndex.messageEndTime;
-        queue_.push(std::move(job));
-        break;
-      }
+    const auto& messageIndexOffsets = chunkIndex.messageIndexOffsets;
+    const bool selected =
+      selectAllChannels_
+        ? !messageIndexOffsets.empty()
+        : std::any_of(selectedChannels_.begin(), selectedChannels_.end(),
+                      [&](ChannelId channelId) {
+                        return messageIndexOffsets.find(channelId) != messageIndexOffsets.end();
+                      });
+    if (selected) {
+      internal::DecompressChunkJob job;
+      job.chunkStartOffset = chunkIndex.chunkStartOffset;
+      job.messageIndexEndOffset =
+        chunkIndex.chunkStartOffset + chunkIndex.chunkLength + chunkIndex.messageIndexLength;
+      job.messageStartTime = chunkIndex.messageStartTime;
+      job.messageEndTime = chunkIndex.messageEndTime;
+      queue_.push(std::move(job));
     }
   }
 }
@@ -2118,6 +2221,13 @@ bool IndexedMessageReader::next() {
             if (!status_.ok()) {
               return false;
             }
+            if (!mcapReader_.hasAllChannels_) {
+              status_ = mcapReader_.addChunkChannels_(chunkSlot.decompressedChunk.data(),
+                                                      chunkSlot.decompressedChunk.size());
+              if (!status_.ok()) {
+                return false;
+              }
+            }
           } break;
           case OpCode::MessageIndex: {
             MessageIndex messageIndex;
@@ -2125,7 +2235,8 @@ bool IndexedMessageReader::next() {
             if (!status_.ok()) {
               return false;
             }
-            if (selectedChannels_.find(messageIndex.channelId) != selectedChannels_.end()) {
+            if (selectAllChannels_ ||
+                selectedChannels_.find(messageIndex.channelId) != selectedChannels_.end()) {
               for (const auto& [timestamp, byteOffset] : messageIndex.records) {
                 if (options_.includesLogTime(timestamp)) {
                   internal::ReadMessageJob job;
@@ -2177,6 +2288,13 @@ bool IndexedMessageReader::next() {
       status_ = McapReader::ParseMessage(*record, &message);
       if (!status_.ok()) {
         return false;
+      }
+      if (!mcapReader_.hasAllChannels_ && !mcapReader_.hasChannelAndSchema_(message.channelId)) {
+        // The channel or schema is not in the summary section or in a chunk read so far.
+        status_ = mcapReader_.readDataSectionChannels_();
+        if (!status_.ok()) {
+          return false;
+        }
       }
       onMessage_(message, readMessageJob.offset);
       return true;
