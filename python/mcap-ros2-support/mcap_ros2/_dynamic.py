@@ -686,9 +686,9 @@ def _get_property(obj: Any, name: str) -> Any:
         return obj[name]
     except (KeyError, TypeError):
         pass
-    if hasattr(obj, name):
-        return getattr(obj, name)
-    return None
+    value = getattr(obj, name, None)
+    # Skip methods, such as dict.items when a dict message has no "items" key
+    return None if callable(value) else value
 
 
 def _coerce_value(

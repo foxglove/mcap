@@ -510,3 +510,10 @@ def test_write_complex_array_only_first_item_validated():
 
     decoded = _write_one(_POINTS_MSGDEF, {"points": []}, "test_msgs/Points")
     assert list(decoded.points) == []
+
+
+def test_write_omitted_field_named_like_a_dict_method():
+    decoded = _write_one("string items\nfloat64 keys 1.5\nfloat64[] values", {})
+    assert decoded.items == ""
+    assert decoded.keys == 1.5
+    assert list(decoded.values) == []
