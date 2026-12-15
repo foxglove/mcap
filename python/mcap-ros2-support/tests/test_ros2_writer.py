@@ -2,6 +2,7 @@ import struct
 from array import array
 from io import BytesIO
 
+import numpy as np
 import pytest
 from mcap_ros2.decoder import DecoderFactory
 from mcap_ros2.writer import Writer as Ros2Writer
@@ -90,6 +91,38 @@ def test_write_uint8_array_with_py_array():
         assert msg.message.log_time == i
         assert msg.message.publish_time == i
         assert msg.message.sequence == i
+
+
+def test_write_fixed_size_arrays_does_not_mutate_message():
+    msgdef = (
+        "float64[3] values\n"
+        "Point[2] points\n"
+        "================================================================================\n"
+        "MSG: test_msgs/Point\n"
+        "float64 x"
+    )
+
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef("test_msgs/FixedArrays", msgdef)
+    message = {"values": [1.0], "points": [{"x": 2.0}]}
+    ros_writer.write_message(
+        topic="/fixed",
+        schema=schema,
+        message=message,
+        log_time=0,
+        publish_time=0,
+        sequence=0,
+    )
+    ros_writer.finish()
+
+    # Short fixed-size arrays are padded in the output, not in the caller's message.
+    assert message == {"values": [1.0], "points": [{"x": 2.0}]}
+
+    output.seek(0)
+    (msg,) = read_ros2_messages(output)
+    assert list(msg.decoded_message.values) == [1.0, 0.0, 0.0]
+    assert [p.x for p in msg.decoded_message.points] == [2.0, 0.0]
 
 
 def test_decode_nested_array_reuses_message_class():
@@ -276,3 +309,211 @@ def test_char_array_is_unsigned():
         b"\x00\x01\x00\x00\x03\x00\x00\x00\x00\x80\xff"
     ] * 2
     assert [msg.decoded_message.data for msg in messages] == [b"\x00\x80\xff"] * 2
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "int32[] data [1, 2, 3]",
+        "int32[<=4] data [1, 2, 3]",
+        "int32[3] data [1, 2, 3]",
+        "uint8[] data [1, 2, 3]",
+    ],
+)
+def test_array_field_default_value(field: str):
+    # A given array is written as is, and an omitted one gets the field's default
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef("test_msgs/Defaults", field)
+    for message in ({"data": [7, 8, 9]}, {}):
+        ros_writer.write_message(
+            topic="/defaults",
+            schema=schema,
+            message=message,
+            log_time=0,
+            publish_time=0,
+            sequence=0,
+        )
+    ros_writer.finish()
+
+    output.seek(0)
+    assert [list(msg.decoded_message.data) for msg in read_ros2_messages(output)] == [
+        [7, 8, 9],
+        [1, 2, 3],
+    ]
+
+
+def test_write_numpy_arrays():
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef(
+        "test_msgs/NumpyArrays",
+        "float64[9] orientation_covariance\n"
+        "float64[] values\n"
+        "uint8[] data\n"
+        "uint8[3] fixed_data",
+    )
+    ros_writer.write_message(
+        topic="/numpy",
+        schema=schema,
+        message={
+            "orientation_covariance": np.arange(9, dtype=np.float64),
+            "values": np.array([1.5, 2.5], dtype=np.float64),
+            "data": np.array([1, 2, 3], dtype=np.uint8),
+            "fixed_data": np.array([4, 5], dtype=np.uint8),
+        },
+        log_time=0,
+        publish_time=0,
+        sequence=0,
+    )
+    ros_writer.finish()
+
+    output.seek(0)
+    (msg,) = read_ros2_messages(output)
+    assert list(msg.decoded_message.orientation_covariance) == list(range(9))
+    assert list(msg.decoded_message.values) == [1.5, 2.5]
+    assert list(msg.decoded_message.data) == [1, 2, 3]
+    # Short fixed-size arrays are padded with zeros.
+    assert list(msg.decoded_message.fixed_data) == [4, 5, 0]
+
+
+def test_write_array_like_complex_type():
+    msgdef = (
+        "Point[] points\n"
+        "================================================================================\n"
+        "MSG: test_msgs/Point\n"
+        "float64 x"
+    )
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef("test_msgs/Points", msgdef)
+    ros_writer.write_message(
+        topic="/points",
+        schema=schema,
+        message={"points": ({"x": 1.0}, {"x": 2.0})},
+        log_time=0,
+        publish_time=0,
+        sequence=0,
+    )
+    ros_writer.finish()
+
+    output.seek(0)
+    (msg,) = read_ros2_messages(output)
+    assert [p.x for p in msg.decoded_message.points] == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("bad_value", [{"a": 1}, "abc", 42])
+def test_write_non_array_value_for_array_field(bad_value):
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef("test_msgs/Values", "float64[] values")
+    with pytest.raises(ValueError, match="is not an array"):
+        ros_writer.write_message(
+            topic="/values",
+            schema=schema,
+            message={"values": bad_value},
+            log_time=0,
+            publish_time=0,
+            sequence=0,
+        )
+
+
+def _write_one(msgdef: str, message, schema_name: str = "test_msgs/Values"):
+    output = BytesIO()
+    ros_writer = Ros2Writer(output=output)
+    schema = ros_writer.register_msgdef(schema_name, msgdef)
+    ros_writer.write_message(
+        topic="/values",
+        schema=schema,
+        message=message,
+        log_time=0,
+        publish_time=0,
+        sequence=0,
+    )
+    ros_writer.finish()
+    output.seek(0)
+    (msg,) = read_ros2_messages(output)
+    return msg.decoded_message
+
+
+@pytest.mark.parametrize(
+    "msgdef,bad_value",
+    [
+        ("float64[] values", np.array(42.0)),
+        ("float64[] values", np.zeros((2, 3))),
+        ("string[] values", np.zeros((2, 3))),
+        ("uint8[] values", np.zeros((2, 3), dtype=np.uint8)),
+        # Byte-like values are not a float64 array, like bytes.
+        ("float64[] values", bytearray(b"abc")),
+        ("float64[] values", memoryview(b"abc")),
+    ],
+)
+def test_write_invalid_array_like_value(msgdef, bad_value):
+    with pytest.raises(ValueError, match="values"):
+        _write_one(msgdef, {"values": bad_value})
+
+
+def test_write_numpy_uint8_array_for_float64_field():
+    decoded = _write_one(
+        "float64[] values", {"values": np.array([1, 2, 3], dtype=np.uint8)}
+    )
+    assert list(decoded.values) == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    "value", [bytearray(b"\x01\x02\x03"), memoryview(b"\x01\x02\x03")]
+)
+def test_write_byte_like_for_uint8_field(value):
+    decoded = _write_one("uint8[] values", {"values": value})
+    assert list(decoded.values) == [1, 2, 3]
+
+
+def test_write_numpy_array_truncated_to_upper_bound():
+    decoded = _write_one(
+        "uint8[<=3] values",
+        {"values": np.array([1, 2, 3, 4, 5], dtype=np.uint8)},
+    )
+    assert list(decoded.values) == [1, 2, 3]
+
+
+_POINTS_MSGDEF = (
+    "Point[] points\n"
+    "================================================================================\n"
+    "MSG: test_msgs/Point\n"
+    "float64 x"
+)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        bytearray(b"abc"),
+        memoryview(b"abc"),
+        np.array([1.0, 2.0]),
+        [1.0, 2.0],
+        ["a"],
+    ],
+)
+def test_write_non_complex_items_for_complex_array_field(bad_value):
+    with pytest.raises(ValueError, match="points"):
+        _write_one(_POINTS_MSGDEF, {"points": bad_value}, "test_msgs/Points")
+
+
+def test_write_complex_array_only_first_item_validated():
+    # Only the first item is validated, for performance with large arrays
+    # of message types; a bad later item is not rejected up front (here it
+    # serializes with default field values).
+    decoded = _write_one(
+        _POINTS_MSGDEF, {"points": [{"x": 1.0}, 2.0]}, "test_msgs/Points"
+    )
+    assert [p.x for p in decoded.points] == [1.0, 0.0]
+
+    decoded = _write_one(_POINTS_MSGDEF, {"points": []}, "test_msgs/Points")
+    assert list(decoded.points) == []
+
+
+def test_write_omitted_field_named_like_a_dict_method():
+    decoded = _write_one("string items\nfloat64 keys 1.5\nfloat64[] values", {})
+    assert decoded.items == ""
+    assert decoded.keys == 1.5
+    assert list(decoded.values) == []

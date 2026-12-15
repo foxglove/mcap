@@ -2,9 +2,11 @@
 
 import array as py_array
 import re
+from collections.abc import Mapping
 from io import BytesIO
+from numbers import Number
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ._cdr import CdrReader, CdrWriter
 from ._vendor.rosidl_adapter.parser import (
@@ -18,9 +20,42 @@ from ._vendor.rosidl_adapter.parser import (
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
+MessageReader = Callable[[CdrReader], DecodedMessage]
+FieldReader = Callable[[CdrReader], Any]
 EncoderFunction = Callable[[Any], bytes]
 PrimitiveValue = Union[bool, int, float, str]
 DefaultValue = Union[PrimitiveValue, List[PrimitiveValue]]
+
+
+def _is_array_like(obj: Any) -> bool:
+    """Check whether an object can be serialized as an array field.
+
+    Accepts sequences and array-like objects (e.g. numpy arrays) by
+    duck-typing on ``__len__`` and ``__getitem__``, without taking a
+    runtime dependency on any array library. Strings, bytes, bytearray,
+    memoryview, and mappings are not array fields (byte-like values are
+    handled separately for primitive fields), and only one-dimensional
+    arrays are accepted, as ROS 2 arrays have a single dimension.
+    """
+    return (
+        hasattr(obj, "__len__")
+        and hasattr(obj, "__getitem__")
+        and not isinstance(obj, (str, bytes, bytearray, memoryview, Mapping))
+        and getattr(obj, "ndim", 1) == 1
+    )
+
+
+def _as_uint8_bytes(array: Any) -> Optional[bytes]:
+    """Return the bytes of a one-dimensional uint8 array, if it is one."""
+    if isinstance(array, bytes):
+        return array
+    try:
+        view = memoryview(array)
+    except TypeError:
+        return None
+    if view.ndim != 1 or view.format != "B":
+        return None
+    return view.tobytes()
 
 
 def _parseWstring(reader: CdrReader) -> str:
@@ -208,20 +243,19 @@ def read_message(
     :param data: The message payload to deserialize.
     :return: The deserialized message.
     """
-    return _read_message(schema_name, msgdefs, data, {})
+    return _schema_reader(schema_name, msgdefs, {}, {})(CdrReader(data))
 
 
-def _read_message(
+def _schema_reader(
     schema_name: str,
     msgdefs: Dict[str, MessageSpecification],
-    data: bytes,
     class_cache: Dict[str, type],
-) -> DecodedMessage:
+    reader_cache: Dict[str, MessageReader],
+) -> MessageReader:
     msgdef = msgdefs.get(schema_name)
     if msgdef is None:
         raise ValueError(f'Message definition not found for "{schema_name}"')
-    reader = CdrReader(data)
-    return _read_complex_type(msgdef, msgdefs, reader, class_cache)
+    return _message_reader(msgdef, msgdefs, class_cache, reader_cache, set())
 
 
 def encode_message(
@@ -248,9 +282,19 @@ def encode_message(
 def _make_read_message(
     schema_name: str, msgdefs: Dict[str, MessageSpecification]
 ) -> DecoderFunction:
-    # Reuse generated classes for this decoder's lifetime.
+    # Reuse generated classes and readers for this decoder's lifetime.
     class_cache: Dict[str, type] = {}
-    return lambda data: _read_message(schema_name, msgdefs, data, class_cache)
+    reader_cache: Dict[str, MessageReader] = {}
+    read: Optional[MessageReader] = None
+
+    def decode(data: bytes) -> DecodedMessage:
+        nonlocal read
+        if read is None:
+            # Compiled on first use: nested msgdefs are registered after this decoder
+            read = _schema_reader(schema_name, msgdefs, class_cache, reader_cache)
+        return read(CdrReader(data))
+
+    return decode
 
 
 def _make_encode_message(
@@ -283,84 +327,113 @@ def _message_class(msgdef: MessageSpecification, class_cache: Dict[str, type]) -
     return cls
 
 
-def _read_complex_type(
+def _message_reader(
     msgdef: MessageSpecification,
     msgdefs: Dict[str, MessageSpecification],
-    reader: CdrReader,
     class_cache: Dict[str, type],
-) -> DecodedMessage:
-    Msg = _message_class(msgdef, class_cache)
-    msg = Msg()
+    reader_cache: Dict[str, MessageReader],
+    compiling: Set[str],
+) -> MessageReader:
+    """Return the cached reader for a message definition, compiling it if needed.
 
+    The schema is walked once here instead of on every message. Errors for unknown
+    types are deferred to the reader so they still surface while decoding the field.
+    """
+    key = str(msgdef.base_type)
+    cached = reader_cache.get(key)
+    if cached is not None:
+        return cached
+    if key in compiling:
+        # Self-referencing type: resolve at call time, once compilation has finished
+        return lambda reader: reader_cache[key](reader)
+
+    Msg = _message_class(msgdef, class_cache)
     if len(msgdef.fields) == 0:
         # In case a message definition definition is empty, ROS 2 adds a
         # `uint8 structure_needs_at_least_one_member` field when converting to IDL,
         # to satisfy the requirement from IDL of not being empty.
         # See also https://design.ros2.org/articles/legacy_interface_definition.html
-        reader.uint8()
+        def read(reader: CdrReader) -> DecodedMessage:
+            reader.uint8()
+            return Msg()
 
-    for field in msgdef.fields:
-        ftype = field.type
-        if not ftype.is_primitive_type():
-            # Complex type
-            nested_definition = msgdefs.get(f"{ftype.pkg_name}/{ftype.type}")
-            if nested_definition is None:
-                raise ValueError(
-                    f'Message definition not found for field "{field.name}" with '
-                    'type "{ftype.type}"'
-                )
+    else:
+        compiling.add(key)
+        fields = [
+            (
+                field.name,
+                _field_reader(field, msgdefs, class_cache, reader_cache, compiling),
+            )
+            for field in msgdef.fields
+        ]
+        compiling.discard(key)
 
-            if ftype.is_array:
-                # For dynamic length arrays we need to read a uint32 prefix
-                array_length = (
-                    ftype.array_size
-                    if ftype.is_fixed_size_array() and ftype.array_size is not None
-                    else reader.uint32()
-                )
-                array = [
-                    _read_complex_type(
-                        nested_definition,
-                        msgdefs,
-                        reader,
-                        class_cache,
-                    )
-                    for _ in range(array_length)
-                ]
-                setattr(msg, field.name, array)
-            else:
-                value = _read_complex_type(
-                    nested_definition,
-                    msgdefs,
-                    reader,
-                    class_cache,
-                )
-                setattr(msg, field.name, value)
-        else:
-            # Primitive type
-            if ftype.is_array:
-                array_parser_fn = ARRAY_PARSERS.get(ftype.type)
-                if array_parser_fn is None:
-                    raise NotImplementedError(
-                        f"Parsing for type {ftype.type}[] is not implemented"
-                    )
-                # For dynamic length arrays we need to read a uint32 prefix
-                array_length = (
-                    ftype.array_size
-                    if ftype.is_fixed_size_array() and ftype.array_size is not None
-                    else reader.sequence_length()
-                )
-                value = array_parser_fn(reader, array_length)
-                setattr(msg, field.name, value)
-            else:
-                parser_fn = FIELD_PARSERS.get(ftype.type)
-                if parser_fn is None:
-                    raise NotImplementedError(
-                        f"Parsing for type {ftype.type} is not implemented"
-                    )
-                value = parser_fn(reader)
-                setattr(msg, field.name, value)
+        def read(reader: CdrReader) -> DecodedMessage:
+            msg = Msg()
+            for name, read_field in fields:
+                setattr(msg, name, read_field(reader))
+            return msg
 
-    return msg
+    return reader_cache.setdefault(key, read)
+
+
+def _field_reader(
+    field: Field,
+    msgdefs: Dict[str, MessageSpecification],
+    class_cache: Dict[str, type],
+    reader_cache: Dict[str, MessageReader],
+    compiling: Set[str],
+) -> FieldReader:
+    ftype = field.type
+    array_size = (
+        ftype.array_size
+        if ftype.is_fixed_size_array() and ftype.array_size is not None
+        else None
+    )
+    if ftype.is_primitive_type():
+        if not ftype.is_array:
+            parser_fn = FIELD_PARSERS.get(ftype.type)
+            if parser_fn is None:
+                return _failing_reader(
+                    NotImplementedError,
+                    f"Parsing for type {ftype.type} is not implemented",
+                )
+            return parser_fn
+
+        array_parser_fn = ARRAY_PARSERS.get(ftype.type)
+        if array_parser_fn is None:
+            return _failing_reader(
+                NotImplementedError,
+                f"Parsing for type {ftype.type}[] is not implemented",
+            )
+        if array_size is not None:
+            return lambda reader: array_parser_fn(reader, array_size)
+        # For dynamic length arrays we need to read a uint32 prefix
+        return lambda reader: array_parser_fn(reader, reader.sequence_length())
+
+    nested_definition = msgdefs.get(f"{ftype.pkg_name}/{ftype.type}")
+    if nested_definition is None:
+        return _failing_reader(
+            ValueError,
+            f'Message definition not found for field "{field.name}" with '
+            f'type "{ftype.type}"',
+        )
+    read_nested = _message_reader(
+        nested_definition, msgdefs, class_cache, reader_cache, compiling
+    )
+    if not ftype.is_array:
+        return read_nested
+    if array_size is not None:
+        return lambda reader: [read_nested(reader) for _ in range(array_size)]
+    # For dynamic length arrays we need to read a uint32 prefix
+    return lambda reader: [read_nested(reader) for _ in range(reader.uint32())]
+
+
+def _failing_reader(error: type, message: str) -> FieldReader:
+    def read(reader: CdrReader) -> Any:
+        raise error(message)
+
+    return read
 
 
 def _write_complex_type(
@@ -395,16 +468,33 @@ def _write_complex_type(
                 if array is None:
                     array = []
                 if not isinstance(array, list):
-                    raise ValueError(
-                        f'Field "{field.name}" is not an array but has array type '
-                        f'"{ftype.type}[]"'
-                    )
+                    if not _is_array_like(array):
+                        raise ValueError(
+                            f'Field "{field.name}" is not an array but has array type '
+                            f'"{ftype.type}[]"'
+                        )
+                    array = list(array)
+                # Only validate the first item: checking every element is
+                # too expensive for large arrays of message types. This
+                # won't catch everything, but catches the common failure
+                # of passing scalars instead of messages.
+                if len(array) > 0:
+                    item = array[0]
+                    if (
+                        isinstance(item, (Number, str, bytes, bytearray, memoryview))
+                        or getattr(item, "ndim", None) == 0
+                    ):
+                        raise ValueError(
+                            f'Field "{field.name}" is not an array of '
+                            f'"{ftype.type}" but has array type "{ftype.type}[]"'
+                        )
 
                 if ftype.is_fixed_size_array() and ftype.array_size is not None:
-                    # Fixed length array, ensure the input array is the correct length
-                    while len(array) < ftype.array_size:
-                        array.append({})
-                    if len(array) > ftype.array_size:
+                    # Fixed length array, pad or truncate to the correct length
+                    # without mutating the caller's array
+                    if len(array) < ftype.array_size:
+                        array = array + [{}] * (ftype.array_size - len(array))
+                    elif len(array) > ftype.array_size:
                         array = array[: ftype.array_size]
 
                     for item in array:
@@ -450,26 +540,40 @@ def _write_complex_type(
                     ros2_msg, field.name
                 )
                 if array is None:
-                    array = []
+                    array = (
+                        field.default_value
+                        if isinstance(field.default_value, list)
+                        else []
+                    )
                 if (
                     not isinstance(array, list)
                     and not isinstance(array, tuple)
-                    and not isinstance(array, bytes)
+                    and not isinstance(array, (bytes, bytearray))
+                    and not (isinstance(array, memoryview) and array.ndim == 1)
                     and not isinstance(array, py_array.array)
+                    and not _is_array_like(array)
                 ):
                     raise ValueError(
                         f'Field "{field.name}" is not an array ({type(array)}) but has array type '
                         f'"{ftype.type}[]"'
                     )
 
-                # Special handling for bytes
-                if isinstance(array, bytes) or (
-                    isinstance(array, py_array.array) and array.typecode == "B"
-                ):
-                    byte_array: bytes = (
-                        array if isinstance(array, bytes) else array.tobytes()
-                    )
-                    if ftype.type not in ("uint8", "byte", "char"):
+                # Special handling for bytes and other uint8 arrays. Decide
+                # up front whether the byte path applies, so plain lists
+                # don't pay for a failed memoryview() call and a numpy
+                # uint8 array given for a float64[] field is converted
+                # element-wise below instead of rejected. Byte-like inputs
+                # on a non-uint8 field keep the existing error.
+                is_uint8_field = ftype.type in ("uint8", "byte", "char")
+                uint8_bytes = (
+                    _as_uint8_bytes(array)
+                    if is_uint8_field
+                    or isinstance(array, (bytes, bytearray, memoryview, py_array.array))
+                    else None
+                )
+                if uint8_bytes is not None:
+                    byte_array: bytes = uint8_bytes
+                    if not is_uint8_field:
                         raise ValueError(
                             f'Field "{field.name}" has type "uint8[]" but has type "{ftype.type}[]"'
                         )
@@ -503,21 +607,15 @@ def _write_complex_type(
                         )
 
                     if ftype.is_fixed_size_array() and ftype.array_size is not None:
-                        # Convert tuples to lists
-                        list_array = (
-                            list(array)
-                            if isinstance(array, (tuple, py_array.array))
-                            else array
-                        )
-                        # Fixed length array, ensure the input array is the correct length
-                        while len(list_array) < ftype.array_size:
-                            list_array.append(None)
-                        if len(list_array) > ftype.array_size:
+                        # Fixed length array, pad or truncate a copy to the correct
+                        # length without mutating the caller's array
+                        list_array = list(array)
+                        if len(list_array) < ftype.array_size:
+                            list_array += [None] * (ftype.array_size - len(list_array))
+                        elif len(list_array) > ftype.array_size:
                             list_array = list_array[: ftype.array_size]
 
-                        list_array: List[Any] = _coerce_values(
-                            list_array, ftype.type, field.default_value
-                        )
+                        list_array: List[Any] = _coerce_values(list_array, ftype.type)
                         array_writer_fn(writer, list_array)
                     else:
                         # Limit the array to the upper bound length, if present
@@ -531,7 +629,7 @@ def _write_complex_type(
                         array = (
                             list(array) if isinstance(array, py_array.array) else array
                         )
-                        array = _coerce_values(array, ftype.type, field.default_value)
+                        array = _coerce_values(array, ftype.type)
 
                         # Dynamic length array, write a uint32 prefix
                         writer.write_uint32(len(array))
@@ -588,9 +686,9 @@ def _get_property(obj: Any, name: str) -> Any:
         return obj[name]
     except (KeyError, TypeError):
         pass
-    if hasattr(obj, name):
-        return getattr(obj, name)
-    return None
+    value = getattr(obj, name, None)
+    # Skip methods, such as dict.items when a dict message has no "items" key
+    return None if callable(value) else value
 
 
 def _coerce_value(
@@ -628,11 +726,10 @@ def _coerce_value(
 
 
 def _coerce_values(
-    values: Union[List[Any], Tuple[Any]],
-    type_name: str,
-    default_value: Optional[DefaultValue],
+    values: Union[List[Any], Tuple[Any]], type_name: str
 ) -> List[PrimitiveValue]:
-    return [_coerce_value(value, type_name, default_value) for value in values]
+    # An array field's default is the whole array, not a value for each element
+    return [_coerce_value(value, type_name, None) for value in values]
 
 
 def __repr__(self: Any) -> str:

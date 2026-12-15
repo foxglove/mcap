@@ -1,7 +1,13 @@
+import struct
+from io import BytesIO
+
+import pytest
 from mcap_ros2.decoder import DecoderFactory
+from mcap_ros2.writer import Writer
 
 from mcap.reader import make_reader
 from mcap.records import Schema
+from mcap.writer import CompressionType
 
 from .generate import generate_sample_data
 
@@ -40,6 +46,19 @@ def test_ros2_decoder_msg_eq():
         assert msg0 != msg1 and msg1 != msg0
 
 
+def test_ros2_decoder_rejects_sequence_longer_than_payload():
+    schema = Schema(
+        id=1,
+        name="test_msgs/msg/Items",
+        encoding="ros2msg",
+        data=b"Item[] items\n" + b"=" * 80 + b"\nMSG: test_msgs/Item\nuint8[2] b",
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    # Claims 2**32 - 1 items with no item data; this used to loop instead of raising
+    with pytest.raises(struct.error):
+        decoder(b"\x00\x01\x00\x00\xff\xff\xff\xff")
+
+
 def test_ros2_decoder_char_is_unsigned():
     # std_msgs/msg/Char with data=200, as ROS 2 serializes it
     schema = Schema(
@@ -47,3 +66,44 @@ def test_ros2_decoder_char_is_unsigned():
     )
     decoder = DecoderFactory().decoder_for("cdr", schema)
     assert decoder(b"\x00\x01\x00\x00\xc8").data == 200
+
+
+def test_ros2_decoder_recursive_type():
+    schema = Schema(
+        id=1,
+        name="test_msgs/msg/Node",
+        encoding="ros2msg",
+        data=b"Node[] children\nint32 value",
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    # value=1 with one child (value=2, no children)
+    msg = decoder(bytes.fromhex("00010000" "01000000" "00000000" "02000000" "01000000"))
+    assert msg.value == 1
+    assert [child.value for child in msg.children] == [2]
+    assert msg.children[0].children == []
+
+
+@pytest.mark.parametrize("second_name", ["test_msgs/Reading", "test_msgs/OtherReading"])
+@pytest.mark.parametrize(
+    "second_definition",
+    ["float64 measured\nfloat64 reference", "float64 reference\nfloat64 measured"],
+)
+def test_shared_decoder_factory_across_files(second_name, second_definition):
+    original = ("test_msgs/Reading", "float64 measured\nfloat64 reference")
+    factory = DecoderFactory()
+
+    for name, definition in (original, (second_name, second_definition), original):
+        stream = BytesIO()
+        with Writer(stream, compression=CompressionType.NONE) as writer:
+            schema = writer.register_msgdef(name, definition)
+            writer.write_message(
+                "/reading", schema, {"measured": 48.0, "reference": 17.0}
+            )
+
+        stream.seek(0)
+        reader = make_reader(stream, decoder_factories=[factory])
+        (message,) = reader.iter_decoded_messages()
+        assert message.schema.id == 1
+        assert message.decoded_message._type == name
+        assert message.decoded_message.measured == 48.0
+        assert message.decoded_message.reference == 17.0

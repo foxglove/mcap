@@ -54,7 +54,7 @@ class Writer:
         :param message: a Protobuf object to write into the MCAP.
         :param log_time: unix nanosecond timestamp of when this message was written to the MCAP.
         :param publish_time: unix nanosecond timestamp of when this message was originally
-            published.
+            published. Defaults to ``log_time`` if omitted.
         :param sequence: an optional sequence count for messages on this topic.
         """
         msg_typename: str = type(message).DESCRIPTOR.full_name
@@ -77,7 +77,7 @@ class Writer:
         if log_time is None:
             log_time = time.time_ns()
         if publish_time is None:
-            publish_time = time.time_ns()
+            publish_time = log_time
         self._writer.add_message(
             channel_id=channel_id,
             log_time=log_time,

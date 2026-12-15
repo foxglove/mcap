@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
@@ -123,8 +124,12 @@ type Lexer struct {
 	reader     io.Reader
 	emitChunks bool
 
-	decoders                 decoders
-	inChunk                  bool
+	decoders decoders
+	inChunk  bool
+	// chunkRecord limits reads to the chunk record being lexed, and chunkRecordLen is that
+	// record's length. Whatever chunkRecord has left once the chunk's records end is skipped.
+	chunkRecord              io.LimitedReader
+	chunkRecordLen           uint64
 	buf                      []byte
 	uncompressedChunk        []byte
 	validateChunkCRCs        bool
@@ -134,6 +139,14 @@ type Lexer struct {
 	maxDecompressedChunkSize int
 	attachmentCallback       func(*AttachmentReader) error
 	decompressors            map[CompressionFormat]ResettableReader
+
+	// skipMagic also accepts input that ends without the trailing magic bytes.
+	skipMagic bool
+	// afterFooter is set once the footer has been returned. After it, Next only reads and checks
+	// the trailing magic bytes.
+	afterFooter bool
+	// atEnd is set once the trailing magic has been read, so further calls keep returning io.EOF.
+	atEnd bool
 }
 
 // Next returns the next token from the lexer as a byte array. The result will
@@ -142,6 +155,9 @@ type Lexer struct {
 // the result.
 func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 	for {
+		if l.afterFooter {
+			return TokenError, nil, l.readTrailingMagic()
+		}
 		readLength, err := io.ReadFull(l.reader, l.buf[:9])
 		if err != nil {
 			unexpectedEOF := errors.Is(err, io.ErrUnexpectedEOF)
@@ -149,15 +165,17 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 			if l.inChunk && (eof || unexpectedEOF) {
 				l.inChunk = false
 				l.reader = l.basereader
+				if unexpectedEOF {
+					// The chunk's records ended partway through a record header.
+					return TokenError, nil, &ErrTruncatedRecord{opcode: OpCode(l.buf[0]), actualLen: readLength}
+				}
+				if err := l.skipChunkRemainder(); err != nil {
+					return TokenError, nil, err
+				}
 				continue
 			}
-			if unexpectedEOF {
-				if readLength == len(Magic) && bytes.Equal(Magic, l.buf[:len(Magic)]) {
-					return TokenError, nil, io.EOF
-				}
-				// unexpectedEOF indicates at least one byte was read
-				opcode := OpCode(l.buf[0])
-				return TokenError, nil, &ErrTruncatedRecord{opcode: opcode, actualLen: readLength}
+			if eof || unexpectedEOF {
+				return TokenError, nil, l.endOfInput(l.buf[:readLength])
 			}
 			return TokenError, nil, err
 		}
@@ -225,7 +243,9 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 
 		record := p[:recordLen]
 		readLength, err = io.ReadFull(l.reader, record)
-		if errors.Is(err, io.ErrUnexpectedEOF) {
+		// ReadFull reports io.EOF rather than io.ErrUnexpectedEOF when none of the record's bytes
+		// were available, which is just as much a truncation.
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 			return TokenError, nil, &ErrTruncatedRecord{
 				opcode:      opcode,
 				actualLen:   readLength,
@@ -248,6 +268,7 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 		case OpChannel:
 			return TokenChannel, record, nil
 		case OpFooter:
+			l.afterFooter = true
 			return TokenFooter, record, nil
 		case OpAttachmentIndex:
 			return TokenAttachmentIndex, record, nil
@@ -271,6 +292,58 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 			continue // skip unrecognized opcodes
 		}
 	}
+}
+
+// readTrailingMagic reads the bytes after the footer. The footer is the last record, so these
+// bytes must be the trailing magic, followed by the end of the input.
+func (l *Lexer) readTrailingMagic() error {
+	readLength, err := io.ReadFull(l.reader, l.buf[:len(Magic)])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return l.endOfInput(l.buf[:readLength])
+		}
+		return err
+	}
+	if !bytes.Equal(Magic, l.buf[:len(Magic)]) {
+		return &ErrBadMagic{location: magicLocationEnd, actual: append([]byte(nil), l.buf[:len(Magic)]...)}
+	}
+	// Nothing may follow the trailing magic.
+	extra, err := io.ReadFull(l.reader, l.buf[:1])
+	if extra > 0 {
+		return ErrBytesAfterMagic
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	l.atEnd = true
+	return io.EOF
+}
+
+// endOfInput classifies the end of the input, where tail holds the bytes left after the last
+// record. The only clean end is the trailing magic right after the footer, which
+// readTrailingMagic handles: input that stops anywhere else is reported as truncated, unless
+// SkipMagic was set.
+func (l *Lexer) endOfInput(tail []byte) error {
+	if l.atEnd {
+		return io.EOF
+	}
+	if len(tail) == len(Magic) && bytes.Equal(Magic, tail) {
+		if l.skipMagic {
+			return io.EOF
+		}
+		// The trailing magic bytes are present, but the Footer record is not.
+		return ErrTruncatedFile
+	}
+	if l.skipMagic && len(tail) == 0 {
+		return io.EOF
+	}
+	if l.afterFooter {
+		return &ErrBadMagic{location: magicLocationEnd, actual: append([]byte(nil), tail...)}
+	}
+	if len(tail) == 0 {
+		return ErrTruncatedFile
+	}
+	return &ErrTruncatedRecord{opcode: OpCode(tail[0]), actualLen: len(tail)}
 }
 
 // Close the lexer.
@@ -332,12 +405,41 @@ func (l *Lexer) setLZ4Decoder(r io.Reader) {
 	l.reader = l.decoders.lz4
 }
 
+// chunkFixedFieldsLen is the length of the fixed-size fields that start a chunk record: message
+// start time, message end time, uncompressed size, uncompressed CRC, and compression length.
+const chunkFixedFieldsLen = 8 + 8 + 8 + 4 + 4
+
+// skipChunkRemainder moves the base reader to the end of the chunk record whose records have just
+// ended. A decompressor may stop before the end of the compressed data, and a chunk record may
+// carry bytes after its records. Neither is part of the next record.
+func (l *Lexer) skipChunkRemainder() error {
+	remainder := l.chunkRecord.N
+	if remainder <= 0 {
+		return nil
+	}
+	l.chunkRecord.N = 0
+	err := skipReader(l.basereader, remainder)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &ErrTruncatedRecord{
+			opcode:      OpChunk,
+			expectedLen: l.chunkRecordLen,
+			actualLen:   int(l.chunkRecordLen - uint64(remainder)),
+		}
+	}
+	return err
+}
+
 func loadChunk(l *Lexer, recordLen uint64) error {
 	if l.inChunk {
 		return ErrNestedChunk
 	}
-	readLength, err := io.ReadFull(l.reader, l.buf[:8+8+8+4+4])
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	// The record must hold at least the fixed fields and the records length.
+	if recordLen < chunkFixedFieldsLen+8 {
+		return fmt.Errorf("chunk record length %d is shorter than the minimum of %d",
+			recordLen, chunkFixedFieldsLen+8)
+	}
+	readLength, err := io.ReadFull(l.reader, l.buf[:chunkFixedFieldsLen])
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return &ErrTruncatedRecord{
 			opcode:      OpChunk,
 			expectedLen: recordLen,
@@ -369,8 +471,22 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 		return fmt.Errorf("failed to read compression length: %w", err)
 	}
 
+	// The compression string and the records length must fit in the rest of the record. Compare
+	// in uint64 space, where compressionLen+8 cannot overflow.
+	compressionEnd := uint64(compressionLen) + 8
+	if compressionEnd > recordLen-chunkFixedFieldsLen {
+		return fmt.Errorf("chunk compression length %d exceeds remaining chunk bytes %d",
+			compressionLen, recordLen-chunkFixedFieldsLen-8)
+	}
+
+	// l.buf has room for the longest compression name the lexer supports, so a name that does
+	// not fit is unsupported whatever its bytes are, and is rejected without being read.
+	if compressionEnd > uint64(len(l.buf)) {
+		return fmt.Errorf("unsupported compression: name is %d bytes long", compressionLen)
+	}
+
 	// read compression and records length into buffer
-	thisReadLength, err := io.ReadFull(l.reader, l.buf[:compressionLen+8])
+	thisReadLength, err := io.ReadFull(l.reader, l.buf[:compressionEnd])
 	readLength += thisReadLength
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return &ErrTruncatedRecord{
@@ -387,9 +503,20 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	if err != nil {
 		return fmt.Errorf("failed to read records length: %w", err)
 	}
+	remaining := recordLen - chunkFixedFieldsLen - compressionEnd
+	if recordsLength > remaining {
+		return fmt.Errorf("chunk records length %d exceeds remaining chunk bytes %d",
+			recordsLength, remaining)
+	}
+	if remaining > math.MaxInt64 {
+		return fmt.Errorf("chunk record length %d is out of range", recordLen)
+	}
 
-	// remaining bytes in the record are the chunk data
-	lr := io.LimitReader(l.reader, int64(recordsLength))
+	// The chunk data is the next recordsLength bytes. chunkRecord tracks how much of the record
+	// is left, so that the lexer resumes at the next record once the chunk data ends.
+	l.chunkRecord = io.LimitedReader{R: l.reader, N: int64(remaining)}
+	l.chunkRecordLen = recordLen
+	lr := io.LimitReader(&l.chunkRecord, int64(recordsLength))
 	switch {
 	case l.decompressors[compression] != nil: // must be top
 		decoder := l.decompressors[compression]
@@ -458,7 +585,10 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 
 // LexerOptions holds options for the lexer.
 type LexerOptions struct {
-	// SkipMagic instructs the lexer not to perform validation of the leading magic bytes.
+	// SkipMagic instructs the lexer not to validate the leading magic bytes, and to treat the end
+	// of its input as a clean end (io.EOF) even without trailing magic bytes, e.g. when lexing a
+	// slice of a file. Without it, input that ends before the trailing magic yields
+	// ErrTruncatedFile, ErrTruncatedRecord, or ErrBadMagic.
 	SkipMagic bool
 	// ValidateChunkCRC instructs the lexer to validate CRC checksums for
 	// chunks.
@@ -511,10 +641,18 @@ func NewLexer(r io.Reader, opts ...*LexerOptions) (*Lexer, error) {
 		}
 	}
 
+	// buf must hold the fixed fields of a chunk record, and then the compression name of any
+	// supported format followed by the 8-byte records length.
+	bufLen := chunkFixedFieldsLen
+	for compression := range decompressors {
+		bufLen = max(bufLen, len(compression)+8)
+	}
+
 	return &Lexer{
 		basereader:               r,
 		reader:                   r,
-		buf:                      make([]byte, 32),
+		buf:                      make([]byte, bufLen),
+		skipMagic:                skipMagic,
 		validateChunkCRCs:        validateChunkCRCs,
 		computeAttachmentCRCs:    computeAttachmentCRCs,
 		emitChunks:               emitChunks,

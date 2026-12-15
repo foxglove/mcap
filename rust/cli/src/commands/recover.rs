@@ -1,9 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal as _, Seek, Write};
 
 use anyhow::{bail, Context, Result};
 use log::{info, warn};
 
-use mcap::records::Record;
+use mcap::records::{Channel, Record};
 use mcap::sans_io::{LinearReadEvent, LinearReader as SansIoReader, LinearReaderOptions};
 use mcap::{Compression, WriteOptions};
 
@@ -112,6 +113,79 @@ impl RecoverStats {
     }
 }
 
+// Bound the channel records retained after dispatch. Compression selection has its own staging.
+const PENDING_CHANNEL_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+const PENDING_CHANNEL_ENTRY_LIMIT: usize = 1024;
+
+struct PendingChannels {
+    by_schema: BTreeMap<u16, Vec<(Channel, usize)>>,
+    bytes: usize,
+    len: usize,
+    byte_limit: usize,
+    entry_limit: usize,
+}
+
+impl Default for PendingChannels {
+    fn default() -> Self {
+        Self::new(PENDING_CHANNEL_BYTE_LIMIT, PENDING_CHANNEL_ENTRY_LIMIT)
+    }
+}
+
+impl PendingChannels {
+    fn new(byte_limit: usize, entry_limit: usize) -> Self {
+        Self {
+            by_schema: BTreeMap::new(),
+            bytes: 0,
+            len: 0,
+            byte_limit,
+            entry_limit,
+        }
+    }
+
+    fn defer(&mut self, channel: Channel) -> std::result::Result<(), Channel> {
+        if self.len >= self.entry_limit {
+            return Err(channel);
+        }
+
+        // Charge owned string capacities and account for each metadata entry, even when
+        // its strings are empty. The entry limit also bounds the queue's container overhead.
+        let mut bytes = std::mem::size_of::<(Channel, usize)>()
+            .saturating_add(channel.topic.capacity())
+            .saturating_add(channel.message_encoding.capacity());
+        for (key, value) in &channel.metadata {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<(String, String)>())
+                .saturating_add(key.capacity())
+                .saturating_add(value.capacity());
+        }
+        if bytes > self.byte_limit - self.bytes {
+            return Err(channel);
+        }
+
+        self.bytes += bytes;
+        self.len += 1;
+        self.by_schema
+            .entry(channel.schema_id)
+            .or_default()
+            .push((channel, bytes));
+        Ok(())
+    }
+
+    fn take(&mut self, schema_id: u16) -> impl Iterator<Item = Channel> {
+        let channels = self.by_schema.remove(&schema_id).unwrap_or_default();
+        self.len -= channels.len();
+        self.bytes -= channels.iter().map(|(_, bytes)| bytes).sum::<usize>();
+        channels.into_iter().map(|(channel, _)| channel)
+    }
+}
+
+struct RecoveryState {
+    stats: RecoverStats,
+    // Messages are written only after their channel is registered with the writer.
+    known_channels: BTreeSet<u16>,
+    pending_channels: PendingChannels,
+}
+
 /// Recovers as much data as possible from a (possibly damaged) MCAP, writing a valid output.
 ///
 /// Exit codes (mapped centrally by `CommandOutcome` in `main`):
@@ -134,13 +208,11 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
     let compression = resolve_compression(&args.compression)?;
 
     let stats = if let Some(output) = &args.output {
-        let file = std::fs::File::create(output)
-            .with_context(|| format!("failed to open '{}' for writing", output.display()))?;
-        let (stats, file) =
-            recover_to_sink(input.as_mut(), file, compression, args.chunk_size, false)?;
-        file.sync_all()
-            .context("failed to flush output file contents")?;
-        stats
+        crate::output::write_file(output, true, |file| {
+            let (stats, _) =
+                recover_to_sink(input.as_mut(), file, compression, args.chunk_size, false)?;
+            Ok(stats)
+        })?
     } else {
         if std::io::stdout().is_terminal() {
             bail!("{}", source::PLEASE_REDIRECT);
@@ -221,8 +293,14 @@ fn recover_to_sink<W: Write + Seek>(
     chunk_size: u64,
     disable_seeking: bool,
 ) -> Result<(RecoverStats, W)> {
-    let (stats, mut writer) =
-        recover_records(input, sink, compression, chunk_size, disable_seeking)?;
+    let (stats, mut writer) = recover_records(
+        input,
+        sink,
+        compression,
+        chunk_size,
+        disable_seeking,
+        PendingChannels::default(),
+    )?;
     writer.finish().context("failed to finish mcap writer")?;
     Ok((stats, writer.into_inner()))
 }
@@ -292,6 +370,7 @@ fn recover_records<W: Write + Seek>(
     compression: CompressionSelection,
     chunk_size: u64,
     disable_seeking: bool,
+    pending_channels: PendingChannels,
 ) -> Result<(RecoverStats, mcap::Writer<W>)> {
     let mut reader = SansIoReader::new_with_options(
         LinearReaderOptions::default()
@@ -306,10 +385,12 @@ fn recover_records<W: Write + Seek>(
     let mut writer = None;
     let mut header = None;
     let mut pending_records: Vec<Record<'static>> = Vec::new();
-    let mut stats = RecoverStats::default();
+    let mut state = RecoveryState {
+        stats: RecoverStats::default(),
+        known_channels: BTreeSet::new(),
+        pending_channels,
+    };
     let mut saw_any_record = false;
-    // Channels successfully registered with the writer; messages for other channels are dropped.
-    let mut known_channels = std::collections::BTreeSet::new();
     let mut pos = 0u64;
 
     while let Some(event) = reader.next_event() {
@@ -320,7 +401,7 @@ fn recover_records<W: Write + Seek>(
                     Ok(n) => n,
                     Err(err) if saw_any_record => {
                         warn!("{err:#} -- stopping recovery scan");
-                        stats.truncated = true;
+                        state.stats.truncated = true;
                         break;
                     }
                     Err(err) => return Err(err).context("failed to read input"),
@@ -337,7 +418,7 @@ fn recover_records<W: Write + Seek>(
                     Ok(record) => record,
                     Err(err) => {
                         warn!("failed to parse record opcode 0x{opcode:02x}: {err:#}; skipping");
-                        stats.record_kind_mut(opcode).discarded += 1;
+                        state.stats.record_kind_mut(opcode).discarded += 1;
                         continue;
                     }
                 };
@@ -347,7 +428,7 @@ fn recover_records<W: Write + Seek>(
                         if writer.is_none() {
                             header = Some(parsed_header);
                         }
-                        stats.headers.recovered += 1;
+                        state.stats.headers.recovered += 1;
                     }
                     Record::Chunk {
                         header: chunk_header,
@@ -362,21 +443,11 @@ fn recover_records<W: Write + Seek>(
                             chunk_size,
                             disable_seeking,
                         )?;
-                        if !flush_pending_records(
-                            writer,
-                            &mut known_channels,
-                            &mut stats,
-                            &mut pending_records,
-                        )? {
+                        if !flush_pending_records(writer, &mut state, &mut pending_records)? {
                             break;
                         }
-                        if !recover_chunk_records(
-                            writer,
-                            &mut known_channels,
-                            &mut stats,
-                            chunk_header,
-                            data.as_ref(),
-                        )? {
+                        if !recover_chunk_records(writer, &mut state, chunk_header, data.as_ref())?
+                        {
                             break;
                         }
                     }
@@ -390,12 +461,7 @@ fn recover_records<W: Write + Seek>(
                             chunk_size,
                             disable_seeking,
                         )?;
-                        let _ = flush_pending_records(
-                            writer,
-                            &mut known_channels,
-                            &mut stats,
-                            &mut pending_records,
-                        )?;
+                        let _ = flush_pending_records(writer, &mut state, &mut pending_records)?;
                         break;
                     }
                     record => {
@@ -418,15 +484,10 @@ fn recover_records<W: Write + Seek>(
                             chunk_size,
                             disable_seeking,
                         )?;
-                        if !flush_pending_records(
-                            writer,
-                            &mut known_channels,
-                            &mut stats,
-                            &mut pending_records,
-                        )? {
+                        if !flush_pending_records(writer, &mut state, &mut pending_records)? {
                             break;
                         }
-                        if !recover_record(writer, &mut known_channels, &mut stats, record)? {
+                        if !recover_record(writer, &mut state, record)? {
                             break;
                         }
                     }
@@ -440,7 +501,7 @@ fn recover_records<W: Write + Seek>(
                 // stream-level decode failure (truncation, corrupt top-level framing), so stop and
                 // keep what we have.
                 warn!("{err:#} -- stopping recovery scan");
-                stats.truncated = true;
+                state.stats.truncated = true;
                 break;
             }
         }
@@ -457,14 +518,18 @@ fn recover_records<W: Write + Seek>(
         )?,
     };
     let mut writer = writer;
-    let _ = flush_pending_records(
-        &mut writer,
-        &mut known_channels,
-        &mut stats,
-        &mut pending_records,
-    )?;
+    let _ = flush_pending_records(&mut writer, &mut state, &mut pending_records)?;
 
-    Ok((stats, writer))
+    let unresolved = state.pending_channels.len as u64;
+    if unresolved > 0 {
+        warn!(
+            "skipping {} whose schemas were never recovered",
+            count(unresolved, "channel")
+        );
+        state.stats.channels.discarded += unresolved;
+    }
+
+    Ok((state.stats, writer))
 }
 
 /// Under `preserve`, the output codec is only knowable once we reach the first chunk, so we defer
@@ -493,12 +558,11 @@ fn should_buffer_until_compression_known<W: Write + Seek>(
 
 fn flush_pending_records<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
-    known_channels: &mut std::collections::BTreeSet<u16>,
-    stats: &mut RecoverStats,
+    state: &mut RecoveryState,
     pending_records: &mut Vec<Record<'static>>,
 ) -> Result<bool> {
     for record in std::mem::take(pending_records) {
-        if !recover_record(writer, known_channels, stats, record)? {
+        if !recover_record(writer, state, record)? {
             return Ok(false);
         }
     }
@@ -507,8 +571,7 @@ fn flush_pending_records<W: Write + Seek>(
 
 fn recover_chunk_records<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
-    known_channels: &mut std::collections::BTreeSet<u16>,
-    stats: &mut RecoverStats,
+    state: &mut RecoveryState,
     chunk_header: mcap::records::ChunkHeader,
     chunk_data: &[u8],
 ) -> Result<bool> {
@@ -516,8 +579,8 @@ fn recover_chunk_records<W: Write + Seek>(
         Ok(reader) => reader,
         Err(err) => {
             warn!("failed to decode chunk: {err:#}; stopping recovery scan");
-            stats.chunks.discarded += 1;
-            stats.truncated = true;
+            state.stats.chunks.discarded += 1;
+            state.stats.truncated = true;
             return Ok(false);
         }
     };
@@ -525,7 +588,7 @@ fn recover_chunk_records<W: Write + Seek>(
     loop {
         match chunk_reader.next() {
             Some(Ok(record)) => {
-                if !recover_record(writer, known_channels, stats, record)? {
+                if !recover_record(writer, state, record)? {
                     return Ok(false);
                 }
             }
@@ -538,80 +601,110 @@ fn recover_chunk_records<W: Write + Seek>(
                 info!(
                     "chunk CRC mismatch (expected {saved:08X}, got {calculated:08X}); records were decoded and CRC will be recomputed"
                 );
-                stats.chunks.recovered += 1;
+                state.stats.chunks.recovered += 1;
                 return Ok(true);
             }
             Some(Err(err)) => {
                 warn!("{err:#} -- stopping recovery scan");
-                stats.chunks.discarded += 1;
-                stats.truncated = true;
+                state.stats.chunks.discarded += 1;
+                state.stats.truncated = true;
                 return Ok(false);
             }
             None => {
-                stats.chunks.recovered += 1;
+                state.stats.chunks.recovered += 1;
                 return Ok(true);
             }
         }
     }
 }
 
+fn recover_channel<W: Write + Seek>(
+    writer: &mut mcap::Writer<W>,
+    state: &mut RecoveryState,
+    channel: Channel,
+) -> Result<()> {
+    match writer.add_channel_with_id(
+        channel.id,
+        channel.schema_id,
+        &channel.topic,
+        &channel.message_encoding,
+        &channel.metadata,
+    ) {
+        Ok(_) => {
+            state.known_channels.insert(channel.id);
+            state.stats.channels.recovered += 1;
+        }
+        Err(mcap::McapError::UnknownSchema(..)) if !state.known_channels.contains(&channel.id) => {
+            if let Err(channel) = state.pending_channels.defer(channel) {
+                warn!(
+                    "skipping channel id {} ({}): pending channel limit reached",
+                    channel.id, channel.topic
+                );
+                state.stats.channels.discarded += 1;
+            }
+        }
+        Err(err @ mcap::McapError::Io(_)) => {
+            return Err(err).context("failed to write recovered channel");
+        }
+        Err(err) => {
+            warn!(
+                "skipping channel id {} ({}): {err:#}",
+                channel.id, channel.topic
+            );
+            state.stats.channels.discarded += 1;
+        }
+    }
+    Ok(())
+}
+
 fn recover_record<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
-    known_channels: &mut std::collections::BTreeSet<u16>,
-    stats: &mut RecoverStats,
+    state: &mut RecoveryState,
     record: Record<'_>,
 ) -> Result<bool> {
     match record {
         Record::Header(_) => {
-            stats.headers.recovered += 1;
+            state.stats.headers.recovered += 1;
         }
         Record::Schema { header, data } => {
-            if let Err(err) =
-                writer.add_schema_with_id(header.id, &header.name, &header.encoding, data.as_ref())
-            {
-                warn!(
-                    "skipping schema id {} ({}): {err:#}",
-                    header.id, header.name
-                );
-                stats.schemas.discarded += 1;
-            } else {
-                stats.schemas.recovered += 1;
-            }
-        }
-        Record::Channel(channel) => {
-            match writer.add_channel_with_id(
-                channel.id,
-                channel.schema_id,
-                &channel.topic,
-                &channel.message_encoding,
-                &channel.metadata,
+            match writer.add_schema_with_id(
+                header.id,
+                &header.name,
+                &header.encoding,
+                data.as_ref(),
             ) {
                 Ok(_) => {
-                    known_channels.insert(channel.id);
-                    stats.channels.recovered += 1;
+                    state.stats.schemas.recovered += 1;
+                    for channel in state.pending_channels.take(header.id) {
+                        recover_channel(writer, state, channel)?;
+                    }
+                }
+                Err(err @ mcap::McapError::Io(_)) => {
+                    return Err(err).context("failed to write recovered schema");
                 }
                 Err(err) => {
                     warn!(
-                        "skipping channel id {} ({}): {err:#}",
-                        channel.id, channel.topic
+                        "skipping schema id {} ({}): {err:#}",
+                        header.id, header.name
                     );
-                    stats.channels.discarded += 1;
+                    state.stats.schemas.discarded += 1;
                 }
             }
         }
+        Record::Channel(channel) => recover_channel(writer, state, channel)?,
         Record::Message { header, data } => {
-            if !known_channels.contains(&header.channel_id) {
+            if !state.known_channels.contains(&header.channel_id) {
                 warn!(
                     "skipping message for unknown channel id {}",
                     header.channel_id
                 );
-                stats.messages.discarded += 1;
+                state.stats.messages.discarded += 1;
                 return Ok(true);
             }
             writer
                 .write_to_known_channel(&header, data.as_ref())
                 .context("failed to write recovered message")?;
-            stats.messages.recovered += 1;
+            state.stats.messages.recovered += 1;
         }
         Record::Attachment { header, data, .. } => {
             writer
@@ -623,13 +716,13 @@ fn recover_record<W: Write + Seek>(
                     data,
                 })
                 .context("failed to write recovered attachment")?;
-            stats.attachments.recovered += 1;
+            state.stats.attachments.recovered += 1;
         }
         Record::Metadata(metadata) => {
             writer
                 .write_metadata(&metadata)
                 .context("failed to write recovered metadata")?;
-            stats.metadata.recovered += 1;
+            state.stats.metadata.recovered += 1;
         }
         // The data section is over; the summary section (if any) is not recovered.
         Record::DataEnd(_) | Record::Footer(_) => return Ok(false),
@@ -899,6 +992,223 @@ mod tests {
             offset = end;
         }
         None
+    }
+
+    // The writer enforces dependency order, so encode the few records we deliberately reorder.
+    fn append_fixture_record(
+        output: &mut Vec<u8>,
+        opcode: u8,
+        header: &impl binrw::BinWrite<Args<'static> = ()>,
+        data: &[u8],
+    ) {
+        let mut body = Cursor::new(Vec::new());
+        header
+            .write_options(&mut body, binrw::Endian::Little, ())
+            .expect("encode record fields");
+        let body = body.into_inner();
+        output.push(opcode);
+        output.extend_from_slice(&((body.len() + data.len()) as u64).to_le_bytes());
+        output.extend_from_slice(&body);
+        output.extend_from_slice(data);
+    }
+
+    fn fixture_channel(id: u16, schema_id: u16) -> mcap::records::Channel {
+        mcap::records::Channel {
+            id,
+            schema_id,
+            topic: format!("/test/{id}"),
+            message_encoding: "json".into(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn append_fixture_schema(output: &mut Vec<u8>, id: u16) {
+        append_fixture_record(
+            output,
+            op::SCHEMA,
+            &mcap::records::SchemaHeader {
+                id,
+                name: "Test".into(),
+                encoding: "jsonschema".into(),
+            },
+            b"\x02\x00\x00\x00{}",
+        );
+    }
+
+    fn append_fixture_message(output: &mut Vec<u8>, channel_id: u16, sequence: u32) {
+        append_fixture_record(
+            output,
+            op::MESSAGE,
+            &MessageHeader {
+                channel_id,
+                sequence,
+                log_time: u64::from(sequence),
+                publish_time: u64::from(sequence),
+            },
+            b"{}",
+        );
+    }
+
+    fn out_of_order_input(records: &[u8], data_end: bool) -> Vec<u8> {
+        let mut input = mcap::MAGIC.to_vec();
+        append_fixture_record(
+            &mut input,
+            op::HEADER,
+            &mcap::records::Header {
+                profile: String::new(),
+                library: "test".into(),
+            },
+            &[],
+        );
+        input.extend_from_slice(records);
+        if data_end {
+            append_fixture_record(
+                &mut input,
+                op::DATA_END,
+                &mcap::records::DataEnd::default(),
+                &[],
+            );
+        }
+        input
+    }
+
+    #[test]
+    fn out_of_order_channels_recover_from_loose_records_and_chunks() {
+        let mut channel = Vec::new();
+        append_fixture_record(&mut channel, op::CHANNEL, &fixture_channel(7, 9), &[]);
+
+        for chunked_channel in [false, true] {
+            let mut records = Vec::new();
+            if chunked_channel {
+                let size = channel.len() as u64;
+                append_fixture_record(
+                    &mut records,
+                    op::CHUNK,
+                    &mcap::records::ChunkHeader {
+                        message_start_time: 0,
+                        message_end_time: 0,
+                        uncompressed_size: size,
+                        uncompressed_crc: crc32fast::hash(&channel),
+                        compression: String::new(),
+                        compressed_size: size,
+                    },
+                    &channel,
+                );
+            } else {
+                records.extend_from_slice(&channel);
+            }
+            append_fixture_schema(&mut records, 9);
+            append_fixture_message(&mut records, 7, 1);
+
+            let (output, stats) = recover_to_vec(&out_of_order_input(&records, true), "preserve");
+            assert!(!stats.is_lossy());
+            let messages: Vec<_> = mcap::MessageStream::new(&output)
+                .unwrap()
+                .collect::<mcap::McapResult<_>>()
+                .unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].channel.id, 7);
+            assert_eq!(messages[0].data.as_ref(), b"{}");
+            let summary = mcap::Summary::read(&output).unwrap().unwrap();
+            assert_eq!(summary.channels[&7].schema.as_ref().unwrap().id, 9);
+        }
+    }
+
+    #[test]
+    fn out_of_order_channels_keep_later_messages_and_writer_id_rules() {
+        let mut records = Vec::new();
+        append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(7, 9), &[]);
+        append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(8, 9), &[]);
+        append_fixture_message(&mut records, 7, 1);
+        // Register this ID as schemaless before the earlier pending definition becomes writable.
+        append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(8, 0), &[]);
+        append_fixture_message(&mut records, 8, 2);
+        append_fixture_schema(&mut records, 9);
+        append_fixture_message(&mut records, 7, 3);
+        append_fixture_message(&mut records, 8, 4);
+
+        let (output, stats) = recover_to_vec(&out_of_order_input(&records, true), "preserve");
+        assert!(stats.is_lossy());
+        assert_eq!(stats.channels.recovered, 2);
+        assert_eq!(stats.channels.discarded, 1);
+        assert_eq!(stats.messages.discarded, 1);
+        let messages: Vec<_> = mcap::MessageStream::new(&output)
+            .unwrap()
+            .collect::<mcap::McapResult<_>>()
+            .unwrap();
+        assert_eq!(
+            messages.iter().map(|msg| msg.sequence).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert!(messages[0].channel.schema.is_none());
+        assert_eq!(messages[1].channel.schema.as_ref().unwrap().id, 9);
+        assert!(messages[2].channel.schema.is_none());
+    }
+
+    #[test]
+    fn out_of_order_channels_charge_metadata_against_byte_limit() {
+        let plain = fixture_channel(7, 9);
+        let mut with_metadata = plain.clone();
+        with_metadata
+            .metadata
+            .insert("unit".into(), "meters".into());
+        let plain_bytes = std::mem::size_of::<(mcap::records::Channel, usize)>()
+            + plain.topic.capacity()
+            + plain.message_encoding.capacity();
+        let mut pending = super::PendingChannels::new(plain_bytes, 8);
+
+        assert!(pending.defer(with_metadata).is_err());
+        pending.defer(plain.clone()).unwrap();
+        assert_eq!(pending.take(9).collect::<Vec<_>>(), [plain]);
+    }
+
+    #[test]
+    fn out_of_order_channels_count_cap_rejections_and_unresolved_entries() {
+        let mut records = Vec::new();
+        append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(1, 11), &[]);
+        let mut with_metadata = fixture_channel(2, 12);
+        with_metadata
+            .metadata
+            .insert("unit".into(), "meters".into());
+        append_fixture_record(&mut records, op::CHANNEL, &with_metadata, &[]);
+        append_fixture_schema(&mut records, 11);
+        append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(3, 13), &[]);
+        append_fixture_schema(&mut records, 13);
+        append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(4, 14), &[]);
+
+        for data_end in [true, false] {
+            let mut input = out_of_order_input(&records, data_end);
+            if data_end {
+                // An otherwise usable schema after DataEnd cannot satisfy the pending channel.
+                append_fixture_schema(&mut input, 14);
+            }
+            // One entry fits in each case. The byte cap has room for one ordinary channel.
+            let one_channel_bytes = std::mem::size_of::<(mcap::records::Channel, usize)>() + 16;
+            for pending in [
+                super::PendingChannels::new(usize::MAX, 1),
+                super::PendingChannels::new(one_channel_bytes, 8),
+            ] {
+                let mut source = crate::byte_source::MemorySource::new(input.clone());
+                let (stats, mut output) = super::recover_records(
+                    &mut source,
+                    Cursor::new(Vec::new()),
+                    super::CompressionSelection::Preserve,
+                    1024,
+                    false,
+                    pending,
+                )
+                .unwrap();
+                output.finish().unwrap();
+                assert!(stats.is_lossy());
+                assert_eq!(stats.channels.recovered, 2);
+                assert_eq!(stats.channels.discarded, 2);
+                let bytes = output.into_inner().into_inner();
+                let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+                assert_eq!(summary.channels.len(), 2);
+                assert!(summary.channels.contains_key(&1));
+                assert!(summary.channels.contains_key(&3));
+            }
+        }
     }
 
     #[test]

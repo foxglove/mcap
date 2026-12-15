@@ -1,6 +1,8 @@
 import array
 import contextlib
 import json
+import os
+import struct
 import zlib
 from io import BytesIO
 from tempfile import TemporaryFile
@@ -9,8 +11,9 @@ from typing import List, cast
 import lz4.frame
 import pytest
 
-from mcap.reader import make_reader
-from mcap.records import Chunk, ChunkIndex, Header, Statistics
+from mcap.opcode import Opcode
+from mcap.reader import NonSeekingReader, make_reader
+from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
 from mcap.stream_reader import StreamReader
 from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
 
@@ -90,6 +93,53 @@ def test_default_library_identifier():
     assert header.library.startswith("mcap-python/")
 
 
+@pytest.mark.parametrize("use_chunking", [True, False])
+def test_pipe_output_matches_seekable_output(use_chunking: bool):
+    def record(output):
+        writer = Writer(output, use_chunking=use_chunking, enable_data_crcs=True)
+        writer.start()
+        schema = writer.register_schema("scan", "custom", b"definition")
+        channel = writer.register_channel("/scan", "raw", schema)
+        writer.add_message(channel, 2, b"first", 1)
+        writer.flush()
+        writer.add_metadata("sensor", {"frame": "laser"})
+        writer.add_attachment(3, 4, "calibration", "text/plain", b"data")
+        writer.add_message(channel, 5, b"second", 4)
+        writer.finish()
+
+    expected = BytesIO()
+    record(expected)
+    rx, tx = os.pipe()
+    with os.fdopen(rx, "rb") as source:
+        with os.fdopen(tx, "wb", buffering=0) as sink:
+            record(sink)
+            assert not sink.closed
+        assert source.read() == expected.getvalue()
+
+
+def test_output_without_tell():
+    class Sink:
+        def __init__(self):
+            self.data = bytearray()
+
+        def write(self, data):
+            self.data += data
+
+    def record(output):
+        writer = Writer(output)
+        writer.start()
+        channel = writer.register_channel("/scan", "raw", 0)
+        writer.add_message(channel, 1, b"data", 1)
+        writer.add_attachment(2, 3, "calibration", "text/plain", b"data")
+        writer.finish()
+
+    expected = BytesIO()
+    record(expected)
+    sink = Sink()
+    record(sink)
+    assert bytes(sink.data) == expected.getvalue()
+
+
 @pytest.mark.parametrize(
     "compression_type,length", [(CompressionType.ZSTD, 741), (CompressionType.LZ4, 779)]
 )
@@ -98,6 +148,43 @@ def test_decode_read(compression_type, length):
     with generate_sample_data(compression_type) as t:
         data = t.read()
         assert len(data) == length
+
+
+def test_register_channel_snapshots_metadata():
+    io = BytesIO()
+    writer = Writer(io, compression=CompressionType.NONE)
+    writer.start()
+    metadata = {"frame_id": "camera"}
+    for timestamp, frame_id in enumerate(("camera", "base")):
+        metadata["frame_id"] = frame_id
+        channel_id = writer.register_channel(
+            topic=f"/{frame_id}",
+            message_encoding="json",
+            schema_id=0,
+            metadata=metadata,
+        )
+        writer.add_message(
+            channel_id=channel_id,
+            log_time=timestamp,
+            publish_time=timestamp,
+            data=b"{}",
+        )
+    metadata.clear()
+    writer.finish()
+
+    sequential_channels = [
+        channel
+        for _, channel, _ in NonSeekingReader(BytesIO(io.getvalue())).iter_messages()
+    ]
+    indexed_channels = [
+        channel for _, channel, _ in make_reader(BytesIO(io.getvalue())).iter_messages()
+    ]
+
+    assert [channel.metadata for channel in sequential_channels] == [
+        {"frame_id": "camera"},
+        {"frame_id": "base"},
+    ]
+    assert indexed_channels == sequential_channels
 
 
 def test_out_of_order_messages():
@@ -147,3 +234,96 @@ def test_write_multi_byte_element_buffer(use_chunking: bool):
     output.seek(0)
     [(_, _, message)] = make_reader(output).iter_messages()
     assert message.data == payload.tobytes()  # cspell:disable-line
+
+
+def _data_section_crc(data: bytes):
+    """Returns (stored CRC, CRC of the bytes before the DataEnd record)."""
+    magic_size = 8
+    record_header_size = 9
+    offset = magic_size
+    while data[offset] != Opcode.DATA_END:
+        (length,) = struct.unpack_from("<Q", data, offset + 1)
+        offset += record_header_size + length
+    (stored,) = struct.unpack_from("<I", data, offset + record_header_size)
+    return stored, zlib.crc32(data[:offset])
+
+
+@pytest.mark.parametrize("trailing", ["schema", "channel", "both"])
+def test_unchunked_data_section_crc_covers_trailing_schema_and_channel(trailing: str):
+    output = BytesIO()
+    writer = Writer(output, use_chunking=False, enable_data_crcs=True)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    channel_id = writer.register_channel(
+        topic="/a", message_encoding="json", schema_id=schema_id
+    )
+    writer.add_message(channel_id, log_time=1, data=b"{}", publish_time=1)
+    # Registered after the last message, so nothing writes them out before finish().
+    if trailing in ("schema", "both"):
+        schema_id = writer.register_schema(name="t", encoding="jsonschema", data=b"{}")
+    if trailing in ("channel", "both"):
+        writer.register_channel(
+            topic="/b", message_encoding="json", schema_id=schema_id
+        )
+    writer.finish()
+    stored, actual = _data_section_crc(output.getvalue())
+    assert stored == actual
+
+
+def test_unchunked_data_section_crc_without_any_message():
+    output = BytesIO()
+    writer = Writer(output, use_chunking=False, enable_data_crcs=True)
+    writer.start()
+    writer.register_channel(topic="/a", message_encoding="json", schema_id=0)
+    writer.finish()
+    stored, actual = _data_section_crc(output.getvalue())
+    assert stored == actual
+
+
+def _data_section_record_types(data: bytes) -> List[str]:
+    types: List[str] = []
+    for record in StreamReader(BytesIO(data), skip_magic=False).records:
+        if isinstance(record, DataEnd):
+            break
+        types.append(type(record).__name__)
+    return types
+
+
+@pytest.mark.parametrize("repeat", [True, False])
+def test_chunked_schema_and_channel_without_messages_are_in_data_section(
+    repeat: bool,
+):
+    output = BytesIO()
+    writer = Writer(output, repeat_schemas=repeat, repeat_channels=repeat)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    writer.register_channel(topic="/a", message_encoding="json", schema_id=schema_id)
+    writer.finish()
+    data = output.getvalue()
+    assert _data_section_record_types(data) == ["Header", "Schema", "Channel"]
+    summary = make_reader(BytesIO(data)).get_summary()
+    assert summary is not None and summary.statistics is not None
+    stats = summary.statistics
+    assert (stats.schema_count, stats.channel_count) == (1, 1)
+
+
+def test_chunked_schema_and_channel_after_a_full_chunk_are_in_data_section():
+    output = BytesIO()
+    writer = Writer(output, chunk_size=1, enable_data_crcs=True)
+    writer.start()
+    schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
+    channel_id = writer.register_channel(
+        topic="/a", message_encoding="json", schema_id=schema_id
+    )
+    writer.add_message(channel_id, log_time=1, data=b"{}", publish_time=1)
+    # The message above filled the chunk, so no later chunk holds these.
+    schema_id = writer.register_schema(name="t", encoding="jsonschema", data=b"{}")
+    writer.register_channel(topic="/b", message_encoding="json", schema_id=schema_id)
+    writer.finish()
+    data = output.getvalue()
+    types = _data_section_record_types(data)
+    assert (types.count("Schema"), types.count("Channel")) == (2, 2)
+    stored, actual = _data_section_crc(data)
+    assert stored == actual
+    reader = make_reader(BytesIO(data))
+    assert [c.topic for _, c, _ in reader.iter_messages()] == ["/a"]

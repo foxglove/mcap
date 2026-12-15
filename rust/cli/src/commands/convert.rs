@@ -2,7 +2,6 @@ mod ros1_bag;
 mod ros2_db3;
 
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -10,21 +9,20 @@ use mcap::WriteOptions;
 
 use crate::cli::{CompressionFormat, ConvertCommand};
 use crate::context::CommandContext;
-
-const GIT_LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com";
+use crate::source;
 
 pub fn run(ctx: &CommandContext, args: ConvertCommand) -> Result<()> {
     let input = ConvertInput::detect(&args.input)?;
-    let is_remote = crate::source::is_remote_url(&args.input);
-    if !is_remote {
-        reject_lfs_pointer(&args.input)?;
-    }
-    let materialized_input = crate::source::materialize_input(
+    let materialized_input = source::materialize_input(
         &args.input,
-        crate::source::SourceOptions::new(ctx.allow_remote_scan()),
+        source::SourceOptions::new(ctx.allow_remote_scan()),
     )?;
-    if !is_remote {
-        crate::source::ensure_distinct_local_input_output(materialized_input.path(), &args.output)?;
+    let input_path = materialized_input.path();
+    let mut file = File::open(input_path)
+        .with_context(|| format!("failed to open input '{}'", input_path.display()))?;
+    if !source::is_remote_url(&args.input) {
+        source::check_local_input(&mut file, input_path)?;
+        source::ensure_distinct_local_input_output(input_path, &args.output)?;
     }
     let opts = build_write_options(
         args.compression,
@@ -34,7 +32,7 @@ pub fn run(ctx: &CommandContext, args: ConvertCommand) -> Result<()> {
         input.profile(),
     );
 
-    input.convert(materialized_input.path(), &args.output, opts)
+    input.convert(file, input_path, &args.output, opts)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +65,16 @@ impl ConvertInput {
         }
     }
 
-    fn convert(self, input_path: &Path, output_path: &Path, opts: WriteOptions) -> Result<()> {
+    fn convert(
+        self,
+        file: File,
+        input_path: &Path,
+        output_path: &Path,
+        opts: WriteOptions,
+    ) -> Result<()> {
         match self {
-            Self::Ros1Bag => ros1_bag::convert_ros1_bag_file(input_path, output_path, opts),
-            Self::Ros2Db3 => ros2_db3::convert_ros2_db3_file(input_path, output_path, opts),
+            Self::Ros1Bag => ros1_bag::convert_ros1_bag_file(file, output_path, opts),
+            Self::Ros2Db3 => ros2_db3::convert_ros2_db3_file(file, input_path, output_path, opts),
         }
     }
 }
@@ -96,36 +100,6 @@ fn build_write_options(
         .calculate_attachment_crcs(include_crc)
 }
 
-fn reject_lfs_pointer(path: &Path) -> Result<()> {
-    let mut input =
-        File::open(path).with_context(|| format!("failed to open input '{}'", path.display()))?;
-    let mut magic = [0u8; GIT_LFS_POINTER_PREFIX.len()];
-    let bytes_read = read_prefix(&mut input, &mut magic)
-        .with_context(|| format!("failed to read input prefix from '{}'", path.display()))?;
-    let magic = &magic[..bytes_read];
-
-    if magic.starts_with(GIT_LFS_POINTER_PREFIX) {
-        bail!(
-            "input '{}' appears to be a Git LFS pointer; run `git lfs pull` and try again",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-fn read_prefix(input: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut bytes_read = 0;
-    while bytes_read < buffer.len() {
-        match input.read(&mut buffer[bytes_read..]) {
-            Ok(0) => break,
-            Ok(read) => bytes_read += read,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(bytes_read)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -135,7 +109,7 @@ mod tests {
 
     use anyhow::Result;
 
-    use super::{build_write_options, reject_lfs_pointer, ConvertInput};
+    use super::{build_write_options, ConvertInput};
     use crate::cli::{CompressionFormat, ConvertCommand};
     use crate::context::CommandContext;
 
@@ -255,20 +229,6 @@ mod tests {
         let err = ConvertInput::detect(&path).expect_err("unknown input should fail");
         std::fs::remove_file(path).expect("remove temp input");
         assert!(err.to_string().contains("unsupported input file extension"));
-    }
-
-    #[test]
-    fn rejects_git_lfs_pointer_before_output_creation() {
-        let path = temp_input(
-            "lfs-pointer.db3",
-            b"version https://git-lfs.github.com/spec/v1\n\
-oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n\
-size 123\n",
-        );
-        let err = reject_lfs_pointer(&path).expect_err("LFS pointer should fail");
-        std::fs::remove_file(path).expect("remove temp input");
-        assert!(err.to_string().contains("Git LFS pointer"));
-        assert!(err.to_string().contains("git lfs pull"));
     }
 
     #[test]

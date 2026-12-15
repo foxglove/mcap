@@ -22,16 +22,19 @@ pub(crate) fn run(args: RewriteOptions, source_options: SourceOptions) -> Result
     }
     if let Some(path) = args.file.as_deref().filter(|p| source::is_remote_url(p)) {
         if let Some((mut input, summary)) = open_remote_filter(path, &opts, source_options)? {
-            let (sink, disable_seeking) = common::open_output(opts.output.as_deref())?;
-            return filter_to_writer(&mut input, sink, &opts, disable_seeking, Some(&summary));
+            return common::write_output(opts.output.as_deref(), |sink, disable_seeking| {
+                filter_to_writer(&mut input, sink, &opts, disable_seeking, Some(&summary))
+            });
         }
     }
     let mut input = match args.file.as_deref() {
         Some(path) => byte_source::open_materialized_byte_source(path, source_options)?,
         None => byte_source::open_stdin_byte_source()?,
     };
-    let (sink, disable_seeking) = common::open_output(opts.output.as_deref())?;
-    filter_to_writer(input.as_mut(), sink, &opts, disable_seeking, None)
+
+    common::write_output(opts.output.as_deref(), |sink, disable_seeking| {
+        filter_to_writer(input.as_mut(), sink, &opts, disable_seeking, None)
+    })
 }
 
 fn open_remote_filter(
@@ -62,8 +65,8 @@ fn open_remote_filter(
     if bytes >= reader.size().saturating_sub(reader.size() / 10) {
         return Ok(None);
     }
-    source::require_remote_indexed_read_budget(bytes, options, "indexed remote filter")?;
-    let mut input = byte_source::RemoteRangeSource::new(reader);
+    let mut input = byte_source::RemoteRangeSource::new(reader, options);
+    source::require_remote_indexed_read_budget(&input, bytes, "indexed remote filter")?;
     input.set_read_ahead_bytes(0);
     if !common::summary_indexes_all_messages(&mut input, &summary)? {
         return Ok(None);

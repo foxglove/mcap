@@ -40,14 +40,14 @@ class RecordReader {
 
   func nextRecord() throws -> Record? {
     try buffer.withUnsafeBytes { buf in
-      while offset + 9 < buf.count {
+      while offset + 9 <= buf.count {
         let op = buf[offset]
         var recordLength: UInt64 = 0
         withUnsafeMutableBytes(of: &recordLength) { rawLength in
           _ = buf.copyBytes(to: rawLength, from: offset + 1 ..< offset + 9)
         }
         recordLength = UInt64(littleEndian: recordLength)
-        guard offset + 9 + Int(recordLength) <= buf.count else {
+        guard recordLength <= UInt64(buf.count - offset - 9) else {
           return nil
         }
         offset += 9

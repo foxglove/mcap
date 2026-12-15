@@ -135,26 +135,7 @@ impl CatOptions {
                 ),
             }
         }
-        let mut start = args.start_nsecs;
-        if args.start_secs > 0 {
-            start = args
-                .start_secs
-                .checked_mul(1_000_000_000)
-                .context("start seconds timestamp overflows nanoseconds")?;
-        }
-        let mut end = args.end_nsecs;
-        if args.end_secs > 0 {
-            end = args
-                .end_secs
-                .checked_mul(1_000_000_000)
-                .context("end seconds timestamp overflows nanoseconds")?;
-        }
-        // An end of zero means no end bound. Reject a crossed range here, as `filter` does, so
-        // the outcome does not depend on whether the file takes the indexed or linear path.
-        let end = (end != 0).then_some(end);
-        if end.is_some_and(|end| end < start) {
-            bail!("invalid time range query, end-time is before start-time");
-        }
+        let (start, end) = args.time_range.resolve()?;
         Ok(Self {
             topics,
             start,
@@ -1508,10 +1489,7 @@ mod tests {
         CatCommand {
             files: Vec::new(),
             topics: topics.to_string(),
-            start_secs: 0,
-            start_nsecs: 0,
-            end_secs: 0,
-            end_nsecs: 0,
+            time_range: Default::default(),
             format,
             json: false,
         }
@@ -3087,8 +3065,8 @@ mod tests {
     #[test]
     fn from_args_rejects_end_before_start() {
         let mut args = cat_command(CatFormat::Text, "");
-        args.start_nsecs = 10;
-        args.end_nsecs = 5;
+        args.time_range.start = Some("10ns".to_string());
+        args.time_range.end = Some("5ns".to_string());
         let err = CatOptions::from_args(&args, TimeFormat::Auto)
             .expect_err("an end before the start should error");
         assert!(
@@ -3098,10 +3076,10 @@ mod tests {
     }
 
     #[test]
-    fn from_args_rejects_end_secs_before_start_nsecs() {
+    fn from_args_rejects_crossed_bounds_in_different_units() {
         let mut args = cat_command(CatFormat::Text, "");
-        args.start_nsecs = 2_000_000_000;
-        args.end_secs = 1;
+        args.time_range.start = Some("2000ms".to_string());
+        args.time_range.end = Some("1".to_string());
         let err = CatOptions::from_args(&args, TimeFormat::Auto)
             .expect_err("an end before the start should error across units");
         assert!(
@@ -3114,8 +3092,8 @@ mod tests {
     fn from_args_allows_end_equal_to_start() {
         // Equal bounds are an empty range, not a crossed one.
         let mut args = cat_command(CatFormat::Text, "");
-        args.start_nsecs = 10;
-        args.end_nsecs = 10;
+        args.time_range.start = Some("10ns".to_string());
+        args.time_range.end = Some("10ns".to_string());
         let opts = CatOptions::from_args(&args, TimeFormat::Auto)
             .expect("equal start and end should build options");
         assert_eq!(opts.start, 10);
@@ -3125,11 +3103,14 @@ mod tests {
     #[test]
     fn from_args_treats_zero_end_as_unbounded() {
         let mut args = cat_command(CatFormat::Text, "");
-        args.start_nsecs = 10;
-        let opts = CatOptions::from_args(&args, TimeFormat::Auto)
-            .expect("a start with no end should build options");
-        assert_eq!(opts.start, 10);
-        assert_eq!(opts.end, None);
+        args.time_range.start = Some("10ns".to_string());
+        for end in [None, Some("0".to_string()), Some("0ns".to_string())] {
+            args.time_range.end = end;
+            let opts = CatOptions::from_args(&args, TimeFormat::Auto)
+                .expect("a start with no end should build options");
+            assert_eq!(opts.start, 10);
+            assert_eq!(opts.end, None);
+        }
     }
 
     #[test]

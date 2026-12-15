@@ -124,4 +124,42 @@ struct MCAPRandomAccessReaderTests {
 
     #expect(try reader.messageIterator(startTime: 5, endTime: 5).readAll() == [])
   }
+
+  @Test
+  func rejectsMessageLengthBeyondChunk() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer)
+    await writer.start(library: "lib", profile: "prof")
+    let chan = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    await writer.addMessage(Message(channelID: chan, sequence: 0, logTime: 1, publishTime: 1, data: Data([3, 4, 5])))
+    await writer.end()
+
+    let chunkIndex = try #require(try MCAPRandomAccessReader(buffer).chunkIndexes.first)
+    let chunkStart = Int(chunkIndex.chunkStartOffset)
+    let chunkEnd = chunkStart + Int(chunkIndex.chunkLength)
+
+    // Zero the chunk CRC, which follows the opcode, record length, start time, end time, and uncompressed size,
+    // so that the reader does not validate the modified records.
+    let crcOffset = chunkStart + 1 + 8 + 8 + 8 + 8
+    buffer.data.replaceSubrange(crcOffset ..< crcOffset + 4, with: repeatElement(0, count: 4))
+
+    // The message is the last record in the uncompressed chunk. Declare it longer than the chunk.
+    let messageFieldsLength = 2 + 4 + 8 + 8 + 3
+    let lengthOffset = chunkEnd - messageFieldsLength - 8
+    #expect(buffer.data[lengthOffset - 1] == Opcode.message.rawValue)
+    let declaredLength = UInt64(1 << 20)
+    withUnsafeBytes(of: declaredLength.littleEndian) {
+      buffer.data.replaceSubrange(lengthOffset ..< lengthOffset + 8, with: $0)
+    }
+
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(
+      throws: MCAPReadError.readBeyondBounds(
+        offset: chunkIndex.uncompressedSize - UInt64(messageFieldsLength),
+        length: declaredLength
+      )
+    ) {
+      try reader.messageIterator().readAll()
+    }
+  }
 }

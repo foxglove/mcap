@@ -1,6 +1,8 @@
+import struct
 from io import BytesIO
 from math import inf
 
+import pytest
 from mcap_ros2._cdr import CdrReader, CdrWriter, EncapsulationKind
 
 tf2_msg__TFMessage = (
@@ -97,6 +99,26 @@ def test_read_big_endian():
     assert reader.uint64BE() == 0xDEF0000000000000
 
 
+def test_truncated_uint8_array_and_string():
+    reader = CdrReader(b"\x00\x01\x00\x00\x01\x02")
+    with pytest.raises(struct.error):
+        reader.uint8_array(4)
+    assert reader.uint8_array(2) == b"\x01\x02"
+
+    # Length 6 claims "abcde\0" but only "ab" is present
+    reader = CdrReader(b"\x00\x01\x00\x00\x06\x00\x00\x00ab")
+    with pytest.raises(struct.error):
+        reader.string()
+
+    # Length 3 claims "ab\0" but the null terminator is missing
+    reader = CdrReader(b"\x00\x01\x00\x00\x03\x00\x00\x00ab")
+    with pytest.raises(struct.error):
+        reader.string()
+    reader = CdrReader(b"\x00\x01\x00\x00\x03\x00\x00\x00ab\x00")
+    assert reader.string() == "ab"
+    assert reader.decoded_bytes() == 11
+
+
 def test_seeking():
     data = bytes.fromhex(tf2_msg__TFMessage)
     reader = CdrReader(data)
@@ -159,3 +181,27 @@ def test_arrays():
         assert reader.sequence_length() == len(array)
         assert getattr(reader, read_fn)(len(array)) == output
         assert reader.decoded_bytes() == len(data)
+
+
+@pytest.mark.parametrize("kind,order", [(b"\x01", "<"), (b"\x00", ">")])
+def test_arrays_alignment(kind: bytes, order: str):
+    data = (
+        b"\x00"
+        + kind
+        + b"\x00\x00"
+        + struct.pack(f"{order}B x 2h 2x 2d", 7, -2, 3, 1.5, -0.25)
+        + b"\x09\x00\x00\x00"
+        + struct.pack(f"{order}i", -5)
+    )
+    reader = CdrReader(data)
+    assert reader.uint8() == 7
+    assert reader.int16_array(2) == [-2, 3]
+    assert reader.float64_array(2) == [1.5, -0.25]
+    assert reader.uint8() == 9
+    # An empty array reads nothing, so it does not align either
+    assert reader.float64_array(0) == []
+    assert reader.decoded_bytes() == 29
+    assert reader.int32_array(1) == [-5]
+    assert reader.decoded_bytes() == len(data)
+    with pytest.raises(struct.error):
+        reader.float64_array(1)

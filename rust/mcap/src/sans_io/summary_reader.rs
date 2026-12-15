@@ -237,8 +237,11 @@ impl SummaryReader {
                 }
                 State::SeekingToSummary { summary_start } => {
                     if self.pos == *summary_start {
-                        let mut options =
-                            LinearReaderOptions::default().with_skip_start_magic(true);
+                        // A chunk is not allowed in the summary section. Taking it whole
+                        // reports one found there without decompressing it.
+                        let mut options = LinearReaderOptions::default()
+                            .with_skip_start_magic(true)
+                            .with_emit_chunks(true);
                         if let Some(limit) = compute_record_length_limit(
                             self.pos,
                             self.file_size,
@@ -262,6 +265,9 @@ impl SummaryReader {
                     reader, channeler, ..
                 } => match reader.next_event() {
                     Some(Ok(LinearReadEvent::Record { data, opcode })) => {
+                        if opcode == crate::records::op::CHUNK {
+                            return Err(McapError::UnexpectedChunkInSummary);
+                        }
                         match parse_record(opcode, data)?.into_owned() {
                             Record::AttachmentIndex(index) => {
                                 self.summary.attachment_indexes.push(index);
@@ -612,15 +618,49 @@ mod tests {
             "insert requested {max_insert} bytes for a {}-byte file",
             bytes.len()
         );
-        assert_matches!(
-            err,
-            Some(McapError::BadChunkLength {
-                header,
-                available: 40
-            }) if header == 40 + HUGE as u64
-        );
+        // The chunk is refused before its compression string is read.
+        assert_matches!(err, Some(McapError::UnexpectedChunkInSummary));
 
         assert!(Summary::read(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_summary_chunk_is_an_error() {
+        // A Statistics record: its counts, its two times and an empty channel message counts map.
+        let mut statistics = vec![crate::records::op::STATISTICS];
+        statistics.extend_from_slice(&46u64.to_le_bytes());
+        statistics.extend_from_slice(&[0; 46]);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(MAGIC);
+        file.push(crate::records::op::HEADER);
+        file.extend_from_slice(&8u64.to_le_bytes());
+        file.extend_from_slice(&[0; 8]);
+        file.push(crate::records::op::DATA_END);
+        file.extend_from_slice(&4u64.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+
+        // The summary section is one uncompressed chunk that holds the Statistics record.
+        let summary_start = file.len() as u64;
+        file.push(crate::records::op::CHUNK);
+        file.extend_from_slice(&(40 + statistics.len() as u64).to_le_bytes());
+        file.extend_from_slice(&[0; 16]); // message start and end times
+        file.extend_from_slice(&(statistics.len() as u64).to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes()); // no CRC
+        file.extend_from_slice(&0u32.to_le_bytes()); // empty compression string
+        file.extend_from_slice(&(statistics.len() as u64).to_le_bytes());
+        file.extend_from_slice(&statistics);
+
+        file.push(crate::records::op::FOOTER);
+        file.extend_from_slice(&20u64.to_le_bytes());
+        file.extend_from_slice(&summary_start.to_le_bytes());
+        file.extend_from_slice(&[0; 12]);
+        file.extend_from_slice(MAGIC);
+
+        assert_matches!(
+            Summary::read(&file),
+            Err(McapError::UnexpectedChunkInSummary)
+        );
     }
 
     #[test]

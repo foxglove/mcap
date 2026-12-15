@@ -9,6 +9,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChannelCounts(t *testing.T) {
+	t.Run("no statistics record", func(t *testing.T) {
+		info := &Info{Channels: map[uint16]*Channel{1: {ID: 1, Topic: "/foo"}}}
+		assert.Empty(t, info.ChannelCounts())
+	})
+	t.Run("statistics count a channel with no channel record", func(t *testing.T) {
+		info := &Info{
+			Statistics: &Statistics{ChannelMessageCounts: map[uint16]uint64{1: 10, 2: 20}},
+			Channels:   map[uint16]*Channel{1: {ID: 1, Topic: "/foo"}},
+		}
+		assert.Equal(t, map[string]uint64{"/foo": 10}, info.ChannelCounts())
+	})
+}
+
 func TestGetUint16(t *testing.T) {
 	buf := make([]byte, 2)
 	binary.LittleEndian.PutUint16(buf, 123)

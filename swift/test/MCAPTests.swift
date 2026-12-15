@@ -55,4 +55,128 @@ struct MCAPTests {
     let error = #expect(throws: MCAPReadError.self) { try reader.nextRecord() }
     #expect(error == MCAPReadError.invalidCRC(expected: 12345, actual: 1_438_416_925))
   }
+
+  /// Builds a file whose only chunk holds `chunkRecords`, then returns the opcodes the streamed reader emits.
+  private func streamedOpcodes(chunkRecords: Data) throws -> [Opcode] {
+    var buffer = Data()
+    buffer.append(mcapMagic)
+    Header(profile: "", library: "").serialize(to: &buffer)
+    Chunk(
+      messageStartTime: 0,
+      messageEndTime: 0,
+      uncompressedSize: UInt64(chunkRecords.count),
+      uncompressedCRC: 0,
+      compression: "",
+      records: chunkRecords
+    ).serialize(to: &buffer)
+    DataEnd(dataSectionCRC: 0).serialize(to: &buffer)
+    Footer(summaryStart: 0, summaryOffsetStart: 0, summaryCRC: 0).serialize(to: &buffer)
+    buffer.append(mcapMagic)
+
+    let reader = MCAPStreamedReader()
+    reader.append(buffer)
+    var opcodes: [Opcode] = []
+    while let record = try reader.nextRecord() {
+      opcodes.append(type(of: record).opcode)
+    }
+    return opcodes
+  }
+
+  /// A private record (opcode 0x80) with the given content, which readers skip.
+  private func privateRecord(_ content: [UInt8]) -> Data {
+    var data = Data([0x80])
+    withUnsafeBytes(of: UInt64(content.count).littleEndian) { data.append(contentsOf: $0) }
+    data.append(contentsOf: content)
+    return data
+  }
+
+  @Test
+  func readsEmptyChunk() throws {
+    #expect(try streamedOpcodes(chunkRecords: Data()) == [.header, .dataEnd, .footer])
+  }
+
+  @Test
+  func readsChunkEndingWithSkippedRecord() throws {
+    var records = Data()
+    Schema(id: 1, name: "Example", encoding: "c", data: Data([4, 5, 6])).serialize(to: &records)
+    records.append(privateRecord([1, 2, 3]))
+    #expect(try streamedOpcodes(chunkRecords: records) == [.header, .schema, .dataEnd, .footer])
+  }
+
+  @Test
+  func readsChunkEndingWithEmptySkippedRecord() throws {
+    var records = Data()
+    Schema(id: 1, name: "Example", encoding: "c", data: Data([4, 5, 6])).serialize(to: &records)
+    records.append(privateRecord([]))
+    #expect(try streamedOpcodes(chunkRecords: records) == [.header, .schema, .dataEnd, .footer])
+  }
+
+  @Test
+  func rejectsTruncatedRecordInChunk() throws {
+    var records = Data()
+    Schema(id: 1, name: "Example", encoding: "c", data: Data([4, 5, 6])).serialize(to: &records)
+    records.append(contentsOf: [0x80, 5, 0])
+    let error = #expect(throws: MCAPReadError.self) { try streamedOpcodes(chunkRecords: records) }
+    #expect(error == MCAPReadError.extraneousDataInChunk(length: 3))
+  }
+
+  @Test
+  func writesSchemasAndChannelsWhenLastChunkHasNoMessages() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer, MCAPWriter.Options(repeatSchemas: false, repeatChannels: false, chunkSize: 1))
+    await writer.start(library: "", profile: "")
+    let schema = await writer.addSchema(name: "Example", encoding: "c", data: Data([4, 5, 6]))
+    let channel = await writer.addChannel(schemaID: schema, topic: "example", messageEncoding: "a", metadata: [:])
+    await writer.addMessage(Message(channelID: channel, sequence: 0, logTime: 1, publishTime: 1, data: Data([1])))
+    // The message above filled the chunk, so no later chunk holds these.
+    let lateSchema = await writer.addSchema(name: "Late", encoding: "c", data: Data())
+    _ = await writer.addChannel(schemaID: lateSchema, topic: "late", messageEncoding: "a", metadata: [:])
+    await writer.end()
+
+    let reader = MCAPStreamedReader()
+    reader.append(buffer.data)
+    var topics: [String] = []
+    var schemaNames: [String] = []
+    while let record = try reader.nextRecord() {
+      if let channel = record as? Channel { topics.append(channel.topic) }
+      if let schema = record as? Schema { schemaNames.append(schema.name) }
+    }
+    #expect(topics == ["example", "late"])
+    #expect(schemaNames == ["Example", "Late"])
+  }
+
+  @Test
+  func rejectsRecordLengthBeyondBuffer() throws {
+    var data = Data()
+    Message(channelID: 1, sequence: 2, logTime: 3, publishTime: 4, data: Data([5, 6])).serialize(to: &data)
+
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: UInt64(data.count), length: 1)) {
+      try Message.deserializing(from: data, at: data.count)
+    }
+
+    // Bytes 1 through 8 hold the record length.
+    data[1] = 0xFF
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: 9, length: 255)) {
+      try Message.deserializing(from: data)
+    }
+
+    data.replaceSubrange(1 ..< 9, with: repeatElement(0xFF, count: 8))
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: 9, length: .max)) {
+      try Message.deserializing(from: data)
+    }
+    let reader = MCAPStreamedReader()
+    reader.append(mcapMagic + data)
+    #expect(try reader.nextRecord() == nil)
+  }
+
+  @Test
+  func rejectsMapLengthBeyondBuffer() throws {
+    var data = Data()
+    Channel(id: 1, schemaID: 0, topic: "", messageEncoding: "", metadata: ["a": "b"]).serializeFields(to: &data)
+    // The metadata byte length follows the id, schema id, and two empty strings.
+    data[12] = 0xFF
+    #expect(throws: MCAPReadError.dataLengthBeyondBounds) {
+      try Channel.deserializingFields(from: data)
+    }
+  }
 }

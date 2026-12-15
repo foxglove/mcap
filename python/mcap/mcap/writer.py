@@ -69,7 +69,8 @@ class Writer:
     """
     Writes MCAP data.
 
-    :param output: A filename or stream to write to.
+    :param output: A filename or blocking binary stream, including a pipe. Offsets are
+        relative to the start of the MCAP, so write all records through this writer.
     :param chunk_size: The maximum size of individual data chunks in a chunked file.
     :param compression: Compression to apply to chunk data, if any.
     :param index_types: Indexes to write to the file. See IndexType for possibilities.
@@ -95,13 +96,16 @@ class Writer:
         enable_data_crcs: bool = False,
     ):
         self.__should_close = False
+        self.__owned_buffer = None
         if isinstance(output, str):
             self.__stream = open(output, "wb")
             self.__should_close = True
         elif isinstance(output, RawIOBase):
-            self.__stream = BufferedWriter(output)
+            self.__owned_buffer = BufferedWriter(output)
+            self.__stream = self.__owned_buffer
         else:
             self.__stream = output
+        self.__offset = 0
         self.__record_builder = RecordBuilder()
         self.__attachment_indexes: list[AttachmentIndex] = []
         self.__metadata_indexes: list[MetadataIndex] = []
@@ -156,7 +160,7 @@ class Writer:
         :param data: Attachment data.
         """
         self.__flush()
-        offset = self.__stream.tell()
+        offset = self.__offset
         self.__statistics.attachment_count += 1
         attachment = Attachment(
             create_time=create_time,
@@ -241,7 +245,7 @@ class Writer:
         :param data: Key-value metadata.
         """
         self.__flush()
-        offset = self.__stream.tell()
+        offset = self.__offset
         self.__statistics.metadata_count += 1
         metadata = Metadata(name=name, metadata=data)
         metadata.write(self.__record_builder)
@@ -258,11 +262,20 @@ class Writer:
         not close the underlying output stream.
         """
         self.__finalize_chunk()
+        # Unchunked channels and schemas are buffered until the next flush. Write them first so
+        # they are part of the data section CRC stored in the DataEnd record.
+        self.__flush()
+        # Schemas and channels registered since the last chunk was written have no message to
+        # share a chunk with, and a chunk with no messages is not written. Write them to the
+        # data section directly, so that they are not left out of it.
+        if self.__chunk_builder and self.__chunk_builder.count:
+            self.__write_data(self.__chunk_builder.end())
+            self.__chunk_builder.reset()
 
         DataEnd(self.__data_section_crc).write(self.__record_builder)
         self.__flush()
 
-        summary_start = self.__stream.tell()
+        summary_start = self.__offset
         summary_builder = RecordBuilder()
 
         if self.__repeat_schemas:
@@ -360,7 +373,7 @@ class Writer:
                 summary_crc,
             )
 
-        self.__stream.write(summary_data)
+        self.__write(summary_data)
 
         Footer(
             summary_start=0 if summary_length == 0 else summary_start,
@@ -369,9 +382,12 @@ class Writer:
         ).write(self.__record_builder)
 
         self.__flush()
-        self.__stream.write(MCAP0_MAGIC)
+        self.__write(MCAP0_MAGIC)
         if self.__should_close:
             self.__stream.close()
+        elif self.__owned_buffer is not None:
+            # Flush our buffer and leave the caller's raw stream open.
+            self.__owned_buffer.detach()
 
     def register_channel(
         self,
@@ -396,7 +412,7 @@ class Writer:
             topic=topic,
             message_encoding=message_encoding,
             schema_id=schema_id,
-            metadata=metadata,
+            metadata=dict(metadata),
         )
         self.__channels[channel_id] = channel
         self.__statistics.channel_count += 1
@@ -437,7 +453,7 @@ class Writer:
         :param library: Free-form string for writer to specify its name, version, or other
             information for use in debugging.
         """
-        self.__stream.write(MCAP0_MAGIC)
+        self.__write(MCAP0_MAGIC)
         if self.__enable_data_crcs:
             self.__data_section_crc = zlib.crc32(MCAP0_MAGIC, self.__data_section_crc)
         Header(profile, library).write(self.__record_builder)
@@ -446,11 +462,16 @@ class Writer:
     def __flush(self):
         self.__write_data(self.__record_builder.end())
 
+    def __write(self, data: Union[bytes, bytearray]):
+        self.__stream.write(data)
+        # Byte count, not len(): unchunked message data can be a numpy array or array.array.
+        self.__offset += memoryview(data).nbytes  # cspell:disable-line
+
     def __write_data(self, data: Union[bytes, bytearray]):
         """Writes to the data section, keeping its CRC up to date."""
         if self.__enable_data_crcs:
             self.__data_section_crc = zlib.crc32(data, self.__data_section_crc)
-        self.__stream.write(data)
+        self.__write(data)
 
     def __finalize_chunk(self):
         if not self.__chunk_builder:
@@ -477,7 +498,7 @@ class Writer:
         uncompressed_crc = zlib.crc32(chunk_data) if self.__enable_crcs else 0
 
         self.__flush()
-        chunk_start_offset = self.__stream.tell()
+        chunk_start_offset = self.__offset
         # The chunk header goes through the record builder and the (large) data straight
         # to the stream.
         record_builder = self.__record_builder
@@ -510,7 +531,7 @@ class Writer:
         )
 
         self.__flush()
-        message_index_start_offset = self.__stream.tell()
+        message_index_start_offset = self.__offset
 
         if self.__index_types & IndexType.MESSAGE:
             for id, index in self.__chunk_builder.message_indices.items():

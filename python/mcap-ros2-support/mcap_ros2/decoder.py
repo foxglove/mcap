@@ -1,7 +1,7 @@
 """Decoder class for decoding ROS2 messages from MCAP files."""
 
 import warnings
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from mcap.decoder import DecoderFactory as McapDecoderFactory
 from mcap.exceptions import McapError
@@ -24,7 +24,7 @@ class DecoderFactory(McapDecoderFactory):
     """
 
     def __init__(self) -> None:
-        self._decoders: Dict[int, DecoderFunction] = {}
+        self._decoders: Dict[int, Tuple[str, bytes, DecoderFunction]] = {}
 
     def decoder_for(
         self, message_encoding: str, schema: Optional[Schema]
@@ -36,15 +36,16 @@ class DecoderFactory(McapDecoderFactory):
         ):
             return None
 
-        decoder = self._decoders.get(schema.id)
-        if decoder is None:
-            type_dict = generate_dynamic(  # type: ignore
-                schema.name, schema.data.decode()
-            )
-            if schema.name not in type_dict:
-                raise McapROS2DecodeError(f'schema parsing failed for "{schema.name}"')
-            decoder = type_dict[schema.name]
-            self._decoders[schema.id] = decoder
+        # Schema IDs are local to a file. A factory can serve multiple readers.
+        cached = self._decoders.get(schema.id)
+        if cached is not None and cached[0] == schema.name and cached[1] == schema.data:
+            return cached[2]
+
+        type_dict = generate_dynamic(schema.name, schema.data.decode())  # type: ignore
+        if schema.name not in type_dict:
+            raise McapROS2DecodeError(f'schema parsing failed for "{schema.name}"')
+        decoder = type_dict[schema.name]
+        self._decoders[schema.id] = (schema.name, schema.data, decoder)
         return decoder
 
 
