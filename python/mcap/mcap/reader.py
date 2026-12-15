@@ -195,7 +195,7 @@ class McapReader(ABC):
         self,
         decoder_factories: Iterable[DecoderFactory] = (),
     ):
-        self._decoder_factories = decoder_factories
+        self._decoder_factories = tuple(decoder_factories)
         self._decoders: dict[int, Callable[[bytes], Any]] = {}
 
     @abstractmethod
