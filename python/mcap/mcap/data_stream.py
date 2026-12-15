@@ -2,7 +2,7 @@ import struct
 import zlib
 from typing import IO, Optional, Union
 
-from .exceptions import EndOfFile
+from .exceptions import EndOfFile, McapError
 from .opcode import Opcode
 
 _U8 = struct.Struct("<B")
@@ -25,14 +25,43 @@ class ReadDataStream:
         return self._count
 
     def read(self, length: int) -> bytes:
-        if length == 0:
-            return b""
+        if length <= 0:
+            if length == 0:
+                return b""
+            raise McapError("record exceeds its declared length")
 
         data = self._stream.read(length)
-        self._count += len(data)
+        try:
+            complete = len(data) == length
+        except TypeError:
+            # A non-blocking stream returns None when it has no data yet.
+            raise BlockingIOError("MCAP reads require a blocking stream") from None
+        if not complete:
+            data = self._read_rest(data, length)
+        self._count += length
         if self._crc is not None:
             self._crc = zlib.crc32(data, self._crc)
-        if data == b"":
+        return data
+
+    def _read_rest(self, data: bytes, length: int) -> bytes:
+        """Completes a read that came up short. An unbuffered stream may return fewer
+        bytes than requested before the end of the file, so only an empty read means
+        the end."""
+        parts = [data]
+        remaining = length - len(data)
+        while data and remaining > 0:
+            data = self._stream.read(remaining)
+            if data is None:
+                raise BlockingIOError("MCAP reads require a blocking stream")
+            parts.append(data)
+            remaining -= len(data)
+        if remaining < 0:
+            raise McapError("stream returned more bytes than requested")
+        data = b"".join(parts)
+        if remaining:
+            self._count += len(data)
+            if self._crc is not None:
+                self._crc = zlib.crc32(data, self._crc)
             raise EndOfFile()
         return data
 
