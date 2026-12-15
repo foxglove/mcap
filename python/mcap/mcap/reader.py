@@ -20,7 +20,12 @@ from typing import (
 from ._message_queue import KeyedMessage, LogTimeOrderQueue
 from .data_stream import ReadDataStream, RecordBuilder
 from .decoder import DecoderFactory
-from .exceptions import DecoderNotFoundError, EndOfFile, McapError
+from .exceptions import (
+    DecoderNotFoundError,
+    EndOfFile,
+    McapError,
+    RecordLengthLimitExceeded,
+)
 from .opcode import Opcode
 from .records import (
     Attachment,
@@ -452,8 +457,17 @@ class SeekingReader(McapReader):
         next chunk is read. Freeing it before the next buffer is allocated let glibc's
         allocator return the memory to the system, and every chunk read then faulted
         its buffer back in page by page, which doubled the time of a chunked read."""
-        self._stream.seek(chunk_index.chunk_start_offset + 1 + 8, io.SEEK_SET)
-        chunk = Chunk.read(ReadDataStream(self._stream))
+        self._stream.seek(chunk_index.chunk_start_offset + 1, io.SEEK_SET)
+        stream = ReadDataStream(self._stream)
+        record_length = stream.read8()
+        if (
+            self._record_size_limit is not None
+            and record_length > self._record_size_limit
+        ):
+            raise RecordLengthLimitExceeded(
+                Opcode.CHUNK, record_length, self._record_size_limit
+            )
+        chunk = Chunk.read(stream)
         data = _get_chunk_data(chunk, validate_crc=self._validate_crcs)
         records = _parse_chunk_records(data)
         channels = summary.channels
