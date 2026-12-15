@@ -1733,7 +1733,7 @@ impl<W: Write + Seek> ChunkWriter<W> {
                 Ok(offsets) => offsets,
                 Err(err) => return Err((sink.inner, err)),
             };
-        let sink = CountingCrcWriter::new(sink, calculate_chunk_crcs);
+        let sink = CountingCrcWriter::new(sink, pre_chunk_crc.is_some());
 
         let compressor = match compression {
             #[cfg(feature = "zstd")]
