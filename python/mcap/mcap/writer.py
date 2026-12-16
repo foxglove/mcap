@@ -350,7 +350,9 @@ class Writer:
             )
 
         summary_offset_start = (
-            summary_start + summary_builder.count if self.__use_summary_offsets else 0
+            summary_start + summary_builder.count
+            if self.__use_summary_offsets and self.__summary_offsets
+            else 0
         )
         if self.__use_summary_offsets:
             for offset in self.__summary_offsets:
