@@ -28,7 +28,7 @@
     "protobufjs": "^7.6.5",
     "tsx": "4.23.5",
     "typescript": "5.9.3",
-    "vite": "8.3.5",
+    "vite": "8.3.8",
     "vitest": "5.1.0"
   },
   "dependencies": {
