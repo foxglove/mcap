@@ -1188,6 +1188,15 @@ func TestExplicitTimeRangeBounds(t *testing.T) {
 	// The deprecated options must keep their exact historical behavior.
 	//nolint:staticcheck // intentionally exercising deprecated options
 	assert.Equal(t, []uint64{3, 4}, logTimes(t, AfterNanos(3), BeforeNanos(5)))
+	// The deprecated int64 options must still limit the range on their own and together.
+	//nolint:staticcheck // intentionally exercising deprecated options
+	assert.Equal(t, []uint64{3, 4, 5, 6}, logTimes(t, After(3)))
+	//nolint:staticcheck // intentionally exercising deprecated options
+	assert.Equal(t, []uint64{1, 2, 3, 4}, logTimes(t, Before(5)))
+	//nolint:staticcheck // intentionally exercising deprecated options
+	assert.Equal(t, []uint64{3, 4}, logTimes(t, After(3), Before(5)))
+	//nolint:staticcheck // intentionally exercising deprecated options
+	crossedErr(t, After(5), Before(3))
 }
 
 func TestMaxTimestampBound(t *testing.T) {
