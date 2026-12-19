@@ -180,17 +180,7 @@ type ReadOpt func(*ReadOptions) error
 // Deprecated: the int64 argument does not permit the full range of possible message timestamps,
 // use AfterNanos instead.
 func After(start int64) ReadOpt {
-	return func(ro *ReadOptions) error {
-		// Set the Nanos field directly: Finalize only copies End into EndNanos when EndNanos is
-		// zero, and Messages() starts it at math.MaxUint64. A crossed range is rejected once all
-		// options are applied.
-		ro.Start = start
-		ro.StartNanos = 0
-		if start > 0 {
-			ro.StartNanos = uint64(start)
-		}
-		return nil
-	}
+	return StartingAtNanos(uint64(max(start, 0)))
 }
 
 // Before limits messages yielded by the reader to those with log times before this timestamp.
@@ -198,13 +188,10 @@ func After(start int64) ReadOpt {
 // Deprecated: the int64 argument does not permit the full range of possible message timestamps,
 // use BeforeNanos instead.
 func Before(end int64) ReadOpt {
-	return func(ro *ReadOptions) error {
-		ro.End = end
-		if end > 0 {
-			ro.EndNanos = uint64(end)
-		}
-		return nil
+	if end <= 0 {
+		return func(*ReadOptions) error { return nil }
 	}
+	return EndingBeforeNanos(uint64(end))
 }
 
 // StartingAtNanos limits messages yielded by the reader to those with log times at or after this
