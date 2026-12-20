@@ -238,6 +238,9 @@ func getTopics(db *sql.DB) ([]topicsRecord, error) {
 			topics = append(topics, record)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read topics: %w", err)
+	}
 	return topics, nil
 }
 
@@ -261,6 +264,9 @@ func transformMessages(db *sql.DB, f func(*sql.Rows) error) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to read messages: %w", err)
 	}
 	return nil
 }
