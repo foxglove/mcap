@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
 use mcap::records::{self, Record};
-use mcap::sans_io::{LinearReadEvent, LinearReader as SansIoReader, LinearReaderOptions};
+use mcap::sans_io::LinearReaderOptions;
+
+use crate::byte_source::{self, ByteSource};
 
 const FOOTER_RECORD_LEN: usize = 1 + 8 + 8 + 8 + 4;
 pub(crate) const FOOTER_RECORD_AND_END_MAGIC_LEN: usize = FOOTER_RECORD_LEN + mcap::MAGIC.len();
@@ -33,17 +35,19 @@ pub struct ParsedMcap {
     pub metadata_indexes: Vec<records::MetadataIndex>,
 }
 
+/// Parses `source` from its summary section, or with a scan of the whole file when it has none.
+/// With `scan_without_statistics`, a summary that lacks a statistics record is also scanned.
 pub fn parse_mcap_with_scan_fallback(
-    mcap: &[u8],
+    source: &mut dyn ByteSource,
     scan_without_statistics: bool,
 ) -> Result<ParsedMcap> {
-    let header = read_header(mcap)?;
-    if let Some(parsed_from_summary) = parse_mcap_from_summary(mcap, header.clone())? {
+    let header = byte_source::read_header(source)?;
+    if let Some(parsed_from_summary) = parse_mcap_from_summary(source, header.clone())? {
         if scan_without_statistics && parsed_from_summary.statistics.is_none() {
             eprintln!(
                 "Warning: Statistics record not available; full scan may be slow. Run `mcap doctor` for details."
             );
-            return parse_mcap_linear(mcap, header);
+            return parse_mcap_linear(source, header);
         }
         return Ok(parsed_from_summary);
     }
@@ -51,41 +55,30 @@ pub fn parse_mcap_with_scan_fallback(
     eprintln!(
         "Warning: summary section not available; full scan may be slow. Run `mcap doctor` for details."
     );
-    parse_mcap_linear(mcap, header)
+    parse_mcap_linear(source, header)
 }
 
+/// Reads the leading header record of an in-memory file.
+#[cfg(test)]
 pub(crate) fn read_header(mcap: &[u8]) -> Result<Option<records::Header>> {
-    let mut reader = mcap::read::LinearReader::new(mcap)?;
-    match reader.next() {
-        Some(Ok(Record::Header(header))) => Ok(Some(header)),
-        Some(Ok(_)) | None => Ok(None),
-        Some(Err(err)) => Err(err.into()),
-    }
+    byte_source::read_header(&mut byte_source::MemorySource::new(mcap.to_vec()))
 }
 
+/// Parses the summary section record by record, so a damaged summary offset fails at the first
+/// bad record instead of reading everything after it.
 fn parse_mcap_from_summary(
-    mcap: &[u8],
+    source: &mut dyn ByteSource,
     header: Option<records::Header>,
 ) -> Result<Option<ParsedMcap>> {
-    let footer = mcap::read::footer(mcap)?;
-    if footer.summary_start == 0 {
-        return Ok(None);
-    }
-
-    let footer_start = mcap
-        .len()
-        .checked_sub(FOOTER_RECORD_AND_END_MAGIC_LEN)
-        .context("input is too short to contain a footer")?;
-    let summary_start =
-        usize::try_from(footer.summary_start).context("summary offset is too large")?;
-    if summary_start > footer_start {
-        return Err(mcap::McapError::UnexpectedEof.into());
-    }
-
-    Ok(Some(parsed_mcap_from_summary_section(
+    let mut out = ParsedMcap {
         header,
-        &mcap[summary_start..footer_start],
-    )?))
+        summary_available: true,
+        ..ParsedMcap::default()
+    };
+    let has_summary = byte_source::for_each_summary_record(source, |opcode, data| {
+        collect_record(&mut out, mcap::parse_record(opcode, data)?, None)
+    })?;
+    Ok(has_summary.then_some(out))
 }
 
 pub(crate) fn parsed_mcap_from_summary_section(
@@ -329,7 +322,10 @@ fn collect_metadata_indexes_from_byte_source(
     Ok(indexes)
 }
 
-fn parse_mcap_linear(mcap: &[u8], header: Option<records::Header>) -> Result<ParsedMcap> {
+fn parse_mcap_linear(
+    source: &mut dyn ByteSource,
+    header: Option<records::Header>,
+) -> Result<ParsedMcap> {
     let mut out = ParsedMcap {
         header,
         message_count: Some(0),
@@ -337,7 +333,7 @@ fn parse_mcap_linear(mcap: &[u8], header: Option<records::Header>) -> Result<Par
         metadata_count: Some(0),
         ..ParsedMcap::default()
     };
-    scan_top_level_records(mcap, |record, offset, length| {
+    scan_top_level_records(source, |record, offset, length| {
         if let Record::Chunk { header, data } = record {
             for nested_record in mcap::read::ChunkReader::new(header, data.as_ref())? {
                 collect_record(&mut out, nested_record?, None)?;
@@ -351,42 +347,26 @@ fn parse_mcap_linear(mcap: &[u8], header: Option<records::Header>) -> Result<Par
     Ok(out)
 }
 
-fn scan_top_level_records<F>(mcap: &[u8], mut process: F) -> Result<()>
+/// Passes each top-level record to `process` with its offset in the file and its length.
+fn scan_top_level_records<F>(source: &mut dyn ByteSource, mut process: F) -> Result<()>
 where
     F: FnMut(Record<'_>, u64, u64) -> Result<()>,
 {
-    let mut reader = SansIoReader::new_with_options(
-        LinearReaderOptions::default()
-            .with_emit_chunks(true)
-            .with_record_length_limit(mcap.len()),
-    );
-    let mut remaining = mcap;
     let mut next_record_offset = mcap::MAGIC.len() as u64;
-
-    while let Some(event) = reader.next_event() {
-        match event? {
-            LinearReadEvent::ReadRequest(need) => {
-                let read = need.min(remaining.len());
-                let dst = reader.insert(read);
-                dst.copy_from_slice(&remaining[..read]);
-                reader.notify_read(read);
-                remaining = &remaining[read..];
-            }
-            LinearReadEvent::Record { opcode, data } => {
-                let record_offset = next_record_offset;
-                let record_length =
-                    crate::byte_source::RECORD_PREFIX_LEN as u64 + data.len() as u64;
-                next_record_offset += record_length;
-                process(
-                    mcap::parse_record(opcode, data)?,
-                    record_offset,
-                    record_length,
-                )?;
-            }
-        }
-    }
-
-    Ok(())
+    byte_source::for_each_linear_record(
+        source,
+        LinearReaderOptions::default().with_emit_chunks(true),
+        |opcode, data| {
+            let record_offset = next_record_offset;
+            let record_length = byte_source::RECORD_PREFIX_LEN as u64 + data.len() as u64;
+            next_record_offset += record_length;
+            process(
+                mcap::parse_record(opcode, data)?,
+                record_offset,
+                record_length,
+            )
+        },
+    )
 }
 
 fn collect_record(
@@ -1288,7 +1268,8 @@ mod tests {
             (schema_id, channel_id)
         };
 
-        let parsed = parse_mcap_with_scan_fallback(&buffer, false).expect("parse mcap");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), false)
+            .expect("parse mcap");
         assert!(parsed.header.is_some());
         assert!(parsed.channels.contains_key(&channel_id));
         assert!(parsed.schemas.contains_key(&schema_id));
@@ -1326,12 +1307,13 @@ mod tests {
         };
 
         let summary_only =
-            parse_mcap_with_scan_fallback(&buffer, false).expect("parse mcap from summary");
+            parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), false)
+                .expect("parse mcap from summary");
         assert!(summary_only.statistics.is_none());
         assert_eq!(summary_only.message_count, None);
 
-        let parsed =
-            parse_mcap_with_scan_fallback(&buffer, true).expect("parse mcap with scan fallback");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), true)
+            .expect("parse mcap with scan fallback");
         assert!(parsed.statistics.is_none());
         assert_eq!(parsed.message_count, Some(2));
         assert_eq!(parsed.message_start_time, Some(10));
@@ -1353,8 +1335,8 @@ mod tests {
             writer.finish().expect("finish writer");
         }
 
-        let parsed =
-            parse_mcap_with_scan_fallback(&buffer, true).expect("parse mcap with scan fallback");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), true)
+            .expect("parse mcap with scan fallback");
         assert!(parsed.statistics.is_none());
         assert_eq!(parsed.message_count, Some(0));
         assert_eq!(parsed.attachment_count, Some(0));
@@ -1391,7 +1373,8 @@ mod tests {
             (schema_id, channel_id)
         };
 
-        let parsed = parse_mcap_with_scan_fallback(&buffer, false).expect("parse mcap");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), false)
+            .expect("parse mcap");
         assert!(parsed.header.is_some());
         assert!(parsed.channels.contains_key(&channel_id));
         assert!(parsed.schemas.contains_key(&schema_id));
@@ -1400,7 +1383,8 @@ mod tests {
     #[test]
     fn parse_mcap_linear_collects_unindexed_attachment_and_metadata_offsets() {
         let buffer = write_unindexed_attachment_and_metadata(false);
-        let parsed = parse_mcap_with_scan_fallback(&buffer, false).expect("parse mcap");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), false)
+            .expect("parse mcap");
 
         assert_eq!(parsed.attachment_indexes.len(), 1);
         assert_eq!(parsed.metadata_indexes.len(), 1);
@@ -1417,7 +1401,8 @@ mod tests {
     #[test]
     fn collect_linear_indexes_finds_records_when_summary_indexes_are_omitted() {
         let buffer = write_unindexed_attachment_and_metadata(true);
-        let parsed = parse_mcap_with_scan_fallback(&buffer, false).expect("parse mcap");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), false)
+            .expect("parse mcap");
         assert!(parsed.attachment_indexes.is_empty());
         assert!(parsed.metadata_indexes.is_empty());
 
@@ -1515,7 +1500,8 @@ mod tests {
             (schema_id, channel_id)
         };
 
-        let parsed = parse_mcap_with_scan_fallback(&buffer, false).expect("parse mcap");
+        let parsed = parse_mcap_with_scan_fallback(&mut MemorySource::new(buffer.clone()), false)
+            .expect("parse mcap");
         let channel = parsed
             .channels
             .get(&channel_id)
@@ -1574,6 +1560,55 @@ mod tests {
     }
 
     #[test]
+    fn damaged_summary_offset_fails_at_the_first_bad_record() {
+        // One unchunked message with a payload of 0xFF bytes. A record read from inside the
+        // payload declares a length near u64::MAX.
+        let mut buffer = Vec::new();
+        {
+            let mut writer = mcap::WriteOptions::new()
+                .use_chunks(false)
+                .create(std::io::Cursor::new(&mut buffer))
+                .expect("create writer");
+            let channel_id = writer
+                .add_channel(0, "/demo", "raw", &BTreeMap::new())
+                .expect("add channel");
+            writer
+                .write_to_known_channel(
+                    &mcap::records::MessageHeader {
+                        channel_id,
+                        sequence: 0,
+                        log_time: 0,
+                        publish_time: 0,
+                    },
+                    &vec![0xFF; 64 * 1024],
+                )
+                .expect("write message");
+            writer.finish().expect("finish writer");
+        }
+        let payload_start = buffer
+            .windows(64)
+            .position(|window| window.iter().all(|byte| *byte == 0xFF))
+            .expect("payload in file");
+        let summary_start = payload_start as u64 + 32;
+        let footer_start = buffer.len() - super::FOOTER_RECORD_AND_END_MAGIC_LEN;
+        buffer[footer_start + 9..footer_start + 17].copy_from_slice(&summary_start.to_le_bytes());
+        let section_len = footer_start as u64 - summary_start;
+
+        let mut bytes_read = 0u64;
+        let mut source = InstrumentedSource::new(buffer, |_, bytes: &[u8]| {
+            bytes_read += bytes.len() as u64;
+            Ok(())
+        });
+        parse_mcap_with_scan_fallback(&mut source, false)
+            .expect_err("a record length near u64::MAX should be refused");
+        drop(source);
+        assert!(
+            bytes_read < section_len / 8,
+            "read {bytes_read} bytes of a {section_len}-byte section"
+        );
+    }
+
+    #[test]
     fn parse_mcap_from_summary_accepts_empty_summary() {
         let mut buffer = Vec::new();
         {
@@ -1581,7 +1616,8 @@ mod tests {
             writer.finish().expect("finish writer");
         }
 
-        let parsed = parse_mcap_from_summary(&buffer, None).expect("parse from summary");
+        let parsed = parse_mcap_from_summary(&mut MemorySource::new(buffer), None)
+            .expect("parse from summary");
         assert!(parsed.is_some());
         let parsed = parsed.expect("parsed summary output");
         if let Some(stats) = &parsed.statistics {
