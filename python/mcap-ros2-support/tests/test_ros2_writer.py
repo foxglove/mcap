@@ -1,9 +1,12 @@
+import math
 import struct
+import warnings
 from array import array
 from io import BytesIO
 
 import numpy as np
 import pytest
+from mcap_ros2._dynamic import serialize_dynamic
 from mcap_ros2.decoder import DecoderFactory
 from mcap_ros2.writer import Writer as Ros2Writer
 
@@ -517,3 +520,71 @@ def test_write_omitted_field_named_like_a_dict_method():
     assert decoded.items == ""
     assert decoded.keys == 1.5
     assert list(decoded.values) == []
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    ["int8", "int16", "int32", "int64", "uint16", "uint32", "float32", "float64"],
+)
+@pytest.mark.parametrize("shape", ["[]", "[4]", "[<=3]"])
+def test_write_numpy_raw_array_matches_list(field_type, shape):
+    # Native-endian buffers of the field's type are copied without coercion; the
+    # encoding must match the element-by-element path, including alignment
+    encode = serialize_dynamic("t/M", f"uint8 pre\n{field_type}{shape} data")["t/M"]
+    values = np.arange(-2, 4).astype(field_type)
+    for data in (values, values[::2]):
+        assert encode({"pre": 1, "data": data}) == encode(
+            {"pre": 1, "data": data.tolist()}
+        )
+
+
+def test_write_numpy_array_falls_back_to_coercion():
+    # Big-endian, mismatched dtypes and short fixed-size arrays use the coercion path
+    big_endian = np.array([1.5, 2.5], dtype=">f8")
+    decoded = _write_one("float64[] values", {"values": big_endian})
+    assert list(decoded.values) == [1.5, 2.5]
+    int_values = np.array([1, 2], dtype=np.int64)
+    decoded = _write_one("int32[] values", {"values": int_values})
+    assert list(decoded.values) == [1, 2]
+    short = np.array([1.5, 2.5])
+    decoded = _write_one("float64[3] values", {"values": short})
+    assert list(decoded.values) == [1.5, 2.5, 0.0]
+    bools = np.array([True, False])
+    decoded = _write_one("bool[] values", {"values": bools})
+    assert list(decoded.values) == [True, False]
+    # numpy cannot export datetime64 as a buffer at all
+    times = np.array([1, 2], dtype="datetime64[ns]")
+    decoded = _write_one("int64[] values", {"values": times})
+    assert list(decoded.values) == [1, 2]
+    decoded = _write_one("uint8[] values", {"values": times})
+    assert list(decoded.values) == [1, 2]
+
+
+def test_write_numpy_array_for_string_field():
+    # Elements are converted with str() of the numpy scalar, not of a Python float
+    decoded = _write_one(
+        "string[] values", {"values": np.array([0.1], dtype=np.float32)}
+    )
+    assert list(decoded.values) == ["0.1"]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "int32"])
+def test_write_numpy_masked_array_does_not_write_hidden_values(dtype):
+    # The buffer of a masked array holds the values under the mask, so masked
+    # arrays are converted element by element: NaN for floats, an error for ints
+    masked = np.ma.masked_values(np.array([1, 2, 3], dtype=dtype), 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        decoded = _write_one("float64[] values", {"values": masked})
+    assert decoded.values[0] == 1.0
+    assert math.isnan(decoded.values[1])
+    assert decoded.values[2] == 3.0
+    for int_type in ("int32", "uint8"):
+        with pytest.raises(np.ma.MaskError):
+            _write_one(f"{int_type}[] values", {"values": masked})
+
+
+def test_write_numpy_unmasked_masked_array():
+    values = np.ma.masked_array(np.array([1, 2, 3], dtype=np.int32))
+    decoded = _write_one("int32[] values", {"values": values})
+    assert list(decoded.values) == [1, 2, 3]
