@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -114,6 +116,60 @@ func TestSkipsMessagesOnNonMessageTopics(t *testing.T) {
 	assert.Equal(t, uint64(1), info.Statistics.MessageCount)
 	assert.Len(t, info.Channels, 1)
 	assert.Equal(t, "/chatter", info.Channels[1].Topic)
+}
+
+func TestReportsErrorsWhileReadingMessages(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "corrupt.db3")
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	_, err = db.Exec(`
+	create table topics (
+		id integer primary key,
+		name text not null,
+		type text not null,
+		serialization_format text not null
+	);
+	create table messages (
+		id integer primary key,
+		topic_id integer not null,
+		timestamp integer not null,
+		data blob not null
+	);
+	create index timestamp_idx on messages (timestamp asc);
+	insert into topics values (1, '/descriptor', 'example_msgs/msg/Descriptor', 'cdr');
+	`)
+	require.NoError(t, err)
+	for i := 0; i < 100; i++ {
+		_, err = db.Exec(`insert into messages values (?, 1, ?, zeroblob(1000))`, i, i)
+		require.NoError(t, err)
+	}
+	var pageSize, pageCount int64
+	require.NoError(t, db.QueryRow(`pragma page_size`).Scan(&pageSize))
+	require.NoError(t, db.QueryRow(`pragma page_count`).Scan(&pageCount))
+	require.NoError(t, db.Close())
+
+	// Overwrite the last page, which holds the most recent messages.
+	f, err := os.OpenFile(dbPath, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt(bytes.Repeat([]byte{0xff}, int(pageSize)), (pageCount-1)*pageSize)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	db, err = sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	defer db.Close()
+	messages := 0
+	err = DB3ToMCAP(
+		&bytes.Buffer{},
+		db,
+		&mcap.WriterOptions{},
+		[]string{"./testdata/get_schema_workspace"},
+		func([]byte) error {
+			messages++
+			return nil
+		},
+	)
+	require.Error(t, err, "conversion reported success after %d of 100 messages", messages)
 }
 
 func TestMergesNonNewlineDelimitedSchemas(t *testing.T) {
