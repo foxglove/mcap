@@ -22,7 +22,10 @@ def _make_message_class(file_name: str, field_name: str, field_type: int):
     pool = DescriptorPool()
     fdp = FileDescriptorProto(name=file_name, package="example", syntax="proto3")
     fdp.message_type.add(name="Reading").field.add(
-        name=field_name, number=1, label=1, type=field_type
+        name=field_name,
+        number=1,
+        label=FieldDescriptorProto.LABEL_OPTIONAL,
+        type=field_type,
     )
     pool.Add(fdp)
     return GetMessageClass(pool.FindMessageTypeByName("example.Reading"))
@@ -32,7 +35,10 @@ def _make_wrapper_classes(dep_field_type: int):
     pool = DescriptorPool()
     dep = FileDescriptorProto(name="inner.proto", package="example", syntax="proto3")
     dep.message_type.add(name="Inner").field.add(
-        name="value", number=1, label=1, type=dep_field_type
+        name="value",
+        number=1,
+        label=FieldDescriptorProto.LABEL_OPTIONAL,
+        type=dep_field_type,
     )
     pool.Add(dep)
     outer = FileDescriptorProto(
@@ -44,7 +50,7 @@ def _make_wrapper_classes(dep_field_type: int):
     outer.message_type.add(name="Outer").field.add(
         name="inner",
         number=1,
-        label=1,
+        label=FieldDescriptorProto.LABEL_OPTIONAL,
         type=FieldDescriptorProto.TYPE_MESSAGE,
         type_name=".example.Inner",
     )

@@ -2,13 +2,13 @@ import time
 from io import BufferedWriter
 from typing import IO, Any, Dict, Optional, Set, Tuple, Union
 
-from mcap.well_known import MessageEncoding, SchemaEncoding
+from mcap.well_known import MessageEncoding
 from mcap.writer import LIBRARY_IDENTIFIER as MCAP_LIBRARY_IDENTIFIER
 from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
 from . import __version__
-from .schema import build_file_descriptor_set
+from .schema import build_file_descriptor_set, register_schema_with_data
 
 
 def _library_identifier():
@@ -35,7 +35,7 @@ class Writer:
             compression=compression,
             enable_crcs=enable_crcs,
         )
-        self._schemas: Dict[str, Tuple[int, str, bytes]] = {}
+        self._schemas: Dict[str, Tuple[str, bytes]] = {}
         self._message_types: Dict[str, Set[Any]] = {}
         self._channels: Dict[str, int] = {}
         self._finished = False
@@ -63,7 +63,7 @@ class Writer:
             channel_id = self._channels[topic]
             if msg_type not in self._message_types[topic]:
                 msg_typename: str = msg_type.DESCRIPTOR.full_name
-                _, schema_name, schema_data = self._schemas[topic]
+                schema_name, schema_data = self._schemas[topic]
                 if msg_typename != schema_name:
                     raise ValueError(
                         f"topic '{topic}' has type {schema_name}, cannot write a {msg_typename}"
@@ -78,14 +78,8 @@ class Writer:
                     )
                 self._message_types[topic].add(msg_type)
         else:
-            msg_typename = msg_type.DESCRIPTOR.full_name
-            schema_data = build_file_descriptor_set(msg_type).SerializeToString()
-            schema_id = self._writer.register_schema(
-                name=msg_typename,
-                encoding=SchemaEncoding.Protobuf,
-                data=schema_data,
-            )
-            self._schemas[topic] = (schema_id, msg_typename, schema_data)
+            schema_id, schema_data = register_schema_with_data(self._writer, msg_type)
+            self._schemas[topic] = (msg_type.DESCRIPTOR.full_name, schema_data)
             self._message_types[topic] = {msg_type}
             channel_id = self._writer.register_channel(
                 topic=topic,
