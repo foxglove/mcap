@@ -430,6 +430,21 @@ def test_decode_with_schema(reader_cls: AnyReaderSubclass, tmpdir: Path):
         assert results[0][1] == {"a": 1}
 
 
+@pytest.mark.parametrize("reader_cls", READER_SUBCLASSES)
+def test_decode_with_single_pass_decoder_factories(
+    reader_cls: AnyReaderSubclass, tmpdir: Path
+):
+    """a generator of decoder factories serves every channel, not only the first."""
+    filepath = tmpdir / "json.mcap"
+    write_json_mcap(filepath)
+
+    factories = (factory for factory in [JsonDecoderFactory(require_schema=False)])
+    with open(filepath, "rb") as f:
+        reader = reader_cls(f, decoder_factories=factories)
+        results = [value for (_, _, _, value) in reader.iter_decoded_messages()]
+        assert results == [{"a": 0}, {"a": 1}]
+
+
 def test_non_seeking_used_once():
     """test that the non-seeking reader blocks users from trying to read more that once."""
     with open(DEMO_MCAP, "rb") as f:
