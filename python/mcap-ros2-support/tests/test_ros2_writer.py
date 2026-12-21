@@ -1,4 +1,6 @@
+import math
 import struct
+import warnings
 from array import array
 from io import BytesIO
 
@@ -564,3 +566,25 @@ def test_write_numpy_array_for_string_field():
         "string[] values", {"values": np.array([0.1], dtype=np.float32)}
     )
     assert list(decoded.values) == ["0.1"]
+
+
+@pytest.mark.parametrize("dtype", ["float64", "int32"])
+def test_write_numpy_masked_array_does_not_write_hidden_values(dtype):
+    # The buffer of a masked array holds the values under the mask, so masked
+    # arrays are converted element by element: NaN for floats, an error for ints
+    masked = np.ma.masked_values(np.array([1, 2, 3], dtype=dtype), 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        decoded = _write_one("float64[] values", {"values": masked})
+    assert decoded.values[0] == 1.0
+    assert math.isnan(decoded.values[1])
+    assert decoded.values[2] == 3.0
+    for int_type in ("int32", "uint8"):
+        with pytest.raises(np.ma.MaskError):
+            _write_one(f"{int_type}[] values", {"values": masked})
+
+
+def test_write_numpy_unmasked_masked_array():
+    values = np.ma.masked_array(np.array([1, 2, 3], dtype=np.int32))
+    decoded = _write_one("int32[] values", {"values": values})
+    assert list(decoded.values) == [1, 2, 3]

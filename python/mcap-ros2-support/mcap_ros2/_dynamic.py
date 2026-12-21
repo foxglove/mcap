@@ -51,6 +51,13 @@ def _is_array_like(obj: Any) -> bool:
 _PLAIN_DTYPE_KINDS = frozenset(("b", "i", "u", "f"))
 
 
+def _is_masked(array: Any) -> bool:
+    """Whether an array hides some of its elements behind a mask (e.g. a numpy
+    masked array). Its buffer and tolist() expose the hidden values or None, so
+    it is converted element by element instead."""
+    return getattr(array, "mask", None) is not None
+
+
 def _to_list(array: Any, type_name: str) -> List[Any]:
     """Copy a one-dimensional array-like into a new list of values to coerce to
     type_name."""
@@ -58,7 +65,7 @@ def _to_list(array: Any, type_name: str) -> List[Any]:
     # yields Python scalars. Use it only where those coerce the same way as the
     # array's own scalars: never for string fields (str() of a numpy float32
     # differs from str() of a float), and only for plain numeric data.
-    if type_name not in STRING_TYPES:
+    if type_name not in STRING_TYPES and not _is_masked(array):
         dtype = getattr(array, "dtype", None)
         if isinstance(array, py_array.array) or (
             getattr(dtype, "kind", None) in _PLAIN_DTYPE_KINDS
@@ -74,6 +81,8 @@ def _as_uint8_bytes(array: Any) -> Optional[bytes]:
     """Return the bytes of a one-dimensional uint8 array, if it is one."""
     if isinstance(array, bytes):
         return array
+    if _is_masked(array):
+        return None
     try:
         view = memoryview(array)
     except (TypeError, ValueError):
@@ -114,7 +123,7 @@ def _as_raw_array(
     a ftype_type[] array (e.g. a native-endian numpy float64 array for float64[]),
     or None if the value must go through element-by-element coercion instead."""
     expected = _RAW_ARRAY_FORMATS.get(ftype_type)
-    if expected is None:
+    if expected is None or _is_masked(array):
         return None
     try:
         view = memoryview(array)
