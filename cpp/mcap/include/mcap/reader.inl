@@ -1829,12 +1829,11 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
                                       std::optional<ByteOffset>) {
       view_.mcapReader_.channels_.insert_or_assign(channel->id, channel);
     };
-    recordReader_->onMessage = [this](const Message& message, ByteOffset messageStartOffset,
-                                      std::optional<ByteOffset> chunkStartOffset) {
-      RecordOffset offset;
-      offset.chunkOffset = chunkStartOffset;
-      offset.offset = messageStartOffset;
-      onMessage(message, offset);
+    recordReader_->onMessage = [this](const Message& message, ByteOffset fileOffset,
+                                      std::optional<ByteOffset> offsetInChunk) {
+      // For a message inside a chunk, fileOffset is the position of the chunk record.
+      onMessage(message, offsetInChunk.has_value() ? RecordOffset(*offsetInChunk, fileOffset)
+                                                   : RecordOffset(fileOffset));
     };
   } else {
     indexedMessageReader_.emplace(view_.mcapReader_, readMessageOptions,

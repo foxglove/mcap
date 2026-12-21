@@ -1987,6 +1987,56 @@ TEST_CASE("Read Order", "[reader][writer]") {
   }
 }
 
+TEST_CASE("MessageView::messageOffset is the same in every read order", "[reader]") {
+  Buffer buffer;
+
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.chunkSize = 200;
+  writer.open(buffer, opts);
+  mcap::Schema schema("schema", "schemaEncoding", "ab");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "messageEncoding", schema.id);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(50, std::byte(1));
+  for (uint32_t i = 0; i < 10; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, data);
+  }
+  writer.close();
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  REQUIRE(reader.chunkIndexes().size() > 1);
+
+  const auto onProblem = [](const mcap::Status& status) {
+    FAIL("Status " + std::to_string((int)status.code) + ": " + status.message);
+  };
+  const auto readOffsets = [&](mcap::ReadMessageOptions::ReadOrder order) {
+    mcap::ReadMessageOptions options;
+    options.readOrder = order;
+    std::vector<mcap::RecordOffset> offsets;
+    for (const auto& msgView : reader.readMessages(onProblem, options)) {
+      offsets.push_back(msgView.messageOffset);
+    }
+    return offsets;
+  };
+
+  const auto fileOrder = readOffsets(mcap::ReadMessageOptions::ReadOrder::FileOrder);
+  const auto logTimeOrder = readOffsets(mcap::ReadMessageOptions::ReadOrder::LogTimeOrder);
+  REQUIRE(fileOrder.size() == 10);
+  REQUIRE(logTimeOrder.size() == 10);
+  for (size_t i = 0; i < fileOrder.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(fileOrder[i].offset == logTimeOrder[i].offset);
+    REQUIRE(fileOrder[i].chunkOffset == logTimeOrder[i].chunkOffset);
+    if (i > 0) {
+      REQUIRE(fileOrder[i - 1] < fileOrder[i]);
+    }
+  }
+}
+
 TEST_CASE("ReadJobQueue order", "[reader]") {
   SECTION("successive chunks with out-of-order timestamps") {
     mcap::internal::ReadJobQueue q(false);
