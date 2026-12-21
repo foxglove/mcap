@@ -31,12 +31,10 @@ class ReadDataStream:
             raise McapError("record exceeds its declared length")
 
         data = self._stream.read(length)
-        try:
-            complete = len(data) == length
-        except TypeError:
+        if data is None:
             # A non-blocking stream returns None when it has no data yet.
-            raise BlockingIOError("MCAP reads require a blocking stream") from None
-        if not complete:
+            raise BlockingIOError("MCAP reads require a blocking stream")
+        if len(data) != length:
             data = self._read_rest(data, length)
         self._count += length
         if self._crc is not None:
