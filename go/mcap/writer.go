@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -181,7 +182,9 @@ func (w *Writer) WriteChannel(c *Channel) error {
 func (w *Writer) AddChannel(c *Channel) {
 	if _, ok := w.channels[c.ID]; !ok {
 		w.Statistics.ChannelCount++
-		w.channels[c.ID] = c
+		snapshot := *c
+		snapshot.Metadata = maps.Clone(c.Metadata)
+		w.channels[c.ID] = &snapshot
 		w.channelIDs = append(w.channelIDs, c.ID)
 	}
 }
