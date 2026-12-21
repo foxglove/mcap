@@ -4,12 +4,12 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{Seek, Write};
-use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
 use super::common;
 use super::options::{include_topic, resolve_options, ResolvedOptions, RewriteOptions};
+use super::sort::MessageSorter;
 use crate::byte_source::{self, ByteSource};
 use crate::cli::MessageOrder;
 use crate::parse;
@@ -79,15 +79,6 @@ fn filter_with_writer<W: Write + Seek>(
     filter_linear(input, summary.as_ref(), writer, opts)
 }
 
-#[derive(Debug, Clone)]
-struct PreStartMessage {
-    channel_id: u16,
-    sequence: u32,
-    log_time: u64,
-    publish_time: u64,
-    data: Vec<u8>,
-}
-
 fn filter_indexed<W: Write + Seek>(
     input: &mut dyn ByteSource,
     summary: &mcap::Summary,
@@ -110,11 +101,8 @@ fn filter_indexed<W: Write + Seek>(
         })?;
     }
 
-    // For `topic` ordering, fold each last-per-channel seed into its channel's group (below) so the
-    // channel — seed included — stays in its own chunk, rather than emitting a separate cross-topic
-    // preamble. The other orders keep the log-time preamble written up front.
-    let fold_seeds_into_groups = matches!(opts.order, MessageOrder::Topic);
-    let mut pre_start_buffered = Vec::<BufferedMessage>::new();
+    // Send pre-start seeds to the same sorter so they stay with their channel.
+    let mut sorter = (opts.order == MessageOrder::Topic).then(|| MessageSorter::new(opts.order));
 
     if !opts.last_per_channel_topics.is_empty() && opts.start > 0 {
         let target_topics: BTreeSet<String> = summary
@@ -146,7 +134,7 @@ fn filter_indexed<W: Write + Seek>(
                     .include_topics(target_topics.iter().cloned()),
             )?;
 
-            let mut pre_start_messages = Vec::<PreStartMessage>::new();
+            let mut pre_start_messages = Vec::new();
             while let Some(event) = reader.next_event() {
                 match event? {
                     mcap::sans_io::IndexedReadEvent::ReadChunkRequest { offset, length } => {
@@ -154,13 +142,22 @@ fn filter_indexed<W: Write + Seek>(
                     }
                     mcap::sans_io::IndexedReadEvent::Message { header, data } => {
                         if pending_channels.remove(&header.channel_id) {
-                            pre_start_messages.push(PreStartMessage {
-                                channel_id: header.channel_id,
-                                sequence: header.sequence,
-                                log_time: header.log_time,
-                                publish_time: header.publish_time,
-                                data: data.to_vec(),
-                            });
+                            let channel = parse::message_channel(
+                                summary.channels.get(&header.channel_id).cloned(),
+                                header.channel_id,
+                                header.sequence,
+                            )?;
+                            if let Some(sorter) = &mut sorter {
+                                sorter.push(channel, header, data)?;
+                            } else {
+                                pre_start_messages.push(mcap::Message {
+                                    channel,
+                                    sequence: header.sequence,
+                                    log_time: header.log_time,
+                                    publish_time: header.publish_time,
+                                    data: Cow::Owned(data.to_vec()),
+                                });
+                            }
                             if pending_channels.is_empty() {
                                 break;
                             }
@@ -169,42 +166,11 @@ fn filter_indexed<W: Write + Seek>(
                 }
             }
 
-            // `--last-per-channel` is a log-time-window feature (the latest value on each topic as
-            // of `--start`), and its records are relocated from before the window, so there is no
-            // meaningful stored order to "preserve"; a log-time sort keeps them deterministic. For
-            // `topic` these seeds are folded into their channel's group so each channel — seed
-            // included — stays in one chunk; the other orders emit them as a preamble up front.
-            pre_start_messages.sort_by_key(|message| {
-                (
-                    message.log_time,
-                    message.channel_id,
-                    message.sequence,
-                    message.publish_time,
-                )
-            });
+            // Other orders emit the seeds as a deterministic preamble. There is at
+            // most one per channel, so the channel ID breaks any log-time ties.
+            pre_start_messages.sort_by_key(|message| (message.log_time, message.channel.id));
             for message in pre_start_messages {
-                let channel = parse::message_channel(
-                    summary.channels.get(&message.channel_id).cloned(),
-                    message.channel_id,
-                    message.sequence,
-                )?;
-                if fold_seeds_into_groups {
-                    pre_start_buffered.push(BufferedMessage {
-                        channel,
-                        sequence: message.sequence,
-                        log_time: message.log_time,
-                        publish_time: message.publish_time,
-                        data: message.data,
-                    });
-                } else {
-                    writer.write(&mcap::Message {
-                        channel,
-                        sequence: message.sequence,
-                        log_time: message.log_time,
-                        publish_time: message.publish_time,
-                        data: Cow::Borrowed(message.data.as_slice()),
-                    })?;
-                }
+                writer.write(&message)?;
             }
         }
     }
@@ -220,24 +186,18 @@ fn filter_indexed<W: Write + Seek>(
             indexed_opts = indexed_opts.include_topics(included_topics.iter().cloned());
         }
 
-        // `preserve` reads in stored (file) order; `log_time` and `topic` read in the reader's
-        // log-time order. `preserve`/`log_time` stream straight to the writer (memory-bounded: one
-        // chunk resident at a time), while `topic` is not an index order, so its messages are
-        // buffered in memory here and re-sorted before writing.
+        // Topic order already requires a sort. Read in file order to break ties
+        // stably and avoid keeping overlapping chunks live in the indexed reader.
         let read_order = match opts.order {
-            MessageOrder::Preserve => mcap::sans_io::indexed_reader::ReadOrder::File,
-            MessageOrder::LogTime | MessageOrder::Topic => {
-                mcap::sans_io::indexed_reader::ReadOrder::LogTime
+            MessageOrder::Preserve | MessageOrder::Topic => {
+                mcap::sans_io::indexed_reader::ReadOrder::File
             }
+            MessageOrder::LogTime => mcap::sans_io::indexed_reader::ReadOrder::LogTime,
         };
-        let buffer_for_ordering = matches!(opts.order, MessageOrder::Topic);
         let mut reader = mcap::sans_io::IndexedReader::new_with_options(
             summary,
             indexed_opts.with_order(read_order),
         )?;
-        // For `topic`, start from the folded last-per-channel seeds (empty otherwise); the window
-        // messages append below and `write_ordered_buffer` groups each channel, seeds and all.
-        let mut buffered_messages = pre_start_buffered;
         while let Some(event) = reader.next_event() {
             match event? {
                 mcap::sans_io::IndexedReadEvent::ReadChunkRequest { offset, length } => {
@@ -249,14 +209,8 @@ fn filter_indexed<W: Write + Seek>(
                         header.channel_id,
                         header.sequence,
                     )?;
-                    if buffer_for_ordering {
-                        buffered_messages.push(BufferedMessage {
-                            channel,
-                            sequence: header.sequence,
-                            log_time: header.log_time,
-                            publish_time: header.publish_time,
-                            data: data.to_vec(),
-                        });
+                    if let Some(sorter) = &mut sorter {
+                        sorter.push(channel, header, data)?;
                     } else {
                         writer.write(&mcap::Message {
                             channel,
@@ -269,9 +223,9 @@ fn filter_indexed<W: Write + Seek>(
                 }
             }
         }
-        if buffer_for_ordering {
-            write_ordered_buffer(writer, buffered_messages, opts.order)?;
-        }
+    }
+    if let Some(sorter) = sorter {
+        sorter.write_to(writer)?;
     }
 
     // Attachments are written last, kept regardless of the message time range.
@@ -287,64 +241,6 @@ fn filter_indexed<W: Write + Seek>(
     Ok(())
 }
 
-/// A message buffered so it can be re-sorted before writing. Used by the linear path (summaryless
-/// input, which cannot be streamed in a sorted order) and by the indexed path for the `topic`
-/// ordering the index cannot produce directly.
-struct BufferedMessage {
-    channel: Arc<mcap::Channel<'static>>,
-    sequence: u32,
-    log_time: u64,
-    publish_time: u64,
-    data: Vec<u8>,
-}
-
-/// Sorts `messages` by `order` and writes them. The sorts are stable, so records that compare equal
-/// keep their buffered (log-time for indexed input, file order for linear input) relative order,
-/// matching the indexed reader's "earlier wins" tie-break. For `topic`, the writer's chunk is
-/// flushed on every channel boundary so each channel occupies its own contiguous chunk(s), letting
-/// a single-topic reader fetch one byte range instead of scanning chunks scattered across the file.
-fn write_ordered_buffer<W: Write + Seek>(
-    writer: &mut mcap::Writer<W>,
-    mut messages: Vec<BufferedMessage>,
-    order: MessageOrder,
-) -> Result<()> {
-    match order {
-        MessageOrder::LogTime => messages.sort_by_key(|message| message.log_time),
-        MessageOrder::Topic => messages.sort_by(|a, b| {
-            a.channel
-                .topic
-                .cmp(&b.channel.topic)
-                .then_with(|| a.channel.id.cmp(&b.channel.id))
-                .then_with(|| a.log_time.cmp(&b.log_time))
-        }),
-        // `preserve` writes messages directly instead of buffering, so it never reaches here.
-        MessageOrder::Preserve => {}
-    }
-
-    let group_by_channel = matches!(order, MessageOrder::Topic);
-    let mut previous_channel_id: Option<u16> = None;
-    for message in &messages {
-        if group_by_channel {
-            // Messages are grouped by channel, so flushing at each channel change puts every
-            // channel in its own chunk(s). The first message opens the first chunk itself.
-            if previous_channel_id.is_some_and(|previous| previous != message.channel.id) {
-                writer
-                    .flush()
-                    .context("failed to flush chunk between channels")?;
-            }
-            previous_channel_id = Some(message.channel.id);
-        }
-        writer.write(&mcap::Message {
-            channel: message.channel.clone(),
-            sequence: message.sequence,
-            log_time: message.log_time,
-            publish_time: message.publish_time,
-            data: Cow::Borrowed(message.data.as_slice()),
-        })?;
-    }
-    Ok(())
-}
-
 fn filter_linear<W: Write + Seek>(
     input: &mut dyn ByteSource,
     summary: Option<&mcap::Summary>,
@@ -355,9 +251,8 @@ fn filter_linear<W: Write + Seek>(
         bail!("including last-per-channel topics is not supported for non-indexed input");
     }
 
-    // A summaryless input cannot be streamed in a sorted order, so any ordering other than
-    // `preserve` buffers its messages (owning their payloads) and sorts them before writing.
-    let buffer_for_ordering = !matches!(opts.order, MessageOrder::Preserve);
+    // Without an index, only stored order can stream directly to the writer.
+    let mut sorter = (opts.order != MessageOrder::Preserve).then(|| MessageSorter::new(opts.order));
 
     // Metadata is written first, before any messages (see module docs). Metadata records are never
     // stored inside chunks, so a top-level scan surfaces them without reading chunks.
@@ -369,9 +264,6 @@ fn filter_linear<W: Write + Seek>(
     }
 
     let mut channels = mcap::read::ChannelAccumulator::default();
-    // Messages buffered for the sorted path. This holds the whole selected message set in memory,
-    // so the summaryless ordered path is not memory-bounded.
-    let mut buffered_messages = Vec::<BufferedMessage>::new();
     // Attachments are written after the messages by a pass of their own, which is skipped when
     // this pass, which sees every top-level record, met none.
     let mut saw_attachment = false;
@@ -412,14 +304,8 @@ fn filter_linear<W: Write + Seek>(
                         return Ok(());
                     }
 
-                    if buffer_for_ordering {
-                        buffered_messages.push(BufferedMessage {
-                            channel,
-                            sequence: header.sequence,
-                            log_time: header.log_time,
-                            publish_time: header.publish_time,
-                            data: data.into_owned(),
-                        });
+                    if let Some(sorter) = &mut sorter {
+                        sorter.push(channel, header, data.as_ref())?;
                     } else {
                         writer.write(&mcap::Message {
                             channel,
@@ -438,10 +324,8 @@ fn filter_linear<W: Write + Seek>(
         },
     )?;
 
-    // Buffered messages are sorted and written before the attachments. The sort is stable, so
-    // equal keys keep their insertion (file) order, matching the indexed reader's tie-break.
-    if buffer_for_ordering {
-        write_ordered_buffer(writer, buffered_messages, opts.order)?;
+    if let Some(sorter) = sorter {
+        sorter.write_to(writer)?;
     }
 
     // Attachments are written last, after all messages (see module docs), and are kept regardless
@@ -1755,6 +1639,38 @@ mod tests {
                 "messages within a channel should ascend by log time"
             );
         }
+    }
+
+    #[test]
+    fn topic_keeps_file_order_for_ties_across_overlapping_chunks() -> Result<()> {
+        let mut input = Cursor::new(Vec::new());
+        {
+            let mut writer = mcap::WriteOptions::new().create(&mut input)?;
+            let id = writer.add_channel(0, "/imu", "raw", &BTreeMap::new())?;
+            // The later chunk starts earlier, and its last timestamp is the first
+            // timestamp of the earlier chunk. A log-time reader can visit it first.
+            for (sequence, log_time) in [5, 6, 1, 5].into_iter().enumerate() {
+                if sequence == 2 {
+                    writer.flush()?;
+                }
+                writer.write_to_known_channel(
+                    &mcap::records::MessageHeader {
+                        channel_id: id,
+                        sequence: sequence as u32,
+                        log_time,
+                        publish_time: log_time,
+                    },
+                    b"x",
+                )?;
+            }
+            writer.finish()?;
+        }
+        let output = run_filter(input.get_ref(), &ordered_options(MessageOrder::Topic));
+        let sequences = mcap::MessageStream::new(&output)?
+            .map(|message| message.map(|m| m.sequence))
+            .collect::<mcap::McapResult<Vec<_>>>()?;
+        assert_eq!(sequences, [2, 0, 3, 1]);
+        Ok(())
     }
 
     #[test]
