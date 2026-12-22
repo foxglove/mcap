@@ -4,6 +4,7 @@
 #define CATCH_CONFIG_RUNNER
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -254,6 +255,26 @@ TEST_CASE("internal::ByteBuffer", "[writer]") {
   SECTION("append beyond max_size() throws") {
     REQUIRE_THROWS_AS(buffer.append(bytes.data(), std::numeric_limits<size_t>::max()),
                       std::length_error);
+    REQUIRE(buffer.size() == 300);
+  }
+
+  SECTION("extend returns the new bytes at the end") {
+    const auto before = contents(buffer);
+    std::byte* dst = buffer.extend(1000);
+    REQUIRE(buffer.size() == 1300);
+    REQUIRE(dst == buffer.data() + 300);
+    for (size_t i = 0; i < 1000; i++) {
+      dst[i] = std::byte(i);
+    }
+    REQUIRE(std::equal(before.begin(), before.end(), buffer.data()));
+    REQUIRE(buffer.data()[1299] == std::byte(999 % 256));
+
+    REQUIRE(buffer.extend(0) == buffer.data() + 1300);
+    REQUIRE(buffer.size() == 1300);
+  }
+
+  SECTION("extend beyond max_size() throws") {
+    REQUIRE_THROWS_AS(buffer.extend(std::numeric_limits<size_t>::max()), std::length_error);
     REQUIRE(buffer.size() == 300);
   }
 }
