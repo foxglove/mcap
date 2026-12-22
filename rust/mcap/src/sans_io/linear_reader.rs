@@ -119,9 +119,16 @@ mod rw_buf {
             &mut self.data[self.end..]
         }
 
+        // How many bytes past the write cursor fit without reallocating.
+        pub fn spare_capacity(&self) -> usize {
+            self.data.capacity() - self.end
+        }
+
+        // Makes the unwritten part exactly `additional` bytes, allocating no spare capacity.
         pub fn reserve_exact(&mut self, additional: usize) {
-            self.data
-                .resize(self.end.checked_add(additional).unwrap(), 0);
+            let len = self.end.checked_add(additional).unwrap();
+            self.data.reserve_exact(len.saturating_sub(self.data.len()));
+            self.data.resize(len, 0);
         }
 
         // returns a mutable view of the un-written part of the buffer, resizing as needed to ensure
@@ -170,6 +177,11 @@ mod rw_buf {
         #[cfg(test)]
         pub fn buffer(&self) -> &[u8] {
             &self.data
+        }
+
+        #[cfg(all(test, any(feature = "zstd", feature = "lz4")))]
+        pub fn capacity(&self) -> usize {
+            self.data.capacity()
         }
     }
 }
@@ -957,13 +969,19 @@ fn get_decompressor(
 /// Compressed bytes to request when a decompressor's `next_read_size()` is 0.
 const DEFAULT_COMPRESSED_READ_SIZE: usize = 64 * 1024;
 
+/// When the output buffer is full, it grows by at least this much, or by what the record still
+/// needs if that is less.
+const MIN_OUTPUT_GROWTH: usize = 64 * 1024;
+
 // decompresses up to `n` bytes from `src_buf` into `dest_buf`. Repeatedly calls `decompress` until
 // either the input is exhausted or enough data has been written. Returns None if all required
 // data has been decompressed, or Some(need) if more bytes need to be read from the input.
 //
 // Compressed input is buffered up to the smaller of the chunk's remaining compressed size and
 // `record_length_limit`, so a corrupt chunk size cannot make a large `next_read_size()` allocate
-// more than the limit.
+// more than the limit. The output buffer grows only as the decompressor fills it, so whatever
+// length a record or chunk claims, the buffer keeps the capacity it had or grows to at most twice
+// the bytes decompressed plus `MIN_OUTPUT_GROWTH`.
 fn decompress_inner(
     decompressor: &mut Box<dyn Decompressor>,
     n: usize,
@@ -973,11 +991,9 @@ fn decompress_inner(
     uncompressed_remaining: &mut u64,
     record_length_limit: Option<usize>,
 ) -> McapResult<Option<usize>> {
-    let additional = n.saturating_sub(dest_buf.len());
-    if additional == 0 {
+    if dest_buf.len() >= n {
         return Ok(None);
     }
-    dest_buf.reserve_exact(additional);
     let max_buffered = record_length_limit.unwrap_or(usize::MAX);
     loop {
         let remaining = clamp_to_usize(*compressed_remaining);
@@ -989,8 +1005,8 @@ fn decompress_inner(
         if need > have {
             return Ok(Some(need - have));
         }
-        let dst = dest_buf.unwritten_mut();
-        if dst.is_empty() {
+        let missing = n.saturating_sub(dest_buf.len());
+        if missing == 0 {
             return Ok(None);
         }
         if *uncompressed_remaining == 0 {
@@ -1008,6 +1024,15 @@ fn decompress_inner(
                     .max(1),
             ));
         }
+        // Fill capacity left from earlier records first. Once it is full, grow by the bytes
+        // already decompressed, at least MIN_OUTPUT_GROWTH, so the buffer doubles as it fills.
+        // Never offer more than the record still needs.
+        let room = match dest_buf.spare_capacity() {
+            0 => dest_buf.len().max(MIN_OUTPUT_GROWTH),
+            spare => spare,
+        };
+        dest_buf.reserve_exact(missing.min(room));
+        let dst = dest_buf.unwritten_mut();
         let src_len = have.min(remaining);
         let src = &src_buf.unread()[..src_len];
         let dst_len = dst.len();
@@ -1515,6 +1540,123 @@ mod tests {
         );
         assert!(max_insert <= 1024);
         assert_matches!(err, Some(McapError::ChunkTooLarge(n)) if n == 40 + HUGE as u64);
+    }
+
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    #[test]
+    fn a_compressed_record_longer_than_its_chunk_buffers_only_what_decompresses() {
+        // Large enough to tell apart from the buffer's growth step, small enough that a
+        // regression stays cheap.
+        const CLAIMED: u64 = 64 << 20;
+        let mut records = vec![op::MESSAGE];
+        records.extend_from_slice(&CLAIMED.to_le_bytes());
+        records.extend_from_slice(b"short");
+        let chunks = [
+            #[cfg(feature = "zstd")]
+            ("zstd", zstd::encode_all(&records[..], 0).unwrap()),
+            #[cfg(feature = "lz4")]
+            ("lz4", {
+                let mut encoder = lz4::EncoderBuilder::new().build(Vec::new()).unwrap();
+                std::io::Write::write_all(&mut encoder, &records).unwrap();
+                encoder.finish().0
+            }),
+        ];
+        for (compression, compressed) in chunks {
+            let mut reader = LinearReader::for_chunk(ChunkHeader {
+                message_start_time: 0,
+                message_end_time: 0,
+                uncompressed_size: OPCODE_LEN_SIZE as u64 + CLAIMED,
+                uncompressed_crc: 0,
+                compression: compression.into(),
+                compressed_size: compressed.len() as u64,
+            })
+            .unwrap();
+            let mut input = &compressed[..];
+            let err = loop {
+                match reader
+                    .next_event()
+                    .expect("reader should end with an error")
+                {
+                    Ok(LinearReadEvent::ReadRequest(n)) => {
+                        let n = n.min(input.len());
+                        reader.insert(n).copy_from_slice(&input[..n]);
+                        reader.notify_read(n);
+                        input = &input[n..];
+                    }
+                    Ok(LinearReadEvent::Record { .. }) => {
+                        panic!("{compression}: unexpected record")
+                    }
+                    Err(err) => break err,
+                }
+            };
+            assert_matches!(err, McapError::DecompressionError(_), "{compression}");
+            let capacity = reader.decompressed_content.capacity();
+            assert!(
+                capacity <= 2 * records.len() + MIN_OUTPUT_GROWTH,
+                "{compression}: capacity is {capacity} bytes"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    #[test]
+    fn a_compressed_message_larger_than_the_growth_step_round_trips() -> McapResult<()> {
+        let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let compressions = [
+            #[cfg(feature = "zstd")]
+            Compression::Zstd,
+            #[cfg(feature = "lz4")]
+            Compression::Lz4,
+        ];
+        for compression in compressions {
+            let mut file = std::io::Cursor::new(Vec::new());
+            let mut writer = crate::WriteOptions::new()
+                .compression(Some(compression))
+                .create(&mut file)?;
+            let channel = std::sync::Arc::new(crate::Channel {
+                id: 0,
+                topic: "big".to_owned(),
+                schema: None,
+                message_encoding: "raw".to_owned(),
+                metadata: BTreeMap::new(),
+            });
+            writer.write(&crate::Message {
+                channel,
+                sequence: 0,
+                log_time: 0,
+                publish_time: 0,
+                data: (&payload[..]).into(),
+            })?;
+            writer.finish()?;
+            drop(writer);
+            let file = file.into_inner();
+
+            for options in [
+                LinearReaderOptions::default(),
+                LinearReaderOptions::default().with_prevalidate_chunk_crcs(true),
+            ] {
+                let mut reader = LinearReader::new_with_options(options);
+                let mut cursor = std::io::Cursor::new(&file);
+                let mut messages = Vec::new();
+                while let Some(event) = reader.next_event() {
+                    match event? {
+                        LinearReadEvent::ReadRequest(n) => {
+                            let written = cursor.read(reader.insert(n))?;
+                            reader.notify_read(written);
+                        }
+                        LinearReadEvent::Record { data, opcode } => {
+                            if let crate::records::Record::Message { data, .. } =
+                                parse_record(opcode, data)?
+                            {
+                                messages.push(data.into_owned());
+                            }
+                        }
+                    }
+                }
+                assert_eq!(messages, std::slice::from_ref(&payload), "{compression:?}");
+            }
+        }
+        Ok(())
     }
 
     fn test_chunked(
