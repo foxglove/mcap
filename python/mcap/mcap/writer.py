@@ -463,9 +463,34 @@ class Writer:
         self.__write_data(self.__record_builder.end())
 
     def __write(self, data: Union[bytes, bytearray]):
-        self.__stream.write(data)
         # Byte count, not len(): unchunked message data can be a numpy array or array.array.
-        self.__offset += memoryview(data).nbytes  # cspell:disable-line
+        total = memoryview(data).nbytes  # cspell:disable-line
+        written = self.__stream.write(data)
+        if written is None:
+            # A duck-typed sink may write everything and return None.
+            written = total
+        self.__offset += written
+        if written == total:
+            return
+        if written < 0 or written > total:
+            raise OSError(f"stream write returned {written} for {total} bytes of data")
+        # The stream took only part of the data, as the io contract allows.
+        # Keep writing the remainder, or the file is silently truncated and
+        # every offset recorded from here on points at the wrong byte.
+        view = memoryview(data).cast("B")
+        while written < total:
+            count = self.__stream.write(view[written:])
+            if count is None:
+                count = total - written
+            if not count:
+                raise BlockingIOError("MCAP writes require a blocking stream")
+            if count < 0 or written + count > total:
+                raise OSError(
+                    f"stream write returned {count} for "
+                    f"{total - written} bytes of data"
+                )
+            written += count
+            self.__offset += count
 
     def __write_data(self, data: Union[bytes, bytearray]):
         """Writes to the data section, keeping its CRC up to date."""
