@@ -346,6 +346,20 @@ func (l *Lexer) endOfInput(tail []byte) error {
 	return &ErrTruncatedRecord{opcode: OpCode(tail[0]), actualLen: len(tail)}
 }
 
+// reset forgets where the lexer is in the input, so that the caller can seek the base reader to the
+// start of another record.
+func (l *Lexer) reset() {
+	if l.decoders.zstd != nil {
+		// The zstd decoder reads ahead on its own goroutine until it is reset. The only possible
+		// error is that it is already closed.
+		_ = l.decoders.zstd.Reset(nil)
+	}
+	l.reader = l.basereader
+	l.inChunk = false
+	l.afterFooter = false
+	l.atEnd = false
+}
+
 // Close the lexer.
 func (l *Lexer) Close() {
 	if l.decoders.zstd != nil {

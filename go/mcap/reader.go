@@ -54,10 +54,12 @@ func getPrefixedMap(data []byte, offset int) (result map[string]string, newoffse
 
 type Reader struct {
 	l        *Lexer
-	r        io.Reader
 	rs       io.ReadSeeker
 	header   *Header
 	channels map[uint16]*Channel
+
+	// dataStart is the offset of the first record after the header, or -1 if the input cannot seek.
+	dataStart int64
 
 	info *Info
 }
@@ -123,6 +125,25 @@ func (r *Reader) indexedMessageIterator(
 	}
 }
 
+// rewind moves the reader back to the first record after the header, if its input can seek. Info,
+// GetMetadata, and earlier reads all share the input, and leave it at some other position.
+func (r *Reader) rewind() error {
+	if r.dataStart < 0 {
+		return nil
+	}
+	// Reset the lexer first, so that it is not reading from the input during the seek.
+	r.l.reset()
+	_, err := r.rs.Seek(r.dataStart, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek to start: %w", err)
+	}
+	return nil
+}
+
+// Messages returns an iterator over the messages in the MCAP. If the input can seek, every call
+// starts from the first message. An iterator that does not use the index shares its position with
+// the reader, so it must not be used after a later call to Messages, Info, GetMetadata, or
+// GetAttachmentReader.
 func (r *Reader) Messages(
 	opts ...ReadOpt,
 ) (MessageIterator, error) {
@@ -145,15 +166,12 @@ func (r *Reader) Messages(
 	if options.logTimeBounds().isCrossed() {
 		return nil, fmt.Errorf("end cannot come before start")
 	}
+	if err := r.rewind(); err != nil {
+		return nil, err
+	}
 	if options.UseIndex {
-		if rs, ok := r.r.(io.ReadSeeker); ok {
-			r.rs = rs
-		} else {
+		if r.dataStart < 0 {
 			return nil, fmt.Errorf("indexed reader requires a seekable reader")
-		}
-		startPos, err := r.rs.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get current stream position: %w", err)
 		}
 		info, err := r.Info()
 		if err != nil {
@@ -163,9 +181,9 @@ func (r *Reader) Messages(
 			if options.Order != FileOrder {
 				return nil, fmt.Errorf("no index available, only file-order reads are supported")
 			}
-			_, err = r.rs.Seek(startPos, io.SeekStart)
-			if err != nil {
-				return nil, fmt.Errorf("failed to seek to start: %w", err)
+			// Info may have moved the input.
+			if err := r.rewind(); err != nil {
+				return nil, err
 			}
 			return r.unindexedIterator(&options), nil
 		}
@@ -274,11 +292,18 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	dataStart := int64(-1)
+	if rs != nil {
+		// Having a Seek method does not mean it works: os.Stdin has one even when it is a pipe.
+		if pos, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			dataStart = pos
+		}
+	}
 	return &Reader{
-		l:        lexer,
-		r:        r,
-		rs:       rs,
-		header:   header,
-		channels: make(map[uint16]*Channel),
+		l:         lexer,
+		rs:        rs,
+		header:    header,
+		channels:  make(map[uint16]*Channel),
+		dataStart: dataStart,
 	}, nil
 }
