@@ -130,6 +130,139 @@ func TestReaderFallsBackToLinearScan(t *testing.T) {
 	}
 }
 
+// fileWithLogTimes writes an MCAP with one message for each of the given log times.
+func fileWithLogTimes(t *testing.T, opts *WriterOptions, logTimes []uint64, data []byte) []byte {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, opts)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteSchema(&Schema{ID: 1}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/foo"}))
+	for _, logTime := range logTimes {
+		require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, LogTime: logTime, Data: data}))
+	}
+	require.NoError(t, writer.Close())
+	return buf.Bytes()
+}
+
+// readLogTimes calls Messages and returns the log times of up to limit messages.
+func readLogTimes(t *testing.T, reader *Reader, useIndex bool, limit int) []uint64 {
+	it, err := reader.Messages(UsingIndex(useIndex))
+	require.NoError(t, err)
+	logTimes := []uint64{}
+	for len(logTimes) < limit {
+		_, _, msg, err := it.NextInto(nil)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		logTimes = append(logTimes, msg.LogTime)
+	}
+	return logTimes
+}
+
+func TestMessagesStartsFromFirstMessage(t *testing.T) {
+	files := []struct {
+		name string
+		opts *WriterOptions
+	}{
+		{"unchunked", &WriterOptions{}},
+		{"no chunk indexes", &WriterOptions{Chunked: true, SkipChunkIndex: true, Compression: CompressionZSTD}},
+		{"chunk indexes", &WriterOptions{Chunked: true, Compression: CompressionZSTD}},
+	}
+	earlierUses := []struct {
+		name string
+		use  func(t *testing.T, reader *Reader)
+	}{
+		{"Info", func(t *testing.T, reader *Reader) {
+			_, err := reader.Info()
+			require.NoError(t, err)
+		}},
+		{"full read", func(t *testing.T, reader *Reader) {
+			readLogTimes(t, reader, false, math.MaxInt)
+		}},
+		{"partial read", func(t *testing.T, reader *Reader) {
+			readLogTimes(t, reader, false, 1)
+		}},
+	}
+	expected := []uint64{0, 1, 2}
+	for _, file := range files {
+		data := fileWithLogTimes(t, file.opts, expected, []byte("hello"))
+		for _, earlier := range earlierUses {
+			for _, useIndex := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s after %s with index %v", file.name, earlier.name, useIndex), func(t *testing.T) {
+					reader, err := NewReader(bytes.NewReader(data))
+					require.NoError(t, err)
+					defer reader.Close()
+					earlier.use(t, reader)
+					assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
+					assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
+				})
+			}
+		}
+	}
+}
+
+type slowReader struct {
+	*bytes.Reader
+}
+
+func (r slowReader) Read(p []byte) (int, error) {
+	time.Sleep(time.Millisecond)
+	return r.Reader.Read(p)
+}
+
+func TestMessagesStopsZSTDReadAhead(t *testing.T) {
+	// The chunk has to be larger than what the decoder reads ahead, and the input slow enough that
+	// it is still reading when Messages is called again.
+	data := make([]byte, 128*1024)
+	_, err := rand.Read(data)
+	require.NoError(t, err)
+	expected := []uint64{0, 1, 2, 3, 4, 5, 6, 7}
+	file := fileWithLogTimes(t, &WriterOptions{
+		Chunked:        true,
+		ChunkSize:      4 * 1024 * 1024,
+		SkipChunkIndex: true,
+		Compression:    CompressionZSTD,
+	}, expected, data)
+	for _, useIndex := range []bool{true, false} {
+		t.Run(fmt.Sprintf("with index %v", useIndex), func(t *testing.T) {
+			reader, err := NewReader(slowReader{bytes.NewReader(file)})
+			require.NoError(t, err)
+			defer reader.Close()
+			assert.Equal(t, expected[:1], readLogTimes(t, reader, false, 1))
+			assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
+		})
+	}
+}
+
+func TestReadingFromPipe(t *testing.T) {
+	// A pipe's *os.File is an io.ReadSeeker, but its Seek always fails.
+	pipeReader, pipeWriter, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeReader.Close()
+	writer, err := NewWriter(pipeWriter, &WriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteSchema(&Schema{ID: 1}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
+	require.NoError(t, writer.Close())
+	require.NoError(t, pipeWriter.Close())
+
+	reader, err := NewReader(pipeReader)
+	require.NoError(t, err)
+	_, err = reader.Messages()
+	require.Error(t, err)
+	it, err := reader.Messages(UsingIndex(false))
+	require.NoError(t, err)
+	_, _, msg, err := it.NextInto(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "hello", string(msg.Data))
+	_, _, _, err = it.NextInto(nil)
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestReaderRequiresIndexForNonFileOrderReads(t *testing.T) {
 	buf := &bytes.Buffer{}
 	writer, err := NewWriter(buf, &WriterOptions{
