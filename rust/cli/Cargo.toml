@@ -24,7 +24,8 @@ log = "0.4"
 memmap2 = "0.9"
 mcap = { path = "../mcap" }
 regex = "1"
-serde_json = "1"
+# arbitrary_precision keeps all digits of a number, so `cat --format=csv` does not round it to f64.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 simplelog = "0.12"
 prost-reflect = { version = "0.16.4", features = ["serde"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
