@@ -327,3 +327,25 @@ def test_chunked_schema_and_channel_after_a_full_chunk_are_in_data_section():
     assert stored == actual
     reader = make_reader(BytesIO(data))
     assert [c.topic for _, c, _ in reader.iter_messages()] == ["/a"]
+
+
+class ShortWriteStream(BytesIO):
+    """Writes at most three bytes per call, as the io contract allows."""
+
+    def write(self, data):  # type: ignore[override]
+        return super().write(bytes(memoryview(data).cast("B")[:3]))
+
+
+@pytest.mark.parametrize("use_chunking", [True, False])
+def test_writer_gathers_short_writes(use_chunking: bool):
+    output = ShortWriteStream()
+    writer = Writer(output, compression=CompressionType.NONE, use_chunking=use_chunking)
+    writer.start()
+    channel_id = writer.register_channel(
+        topic="/t", message_encoding="raw", schema_id=0
+    )
+    writer.add_message(channel_id, log_time=1, data=b"first", publish_time=1)
+    writer.add_message(channel_id, log_time=2, data=b"second", publish_time=2)
+    writer.finish()
+    reader = make_reader(BytesIO(output.getvalue()))
+    assert [m.data for _, _, m in reader.iter_messages()] == [b"first", b"second"]
