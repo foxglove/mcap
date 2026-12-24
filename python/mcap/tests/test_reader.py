@@ -2,11 +2,10 @@
 
 # cspell:words getbuffer
 import json
-import os
 import warnings
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import pytest
 
@@ -34,16 +33,6 @@ class StrictBytesIO(BytesIO):
         return super().read(size)
 
 
-@pytest.fixture
-def pipe():
-    r, w = os.pipe()
-    try:
-        yield os.fdopen(r, "rb"), os.fdopen(w, "wb")
-    finally:
-        os.close(r)
-        os.close(w)
-
-
 def test_make_seeking():
     """test that seekable streams get read with the seeking reader."""
     with open(DEMO_MCAP, "rb") as f:
@@ -51,10 +40,15 @@ def test_make_seeking():
         assert isinstance(reader, SeekingReader)
 
 
-def test_make_not_seeking(pipe: Tuple[IO[bytes], IO[bytes]]):
+def test_make_not_seeking():
     """test that non-seekable streams get read with the non-seeking reader."""
-    r, _ = pipe
-    reader: McapReader = make_reader(r)
+
+    # A Windows pipe can report itself as seekable and block on the magic read.
+    class NonSeekableStream(BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+    reader: McapReader = make_reader(NonSeekableStream())
     assert isinstance(reader, NonSeekingReader)
 
 
