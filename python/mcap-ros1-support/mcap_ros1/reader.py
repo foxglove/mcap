@@ -12,7 +12,7 @@ String(data="goodbye")
 """
 
 import warnings
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from os import PathLike
 from typing import IO, Any, Dict, Iterable, Iterator, Optional, Union
 
@@ -23,6 +23,13 @@ from .decoder import DecoderFactory
 
 if __doc__ is not None:
     warnings.warn(__doc__, DeprecationWarning)
+
+
+def _datetime_to_ns(value: datetime) -> int:
+    # Float POSIX seconds can move a bound past the message at that instant.
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    delta = value.astimezone(timezone.utc) - epoch
+    return (delta // timedelta(microseconds=1)) * 1000
 
 
 def read_ros1_messages(
@@ -59,10 +66,10 @@ def read_ros1_messages(
         the :py:class:`mcap_ros1.decoder.Decoder` class.
     """
 
-    if start_time is not None and isinstance(start_time, datetime):
-        start_time = int(start_time.timestamp() * 1e9)
-    if end_time is not None and isinstance(end_time, datetime):
-        end_time = int(end_time.timestamp() * 1e9)
+    if isinstance(start_time, datetime):
+        start_time = _datetime_to_ns(start_time)
+    if isinstance(end_time, datetime):
+        end_time = _datetime_to_ns(end_time)
 
     fd = None
     if (
