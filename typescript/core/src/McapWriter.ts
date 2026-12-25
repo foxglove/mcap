@@ -86,6 +86,9 @@ export class McapWriter {
   #repeatChannels: boolean;
 
   #appendMode = false;
+  // Set in append mode when the summary leaves out records, so the ids they use are unknown.
+  #hasUnknownSchemaIds = false;
+  #hasUnknownChannelIds = false;
 
   // indices
   #chunkIndices: ChunkIndex[] | undefined;
@@ -173,6 +176,11 @@ export class McapWriter {
     writer.#chunkIndices = [...reader.chunkIndexes];
     writer.#attachmentIndices = [...reader.attachmentIndexes];
     writer.#metadataIndices = [...reader.metadataIndexes];
+
+    if (reader.statistics) {
+      writer.#hasUnknownSchemaIds = reader.statistics.schemaCount > reader.schemasById.size;
+      writer.#hasUnknownChannelIds = reader.statistics.channelCount > reader.channelsById.size;
+    }
 
     if (writer.statistics) {
       if (reader.statistics) {
@@ -348,6 +356,11 @@ export class McapWriter {
    * Add a schema and return a generated schema id. The schema id is used when adding channels.
    */
   async registerSchema(info: Omit<Schema, "id">): Promise<number> {
+    if (this.#hasUnknownSchemaIds) {
+      throw new Error(
+        "Cannot register a schema: the file's summary section does not repeat all of its schemas, so their ids are unknown",
+      );
+    }
     const id = this.#nextSchemaId++;
     this.#schemas.set(id, { ...info, id });
     if (this.statistics) {
@@ -360,6 +373,11 @@ export class McapWriter {
    * Add a channel and return a generated channel id. The channel id is used when adding messages.
    */
   async registerChannel(info: Omit<Channel, "id">): Promise<number> {
+    if (this.#hasUnknownChannelIds) {
+      throw new Error(
+        "Cannot register a channel: the file's summary section does not repeat all of its channels, so their ids are unknown",
+      );
+    }
     const id = this.#nextChannelId++;
     this.#channels.set(id, { ...info, id });
     if (this.statistics) {

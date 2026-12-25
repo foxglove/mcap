@@ -998,4 +998,47 @@ describe("McapWriter", () => {
       );
     },
   );
+
+  it("does not reuse ids of schemas and channels missing from the summary when appending", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({
+      writable: tempBuffer,
+      repeatSchemas: false,
+      repeatChannels: false,
+    });
+    await writer.start();
+    const schemaId = await writer.registerSchema({
+      name: "schema1",
+      encoding: "json",
+      data: new Uint8Array(),
+    });
+    const channelId = await writer.registerChannel({
+      topic: "channel1",
+      schemaId,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    await writer.addMessage({
+      channelId,
+      sequence: 0,
+      logTime: 0n,
+      publishTime: 0n,
+      data: new Uint8Array(),
+    });
+    await writer.end();
+
+    const appendWriter = await McapWriter.InitializeForAppending(tempBuffer, {});
+
+    await expect(
+      appendWriter.registerSchema({ name: "schema2", encoding: "json", data: new Uint8Array() }),
+    ).rejects.toThrow("does not repeat all of its schemas");
+    await expect(
+      appendWriter.registerChannel({
+        topic: "channel2",
+        schemaId: 0,
+        messageEncoding: "json",
+        metadata: new Map(),
+      }),
+    ).rejects.toThrow("does not repeat all of its channels");
+  });
 });
