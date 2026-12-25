@@ -229,6 +229,9 @@ fn exit_code_3_on_lossy_recover() {
     // Truncate mid-file so chunk data is cut off: some messages are lost, which recover signals
     // with exit code 3 while still producing a valid output file.
     let input = write_temp(&dir, "truncated.mcap", &full[..full.len() / 2]);
+    let doctor_truncated = mcap(&["doctor", path_str(&input)]);
+    assert_eq!(doctor_truncated.status.code(), Some(1));
+
     let output_path = write_temp(&dir, "recovered.mcap", b"old destination");
     let output = mcap(&["recover", path_str(&input), "-o", path_str(&output_path)]);
     assert_eq!(output.status.code(), Some(3));
@@ -236,6 +239,72 @@ fn exit_code_3_on_lossy_recover() {
     assert!(
         looks_like_mcap(&recovered),
         "recovered file should be valid MCAP"
+    );
+    let doctor_recovered = mcap(&["doctor", path_str(&output_path)]);
+    assert!(
+        doctor_recovered.status.success(),
+        "doctor should accept recovered output: {}",
+        String::from_utf8_lossy(&doctor_recovered.stderr)
+    );
+}
+
+#[test]
+fn exit_code_doctor_errors_while_recover_succeeds_on_bad_chunk_crc() {
+    let dir = TempDir::new().unwrap();
+    let mut bytes = build_mcap(10);
+
+    // Locate the first chunk's uncompressed_crc field and DataEnd's data_section_crc field.
+    let mut offset = mcap::MAGIC.len();
+    let end = bytes.len() - mcap::MAGIC.len();
+    let mut first_chunk_crc = None;
+    let mut data_end_crc = None;
+    while offset + 9 <= end {
+        let opcode = bytes[offset];
+        let len = u64::from_le_bytes(bytes[offset + 1..offset + 9].try_into().unwrap()) as usize;
+        if opcode == mcap::records::op::CHUNK && first_chunk_crc.is_none() {
+            first_chunk_crc = Some(offset + 9 + 24);
+        } else if opcode == mcap::records::op::DATA_END {
+            data_end_crc = Some(offset + 9);
+            break;
+        }
+        offset += 9 + len;
+    }
+    let crc_offset = first_chunk_crc.expect("chunk record should exist");
+    let data_end_crc = data_end_crc.expect("data end record should exist");
+    bytes[crc_offset] ^= 0xFF;
+    bytes[data_end_crc..data_end_crc + 4].copy_from_slice(&[0; 4]);
+
+    let bad_crc_path = write_temp(&dir, "bad_chunk_crc.mcap", &bytes);
+    let doctor_bad = mcap(&["doctor", path_str(&bad_crc_path)]);
+    let doctor_stderr = String::from_utf8_lossy(&doctor_bad.stderr);
+    assert_eq!(doctor_bad.status.code(), Some(1), "{doctor_stderr}");
+    assert!(
+        doctor_stderr.contains("has a CRC mismatch"),
+        "{doctor_stderr}"
+    );
+
+    let recovered_path = dir.path().join("recovered_crc.mcap");
+    let recover_out = mcap(&[
+        "recover",
+        path_str(&bad_crc_path),
+        "-o",
+        path_str(&recovered_path),
+    ]);
+    let recover_stderr = String::from_utf8_lossy(&recover_out.stderr);
+    assert!(
+        recover_out.status.success(),
+        "recover treats decodable chunk CRC mismatch as benign: {recover_stderr}"
+    );
+    assert!(
+        recover_stderr.contains("Recovered 10 messages"),
+        "{recover_stderr}"
+    );
+
+    let doctor_recovered = mcap(&["doctor", path_str(&recovered_path)]);
+    assert!(
+        doctor_recovered.status.success(),
+        "doctor should accept re-encoded output: {}",
+        String::from_utf8_lossy(&doctor_recovered.stderr)
     );
 }
 

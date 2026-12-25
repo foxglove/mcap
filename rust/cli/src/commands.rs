@@ -9,6 +9,7 @@ mod du;
 mod filter;
 mod get;
 mod info;
+mod lenient_scan;
 mod list;
 mod merge;
 mod recover;
