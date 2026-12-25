@@ -1908,7 +1908,15 @@ TEST_CASE("Read Order", "[reader][writer]") {
 
     mcap::ReadMessageOptions options;
     options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
-    REQUIRE(readSequences(options) == std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 4, 8, 9, 10, 7, 11});
+    mcap::McapReader coldReader;
+    requireOk(coldReader.open(buffer));
+    REQUIRE(coldReader.chunkIndexes().empty());
+    std::vector<uint32_t> coldSequences;
+    for (const auto& msgView : coldReader.readMessages(onProblem, options)) {
+      coldSequences.push_back(msgView.message.sequence);
+    }
+    REQUIRE(coldSequences == std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 4, 8, 9, 10, 7, 11});
+    REQUIRE(readSequences(options) == coldSequences);
 
     options.readOrder = mcap::ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
     REQUIRE(readSequences(options) == std::vector<uint32_t>{11, 7, 10, 9, 8, 4, 6, 5, 0, 3, 2, 1});
