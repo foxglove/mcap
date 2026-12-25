@@ -2011,15 +2011,14 @@ IndexedMessageReader::IndexedMessageReader(
     , options_(options)
     , onMessage_(onMessage)
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
-  auto chunkIndexes = mcapReader_.chunkIndexes();
-  if (chunkIndexes.size() == 0) {
+  const auto& chunkIndexes = mcapReader_.chunkIndexes();
+  if (chunkIndexes.empty()) {
     status_ = mcapReader_.readSummary(ReadSummaryMethod::AllowFallbackScan);
     if (!status_.ok()) {
       return;
     }
-    chunkIndexes = mcapReader_.chunkIndexes();
   }
-  if (chunkIndexes.size() == 0) {
+  if (chunkIndexes.empty()) {
     status_ = Status(StatusCode::NoMessageIndexesAvailable,
                      "cannot read MCAP in time order with no chunk indexes");
     return;
@@ -2038,7 +2037,7 @@ IndexedMessageReader::IndexedMessageReader(
     return;
   }
   // Initialize the read job queue by finding all of the chunks that need to be read from.
-  for (const auto& chunkIndex : mcapReader_.chunkIndexes()) {
+  for (const auto& chunkIndex : chunkIndexes) {
     if (!options_.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime)) {
       // chunk lies entirely outside the requested time range, skip it.
       continue;
