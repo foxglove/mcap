@@ -402,6 +402,8 @@ class SeekingReader(McapReader):
         if not log_time_order:
             if reverse:
                 raise ValueError("reverse is only valid with log_time_order=True")
+            # Summary indexes need not be in physical chunk order.
+            chunk_indexes.sort(key=lambda index: index.chunk_start_offset)
             # `held` keeps the previous chunk alive, see _read_chunk_messages.
             for chunk_index in chunk_indexes:
                 items, held = self._read_chunk_messages(
