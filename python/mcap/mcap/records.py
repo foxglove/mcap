@@ -36,7 +36,7 @@ class Attachment(McapRecord):
         builder.write8(self.create_time)
         builder.write_prefixed_string(self.name)
         builder.write_prefixed_string(self.media_type)
-        builder.write8(len(self.data))
+        builder.write8(memoryview(self.data).nbytes)  # cspell:disable-line
         builder.write(self.data)
         builder.write4(0)  # crc
         builder.finish_record()
@@ -440,7 +440,7 @@ class Schema(McapRecord):
         stream.write2(self.id)
         stream.write_prefixed_string(self.name)
         stream.write_prefixed_string(self.encoding)
-        stream.write4(len(self.data))
+        stream.write4(memoryview(self.data).nbytes)  # cspell:disable-line
         stream.write(self.data)
         stream.finish_record()
 

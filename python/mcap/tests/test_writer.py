@@ -236,6 +236,40 @@ def test_write_multi_byte_element_buffer(use_chunking: bool):
     assert message.data == payload.tobytes()  # cspell:disable-line
 
 
+def test_multi_byte_attachment_length():
+    payload = array.array("I", [1, 2, 3])
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    writer.add_attachment(
+        1, 2, "calibration", "application/octet-stream", cast(bytes, payload)
+    )
+    writer.finish()
+
+    output.seek(0)
+    reader = make_reader(output)
+    summary = reader.get_summary()
+    assert summary is not None
+    [index] = summary.attachment_indexes
+    assert index.data_size == memoryview(payload).nbytes  # cspell:disable-line
+    [attachment] = reader.iter_attachments()
+    assert attachment.data == payload.tobytes()  # cspell:disable-line
+
+
+def test_multi_byte_schema_length():
+    payload = array.array("H", [1, 2, 3])
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    schema_id = writer.register_schema("sample", "custom", cast(bytes, payload))
+    writer.finish()
+
+    output.seek(0)
+    summary = make_reader(output).get_summary()
+    assert summary is not None
+    assert summary.schemas[schema_id].data == payload.tobytes()  # cspell:disable-line
+
+
 def _data_section_crc(data: bytes):
     """Returns (stored CRC, CRC of the bytes before the DataEnd record)."""
     magic_size = 8
