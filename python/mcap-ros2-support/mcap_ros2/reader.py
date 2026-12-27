@@ -59,19 +59,15 @@ def read_ros2_messages(
         end_time = int(end_time.timestamp() * 1e9)
 
     fd = None
-    if (
-        isinstance(source, PathLike)
-        or isinstance(source, str)
-        or isinstance(source, bytes)
-    ):
-        fd = open(source, "rb")
-        reader = make_reader(fd, decoder_factories=[DecoderFactory()])
-    elif isinstance(source, McapReader):
-        reader = source
-    else:
-        reader = make_reader(source, decoder_factories=[DecoderFactory()])
-
     try:
+        if isinstance(source, (PathLike, str, bytes)):
+            fd = open(source, "rb")
+            reader = make_reader(fd, decoder_factories=[DecoderFactory()])
+        elif isinstance(source, McapReader):
+            reader = source
+        else:
+            reader = make_reader(source, decoder_factories=[DecoderFactory()])
+
         for schema, channel, message, ros2_msg in reader.iter_decoded_messages(
             topics,
             log_time_order=log_time_order,
