@@ -119,6 +119,21 @@ def test_truncated_uint8_array_and_string():
     assert reader.decoded_bytes() == 11
 
 
+@pytest.mark.parametrize("kind,order", [(1, "<"), (0, ">")])
+def test_empty_string_respects_declared_length(kind, order):
+    header = bytes([0, kind, 0, 0])
+    for length in (0, 1):
+        data = header + struct.pack(order + "I", length) + bytes(length)
+        reader = CdrReader(data + b"\x2a")
+        assert reader.string() == ""
+        assert reader.uint8() == 42
+
+    reader = CdrReader(header + struct.pack(order + "I", 1))
+    with pytest.raises(struct.error):
+        reader.string()
+    assert reader.decoded_bytes() == 8
+
+
 def test_seeking():
     data = bytes.fromhex(tf2_msg__TFMessage)
     reader = CdrReader(data)

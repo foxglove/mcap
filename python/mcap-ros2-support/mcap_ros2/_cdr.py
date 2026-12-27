@@ -159,10 +159,9 @@ class CdrReader:
     def string(self) -> str:
         """Read a string prefixed with its 32-bit length."""
         length = self.uint32()
-        if length <= 1:
-            # CDR strings are null-terminated, but serializers differ on whether
-            # empty strings are length 0 or 1
-            self.offset += length
+        # Some serializers use length zero for an empty string. A length of
+        # one still requires a byte in the input, just like any other length.
+        if length == 0:
             return ""
         # The length includes the null terminator, which must be present
         data = self.uint8_array(length)
