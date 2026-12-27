@@ -104,6 +104,47 @@ func TestDeduplicatesSchemas(t *testing.T) {
 	assert.Equal(t, 1, int(info.Statistics.SchemaCount))
 }
 
+var errOutputFull = errors.New("output full")
+
+// fullWriter fails every write that would take it past its capacity, like a full disk.
+type fullWriter struct {
+	remaining int
+}
+
+func (w *fullWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		return 0, errOutputFull
+	}
+	w.remaining -= len(p)
+	return len(p), nil
+}
+
+func TestBag2MCAPReportsErrorsWhileClosing(t *testing.T) {
+	input := &bytes.Buffer{}
+	bw, err := rosbag.NewWriter(input)
+	require.NoError(t, err)
+	require.NoError(t, bw.WriteBagHeader(rosbag.BagHeader{}))
+	require.NoError(t, bw.WriteConnection(&rosbag.Connection{
+		Conn:  0,
+		Topic: "yo",
+		Data: rosbag.ConnectionHeader{
+			Topic:  "yo",
+			Type:   "a",
+			MD5Sum: "123",
+		},
+	}))
+	require.NoError(t, bw.WriteMessage(&rosbag.Message{
+		Conn: 0,
+		Time: 0,
+		Data: make([]byte, 1024),
+	}))
+	require.NoError(t, bw.Close())
+
+	// The only chunk is smaller than the chunk size, so it is first written on close.
+	err = Bag2MCAP(&fullWriter{remaining: 512}, input, &mcap.WriterOptions{Chunked: true})
+	require.ErrorIs(t, err, errOutputFull)
+}
+
 func BenchmarkBag2MCAP(b *testing.B) {
 	opts := &mcap.WriterOptions{
 		IncludeCRC:  true,
