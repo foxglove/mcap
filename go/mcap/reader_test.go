@@ -1606,3 +1606,94 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 	_, err = reader.Info()
 	require.ErrorIs(t, err, ErrBadOffset)
 }
+
+func TestReaderRejectsChunkUncompressedSizeMismatch(t *testing.T) {
+	compressions := []struct {
+		name   string
+		format CompressionFormat
+	}{
+		{name: "none", format: CompressionNone},
+		{name: "zstd", format: CompressionZSTD},
+		{name: "lz4", format: CompressionLZ4},
+	}
+	deltas := []struct {
+		name   string
+		adjust func(actual uint64) uint64
+	}{
+		{name: "declared_larger_than_actual", adjust: func(actual uint64) uint64 { return actual + 16 }},
+		{name: "declared_one_byte_smaller", adjust: func(actual uint64) uint64 { return actual - 1 }},
+		{name: "declared_smaller_than_actual", adjust: func(actual uint64) uint64 { return actual - 16 }},
+	}
+
+	buildFile := func(t *testing.T, compression CompressionFormat, adjust func(uint64) uint64, multiChunk bool) []byte {
+		t.Helper()
+		buf := &bytes.Buffer{}
+		w, err := NewWriter(buf, &WriterOptions{
+			Chunked:     true,
+			ChunkSize:   64,
+			Compression: compression,
+		})
+		require.NoError(t, err)
+		require.NoError(t, w.WriteHeader(&Header{}))
+		require.NoError(t, w.WriteChannel(&Channel{ID: 1, Topic: "/test"}))
+		if multiChunk {
+			// First chunk larger than the second to verify chunkSlot.buf reuse under zstd.
+			require.NoError(t, w.WriteMessage(&Message{
+				ChannelID: 1,
+				LogTime:   1,
+				Data:      bytes.Repeat([]byte("A"), 256),
+			}))
+		}
+		require.NoError(t, w.WriteMessage(&Message{
+			ChannelID: 1,
+			LogTime:   2,
+			Data:      []byte("hello world"),
+		}))
+		require.NoError(t, w.Close())
+
+		// Locate the last Chunk record in the data section and patch its uncompressed_size field
+		// (plus the matching ChunkIndex entry so indexed readers observe the same tampered value).
+		data := append([]byte(nil), buf.Bytes()...)
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		info, err := reader.Info()
+		require.NoError(t, err)
+		require.NotEmpty(t, info.ChunkIndexes)
+
+		targetChunk := info.ChunkIndexes[len(info.ChunkIndexes)-1]
+		// Chunk record layout: 1 (opcode) + 8 (len) + 8 (start) + 8 (end) + 8 (uncompressed_size)
+		chunkUncompressedOffset := targetChunk.ChunkStartOffset + 1 + 8 + 8 + 8
+		actual := binary.LittleEndian.Uint64(data[chunkUncompressedOffset:])
+		require.Equal(t, targetChunk.UncompressedSize, actual)
+		binary.LittleEndian.PutUint64(data[chunkUncompressedOffset:], adjust(actual))
+		return data
+	}
+
+	for _, comp := range compressions {
+		for _, useIndex := range []bool{false, true} {
+			for _, tc := range deltas {
+				for _, multiChunk := range []bool{false, true} {
+					name := fmt.Sprintf("%s/index=%t/%s/multi=%t", comp.name, useIndex, tc.name, multiChunk)
+					t.Run(name, func(t *testing.T) {
+						data := buildFile(t, comp.format, tc.adjust, multiChunk)
+						reader, err := NewReader(bytes.NewReader(data))
+						require.NoError(t, err)
+						it, err := reader.Messages(UsingIndex(useIndex))
+						require.NoError(t, err)
+
+						var iterErr error
+						for {
+							_, _, _, err := it.Next(nil)
+							if err != nil {
+								iterErr = err
+								break
+							}
+						}
+						require.Error(t, iterErr)
+						assert.NotErrorIs(t, iterErr, io.EOF)
+					})
+				}
+			}
+		}
+	}
+}

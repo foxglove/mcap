@@ -747,3 +747,103 @@ func TestBadMagic(t *testing.T) {
 		require.Equal(t, "Invalid magic at start of file, found: [0 1 2 3]", err.Error())
 	})
 }
+
+type passthroughResettableReader struct {
+	r io.Reader
+}
+
+func (p *passthroughResettableReader) Read(buf []byte) (int, error) {
+	return p.r.Read(buf)
+}
+
+func (p *passthroughResettableReader) Reset(r io.Reader) error {
+	p.r = r
+	return nil
+}
+
+func TestRejectsChunkUncompressedSizeMismatch(t *testing.T) {
+	const uncompressedSizeOffset = 1 + 8 + 8 + 8
+	compressions := []struct {
+		name   string
+		format CompressionFormat
+		custom bool
+	}{
+		{name: "none", format: CompressionNone},
+		{name: "zstd", format: CompressionZSTD},
+		{name: "lz4", format: CompressionLZ4},
+		{name: "custom", format: CompressionFormat("custom"), custom: true},
+	}
+	mismatches := []struct {
+		name   string
+		adjust func(actual uint64) uint64
+	}{
+		{name: "declared_larger_than_actual", adjust: func(actual uint64) uint64 { return actual + 16 }},
+		{name: "declared_one_byte_smaller", adjust: func(actual uint64) uint64 { return actual - 1 }},
+		{name: "declared_smaller_than_actual", adjust: func(actual uint64) uint64 { return actual - 16 }},
+		{name: "declared_zero_for_nonempty_chunk", adjust: func(uint64) uint64 { return 0 }},
+	}
+	for _, comp := range compressions {
+		for _, validateCRC := range []bool{false, true} {
+			for _, tc := range mismatches {
+				name := fmt.Sprintf("%s/crc=%t/%s", comp.name, validateCRC, tc.name)
+				t.Run(name, func(t *testing.T) {
+					c := chunk(t, comp.format, validateCRC, channelInfo(), message(), message())
+					actual := binary.LittleEndian.Uint64(c[uncompressedSizeOffset:])
+					binary.LittleEndian.PutUint64(c[uncompressedSizeOffset:], tc.adjust(actual))
+
+					opts := &LexerOptions{ValidateChunkCRCs: validateCRC}
+					if comp.custom {
+						opts.Decompressors = map[CompressionFormat]ResettableReader{
+							comp.format: &passthroughResettableReader{},
+						}
+					}
+					lexer, err := NewLexer(bytes.NewReader(file(header(), c, footer())), opts)
+					require.NoError(t, err)
+
+					var lexErr error
+					for {
+						_, _, err := lexer.Next(nil)
+						if err != nil {
+							lexErr = err
+							break
+						}
+					}
+					require.Error(t, lexErr)
+					assert.NotErrorIs(t, lexErr, io.EOF)
+				})
+			}
+
+			t.Run(fmt.Sprintf("%s/crc=%t/empty_chunk_valid_and_mismatch", comp.name, validateCRC), func(t *testing.T) {
+				// Valid empty chunk (0 declared, 0 actual) should succeed.
+				emptyChunk := chunk(t, comp.format, validateCRC)
+				opts := &LexerOptions{ValidateChunkCRCs: validateCRC}
+				if comp.custom {
+					opts.Decompressors = map[CompressionFormat]ResettableReader{
+						comp.format: &passthroughResettableReader{},
+					}
+				}
+				lexer, err := NewLexer(bytes.NewReader(file(header(), emptyChunk, footer())), opts)
+				require.NoError(t, err)
+				tok, _, err := lexer.Next(nil)
+				require.NoError(t, err)
+				assert.Equal(t, TokenHeader, tok)
+				tok, _, err = lexer.Next(nil)
+				require.NoError(t, err)
+				assert.Equal(t, TokenFooter, tok)
+				_, _, err = lexer.Next(nil)
+				require.ErrorIs(t, err, io.EOF)
+
+				// Empty chunk declaring non-zero uncompressed size must be rejected.
+				badEmpty := append([]byte(nil), emptyChunk...)
+				binary.LittleEndian.PutUint64(badEmpty[uncompressedSizeOffset:], 16)
+				lexer, err = NewLexer(bytes.NewReader(file(header(), badEmpty, footer())), opts)
+				require.NoError(t, err)
+				_, _, err = lexer.Next(nil)
+				require.NoError(t, err)
+				_, _, err = lexer.Next(nil)
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, io.EOF)
+			})
+		}
+	}
+}
