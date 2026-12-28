@@ -168,6 +168,13 @@ TimeDefinition = MessageSpecification(
     [],
 )
 
+DurationDefinition = MessageSpecification(
+    "builtin_interfaces",
+    "Duration",
+    [Field(Type("int32"), "sec"), Field(Type("uint32"), "nanosec")],
+    [],
+)
+
 
 def generate_dynamic(schema_name: str, schema_text: str) -> Dict[str, DecoderFunction]:
     """Convert a ROS2 concatenated message definition into a dictionary of message parsers.
@@ -180,7 +187,7 @@ def generate_dynamic(schema_name: str, schema_text: str) -> Dict[str, DecoderFun
     """
     msgdefs: Dict[str, MessageSpecification] = {
         "builtin_interfaces/Time": TimeDefinition,
-        "builtin_interfaces/Duration": TimeDefinition,
+        "builtin_interfaces/Duration": DurationDefinition,
     }
     decoders: Dict[str, DecoderFunction] = {}
 
@@ -209,7 +216,7 @@ def serialize_dynamic(schema_name: str, schema_text: str) -> Dict[str, EncoderFu
     """
     msgdefs: Dict[str, MessageSpecification] = {
         "builtin_interfaces/Time": TimeDefinition,
-        "builtin_interfaces/Duration": TimeDefinition,
+        "builtin_interfaces/Duration": DurationDefinition,
     }
     encoders: Dict[str, EncoderFunction] = {}
 
