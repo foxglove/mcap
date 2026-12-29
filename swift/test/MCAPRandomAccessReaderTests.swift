@@ -162,4 +162,44 @@ struct MCAPRandomAccessReaderTests {
       try reader.messageIterator().readAll()
     }
   }
+
+  @Test
+  func rejectsSummaryStartBeyondFooter() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer)
+    await writer.start(library: "lib", profile: "prof")
+    await writer.end()
+
+    // The footer is the last record: opcode, record length, summary start, summary offset start, and CRC,
+    // followed by the trailing magic. Point the summary start past the footer.
+    let footerLength = 1 + 8 + 8 + 8 + 4
+    let footerOffset = buffer.data.count - mcapMagic.count - footerLength
+    #expect(buffer.data[footerOffset] == Opcode.footer.rawValue)
+    let summaryStartOffset = footerOffset + 1 + 8
+    let summaryStart = UInt64(footerOffset) + 1
+    withUnsafeBytes(of: summaryStart.littleEndian) {
+      buffer.data.replaceSubrange(summaryStartOffset ..< summaryStartOffset + 8, with: $0)
+    }
+
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: summaryStart, length: 0)) {
+      try MCAPRandomAccessReader(buffer)
+    }
+  }
+
+  @Test
+  func rejectsHeaderLengthBeyondFile() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer)
+    await writer.start(library: "lib", profile: "prof")
+    await writer.end()
+
+    // The header record follows the leading magic: opcode, then the record length.
+    let lengthOffset = mcapMagic.count + 1
+    #expect(buffer.data[lengthOffset - 1] == Opcode.header.rawValue)
+    buffer.data.replaceSubrange(lengthOffset ..< lengthOffset + 8, with: repeatElement(0xFF, count: 8))
+
+    #expect(throws: MCAPReadError.readBeyondBounds(offset: UInt64(lengthOffset + 8), length: UInt64.max)) {
+      try MCAPRandomAccessReader(buffer)
+    }
+  }
 }
