@@ -5,6 +5,7 @@ import io
 import os
 import stat
 import warnings
+import zlib
 from abc import ABC, abstractmethod
 from typing import (
     IO,
@@ -41,9 +42,11 @@ from .records import (
     Statistics,
 )
 from .stream_reader import (
+    _FOOTER_PREFIX,
     _RECORD_PREFIX,
     _RECORD_PREFIX_SIZE,
     MAGIC_SIZE,
+    CRCValidationError,
     StreamReader,
     _get_chunk_data,
     _parse_chunk_records,
@@ -347,10 +350,10 @@ class SeekingReader(McapReader):
     """an McapReader for reading out of seekable data sources.
 
     :param stream: a file-like object for reading the source data from.
-    :param validate_crcs: if ``True``, will validate Chunk CRCs for any chunks read. This class
-        does not validate the data section CRC in the DataEnd record because it is designed not to
-        read the entire data section when reading messages. To read messages while validating the
-        data section CRC, use :py:class:`NonSeekingReader`.
+    :param validate_crcs: if ``True``, will validate chunk, attachment, and summary CRCs for any
+        records read. This class does not validate the data section CRC in the DataEnd record
+        because it is designed not to read the entire data section when reading messages. To read
+        messages while validating the data section CRC, use :py:class:`NonSeekingReader`.
     :param decoder_factories: An iterable of :py:class:`~mcap.decoder.DecoderFactory`
         instances which can provide decoding functionality to
         :py:meth:`~mcap.reader.McapReader.iter_decoded_messages`.
@@ -612,13 +615,32 @@ class SeekingReader(McapReader):
                 f"expected footer at end of MCAP file, found {type(footer)}"
             )
         if footer.summary_start == 0:
+            if self._validate_crcs and footer.summary_crc != 0:
+                calculated_crc = zlib.crc32(
+                    _FOOTER_PREFIX.pack(
+                        Opcode.FOOTER,
+                        FOOTER_SIZE - _RECORD_PREFIX_SIZE,
+                        footer.summary_start,
+                        footer.summary_offset_start,
+                    )
+                )
+                if footer.summary_crc != calculated_crc:
+                    raise CRCValidationError(
+                        expected=footer.summary_crc,
+                        actual=calculated_crc,
+                        record=footer,
+                    )
             return None
         self._stream.seek(footer.summary_start, io.SEEK_SET)
-        self._summary = _read_summary_from_stream_reader(
-            StreamReader(
-                self._stream, skip_magic=True, record_size_limit=self._record_size_limit
-            )
+        summary_reader = StreamReader(
+            self._stream,
+            skip_magic=True,
+            validate_crcs=self._validate_crcs,
+            record_size_limit=self._record_size_limit,
         )
+        if self._validate_crcs:
+            summary_reader._begin_summary_crc()
+        self._summary = _read_summary_from_stream_reader(summary_reader)
         return self._summary
 
     def _scan_data_section(self, opcode: Opcode) -> Iterator[McapRecord]:
@@ -645,6 +667,7 @@ class SeekingReader(McapReader):
                     StreamReader(
                         self._stream,
                         skip_magic=True,
+                        validate_crcs=self._validate_crcs,
                         record_size_limit=self._record_size_limit,
                     ).records
                 )
@@ -669,6 +692,7 @@ class SeekingReader(McapReader):
                 StreamReader(
                     self._stream,
                     skip_magic=True,
+                    validate_crcs=self._validate_crcs,
                     record_size_limit=self._record_size_limit,
                 ).records
             )
@@ -709,7 +733,8 @@ class NonSeekingReader(McapReader):
     """an McapReader for reading out of non-seekable data sources, such as a pipe or socket.
 
     :param stream: a file-like object for reading the source data from.
-    :param validate_crcs: if ``True``, will validate chunk and data section CRC values.
+    :param validate_crcs: if ``True``, will validate chunk, attachment, data section, and
+        summary CRC values.
     :param decoder_factories: An iterable of :py:class:`~mcap.decoder.DecoderFactory`
         instances which can provide decoding functionality to
         :py:meth:`~mcap.reader.McapReader.iter_decoded_messages`.

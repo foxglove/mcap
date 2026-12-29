@@ -69,6 +69,9 @@ class ReadDataStream:
         else:
             raise RuntimeError("requested checksum where calculate_crc == false")
 
+    def reset_crc(self) -> None:
+        self._crc = 0
+
     def read1(self) -> int:
         return _U8.unpack(self.read(1))[0]
 
