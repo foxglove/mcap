@@ -126,6 +126,40 @@ struct MCAPRandomAccessReaderTests {
   }
 
   @Test
+  func filtersByTimeWithinChannel() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer)
+    await writer.start(library: "lib", profile: "prof")
+
+    // Several messages on one channel share a chunk, and so a Message Index record.
+    let chan = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    let messages = (1 ... 5).map {
+      Message(channelID: chan, sequence: $0, logTime: Timestamp($0), publishTime: Timestamp($0), data: Data([3, 4, 5]))
+    }
+    for message in messages {
+      await writer.addMessage(message)
+    }
+
+    await writer.end()
+
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(reader.chunkIndexes.count == 1)
+
+    #expect(try reader.messageIterator().readAll() == messages)
+
+    #expect(try reader.messageIterator(endTime: 0).readAll() == [])
+    #expect(try reader.messageIterator(endTime: 1).readAll() == Array(messages[..<1]))
+    #expect(try reader.messageIterator(endTime: 3).readAll() == Array(messages[..<3]))
+    #expect(try reader.messageIterator(endTime: 5).readAll() == messages)
+    #expect(try reader.messageIterator(endTime: 6).readAll() == messages)
+
+    #expect(try reader.messageIterator(startTime: 2, endTime: 4).readAll() == Array(messages[1 ..< 4]))
+    #expect(try reader.messageIterator(startTime: 3, endTime: 3).readAll() == [messages[2]])
+    #expect(try reader.messageIterator(startTime: 4, endTime: 9).readAll() == Array(messages[3...]))
+    #expect(try reader.messageIterator(startTime: 6, endTime: 9).readAll() == [])
+  }
+
+  @Test
   func rejectsMessageLengthBeyondChunk() async throws {
     let buffer = Buffer()
     let writer = MCAPWriter(buffer)

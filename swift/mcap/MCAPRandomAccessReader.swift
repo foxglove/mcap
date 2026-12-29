@@ -104,7 +104,11 @@ class ChunkCursor: Comparable {
         guard relevantChannels?.contains(record.channelID) ?? true else {
           continue
         }
-        let records = record.records.sorted { $0.logTime < $1.logTime }
+        var records = record.records.sorted { $0.logTime < $1.logTime }
+        if let endTime = endTime {
+          // Drop the messages after the end of the time range.
+          records.removeSubrange(records.partitioningIndex { $0.logTime > endTime }...)
+        }
         let startIndex: Int
         if let startTime = startTime {
           startIndex = records.partitioningIndex { $0.logTime >= startTime }
@@ -112,9 +116,6 @@ class ChunkCursor: Comparable {
           startIndex = 0
         }
         if startIndex >= records.count {
-          continue
-        }
-        if let endTime = endTime, records[startIndex].logTime > endTime {
           continue
         }
 
