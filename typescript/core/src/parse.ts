@@ -1,7 +1,7 @@
 import { crc32 } from "@foxglove/crc";
 
 import McapByteReader from "./McapByteReader.ts";
-import { MCAP_MAGIC, Opcode } from "./constants.ts";
+import { isKnownOpcode, MCAP_MAGIC, Opcode } from "./constants.ts";
 import type { McapMagic, TypedMcapRecord } from "./types.ts";
 
 /**
@@ -38,8 +38,7 @@ export function parseRecord(
     return undefined;
   }
   const start = reader.offset;
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- raw byte from the file; unknown opcodes reach the default case
-  const opcode: Opcode = reader.uint8();
+  const opcode = reader.uint8();
   const recordLength = reader.uint64();
 
   if (recordLength > Number.MAX_SAFE_INTEGER) {
@@ -53,63 +52,63 @@ export function parseRecord(
     return undefined;
   }
 
-  let result: TypedMcapRecord;
-  switch (opcode) {
-    case Opcode.HEADER:
-      result = parseHeader(reader, recordLengthNum);
-      break;
-    case Opcode.FOOTER:
-      result = parseFooter(reader, recordLengthNum);
-      break;
-    case Opcode.SCHEMA:
-      result = parseSchema(reader, recordLengthNum);
-      break;
-    case Opcode.CHANNEL:
-      result = parseChannel(reader, recordLengthNum);
-      break;
-    case Opcode.MESSAGE:
-      result = parseMessage(reader, recordLengthNum);
-      break;
-    case Opcode.CHUNK:
-      result = parseChunk(reader, recordLengthNum);
-      break;
-    case Opcode.MESSAGE_INDEX:
-      result = parseMessageIndex(reader, recordLengthNum);
-      break;
-    case Opcode.CHUNK_INDEX:
-      result = parseChunkIndex(reader, recordLengthNum);
-      break;
-    case Opcode.ATTACHMENT:
-      result = parseAttachment(reader, recordLengthNum, validateCrcs);
-      break;
-    case Opcode.ATTACHMENT_INDEX:
-      result = parseAttachmentIndex(reader, recordLengthNum);
-      break;
-    case Opcode.STATISTICS:
-      result = parseStatistics(reader, recordLengthNum);
-      break;
-    case Opcode.METADATA:
-      result = parseMetadata(reader, recordLengthNum);
-      break;
-    case Opcode.METADATA_INDEX:
-      result = parseMetadataIndex(reader, recordLengthNum);
-      break;
-    case Opcode.SUMMARY_OFFSET:
-      result = parseSummaryOffset(reader, recordLengthNum);
-      break;
-    case Opcode.DATA_END:
-      result = parseDataEnd(reader, recordLengthNum);
-      break;
-    default:
-      result = parseUnknown(reader, recordLengthNum, opcode);
-      break;
+  // Message and unknown records already read strictly within recordLengthNum bytes;
+  // keep Message off the bounded-view path since it is the hot path.
+  if (!isKnownOpcode(opcode)) {
+    return parseUnknown(reader, recordLengthNum, opcode);
+  }
+  if (opcode === Opcode.MESSAGE) {
+    return parseMessage(reader, recordLengthNum);
   }
 
-  // NOTE: a bit redundant, but ensures we've advanced by the full record length
-  // TODO: simplify this when we explore monomorphic paths
-  reader.offset = start + RECORD_HEADER_SIZE + recordLengthNum;
+  // Slice a zero-copy view of this record's content so individual parsers cannot read past
+  // recordLengthNum into subsequent bytes in the buffer.
+  const recordBytes = reader.u8ArrayBorrow(recordLengthNum);
+  const recordReader = new McapByteReader(
+    new DataView(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength),
+  );
 
-  return result;
+  try {
+    switch (opcode) {
+      case Opcode.HEADER:
+        return parseHeader(recordReader);
+      case Opcode.FOOTER:
+        return parseFooter(recordReader);
+      case Opcode.SCHEMA:
+        return parseSchema(recordReader);
+      case Opcode.CHANNEL:
+        return parseChannel(recordReader);
+      case Opcode.CHUNK:
+        return parseChunk(recordReader);
+      case Opcode.MESSAGE_INDEX:
+        return parseMessageIndex(recordReader);
+      case Opcode.CHUNK_INDEX:
+        return parseChunkIndex(recordReader);
+      case Opcode.ATTACHMENT:
+        return parseAttachment(recordReader, validateCrcs);
+      case Opcode.ATTACHMENT_INDEX:
+        return parseAttachmentIndex(recordReader);
+      case Opcode.STATISTICS:
+        return parseStatistics(recordReader);
+      case Opcode.METADATA:
+        return parseMetadata(recordReader);
+      case Opcode.METADATA_INDEX:
+        return parseMetadataIndex(recordReader);
+      case Opcode.SUMMARY_OFFSET:
+        return parseSummaryOffset(recordReader);
+      case Opcode.DATA_END:
+        return parseDataEnd(recordReader);
+    }
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new Error(
+        `Record (opcode 0x${opcode
+          .toString(16)
+          .padStart(2, "0")}) content length ${recordLengthNum} is too short`,
+      );
+    }
+    throw err;
+  }
 }
 
 function parseUnknown(
@@ -125,20 +124,16 @@ function parseUnknown(
   };
 }
 
-function parseHeader(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseHeader(reader: McapByteReader): TypedMcapRecord {
   const profile = reader.string();
   const library = reader.string();
-  reader.offset = startOffset + recordLength;
   return { type: "Header", profile, library };
 }
 
-function parseFooter(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseFooter(reader: McapByteReader): TypedMcapRecord {
   const summaryStart = reader.uint64();
   const summaryOffsetStart = reader.uint64();
   const summaryCrc = reader.uint32();
-  reader.offset = startOffset + recordLength;
   return {
     type: "Footer",
     summaryStart,
@@ -147,18 +142,15 @@ function parseFooter(reader: McapByteReader, recordLength: number): TypedMcapRec
   };
 }
 
-function parseSchema(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const start = reader.offset;
+function parseSchema(reader: McapByteReader): TypedMcapRecord {
   const id = reader.uint16();
   const name = reader.string();
   const encoding = reader.string();
   const dataLen = reader.uint32();
-  const end = reader.offset;
-  if (recordLength - (end - start) < dataLen) {
+  if (reader.bytesRemaining() < dataLen) {
     throw new Error(`Schema data length ${dataLen} exceeds bounds of record`);
   }
   const data = reader.u8ArrayCopy(dataLen);
-  reader.offset = start + recordLength;
 
   return {
     type: "Schema",
@@ -169,8 +161,7 @@ function parseSchema(reader: McapByteReader, recordLength: number): TypedMcapRec
   };
 }
 
-function parseChannel(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseChannel(reader: McapByteReader): TypedMcapRecord {
   const channelId = reader.uint16();
   const schemaId = reader.uint16();
   const topicName = reader.string();
@@ -179,7 +170,6 @@ function parseChannel(reader: McapByteReader, recordLength: number): TypedMcapRe
     (r) => r.string(),
     (r) => r.string(),
   );
-  reader.offset = startOffset + recordLength;
 
   return {
     type: "Channel",
@@ -213,21 +203,17 @@ function parseMessage(reader: McapByteReader, recordLength: number): TypedMcapRe
   };
 }
 
-function parseChunk(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const start = reader.offset;
+function parseChunk(reader: McapByteReader): TypedMcapRecord {
   const startTime = reader.uint64();
   const endTime = reader.uint64();
   const uncompressedSize = reader.uint64();
   const uncompressedCrc = reader.uint32();
   const compression = reader.string();
-  const recordsByteLength = Number(reader.uint64());
-  const end = reader.offset;
-  const prefixSize = end - start;
-  if (recordsByteLength + prefixSize > recordLength) {
+  const recordsByteLength = reader.uint64();
+  if (recordsByteLength > BigInt(reader.bytesRemaining())) {
     throw new Error("Chunk records length exceeds remaining record size");
   }
-  const records = reader.u8ArrayCopy(recordsByteLength);
-  reader.offset = start + recordLength;
+  const records = reader.u8ArrayCopy(Number(recordsByteLength));
   return {
     type: "Chunk",
     messageStartTime: startTime,
@@ -239,14 +225,12 @@ function parseChunk(reader: McapByteReader, recordLength: number): TypedMcapReco
   };
 }
 
-function parseMessageIndex(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseMessageIndex(reader: McapByteReader): TypedMcapRecord {
   const channelId = reader.uint16();
   const records = reader.keyValuePairs(
     (r) => r.uint64(),
     (r) => r.uint64(),
   );
-  reader.offset = startOffset + recordLength;
   return {
     type: "MessageIndex",
     channelId,
@@ -254,8 +238,7 @@ function parseMessageIndex(reader: McapByteReader, recordLength: number): TypedM
   };
 }
 
-function parseChunkIndex(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseChunkIndex(reader: McapByteReader): TypedMcapRecord {
   const messageStartTime = reader.uint64();
   const messageEndTime = reader.uint64();
   const chunkStartOffset = reader.uint64();
@@ -268,7 +251,6 @@ function parseChunkIndex(reader: McapByteReader, recordLength: number): TypedMca
   const compression = reader.string();
   const compressedSize = reader.uint64();
   const uncompressedSize = reader.uint64();
-  reader.offset = startOffset + recordLength;
   return {
     type: "ChunkIndex",
     messageStartTime,
@@ -285,12 +267,10 @@ function parseChunkIndex(reader: McapByteReader, recordLength: number): TypedMca
 
 function parseAttachment(
   reader: McapByteReader,
-  recordLength: number,
   // NOTE: internal function in the hot path, (de)structuring  args would be wasteful, acceptable perf/clarity tradeoff
   // eslint-disable-next-line @foxglove/no-boolean-parameters
   validateCrcs: boolean,
 ): TypedMcapRecord {
-  const startOffset = reader.offset;
   const logTime = reader.uint64();
   const createTime = reader.uint64();
   const name = reader.string();
@@ -300,22 +280,20 @@ function parseAttachment(
   if (BigInt(reader.offset) + dataLen > Number.MAX_SAFE_INTEGER) {
     throw new Error(`Attachment too large: ${dataLen}`);
   }
-  if (reader.offset + Number(dataLen) + 4 /*crc*/ > startOffset + recordLength) {
+  if (Number(dataLen) + 4 /*crc*/ > reader.bytesRemaining()) {
     throw new Error(`Attachment data length ${dataLen} exceeds bounds of record`);
   }
   const data = reader.u8ArrayCopy(Number(dataLen));
-  const crcLength = reader.offset - startOffset;
+  const crcLength = reader.offset;
   const expectedCrc = reader.uint32();
   if (validateCrcs && expectedCrc !== 0) {
-    reader.offset = startOffset;
+    reader.offset = 0;
     const fullData = reader.u8ArrayBorrow(crcLength);
     const actualCrc = crc32(fullData);
-    reader.offset = startOffset + crcLength + 4;
     if (actualCrc !== expectedCrc) {
       throw new Error(`Attachment CRC32 mismatch: expected ${expectedCrc}, actual ${actualCrc}`);
     }
   }
-  reader.offset = startOffset + recordLength;
 
   return {
     type: "Attachment",
@@ -327,8 +305,7 @@ function parseAttachment(
   };
 }
 
-function parseAttachmentIndex(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseAttachmentIndex(reader: McapByteReader): TypedMcapRecord {
   const offset = reader.uint64();
   const length = reader.uint64();
   const logTime = reader.uint64();
@@ -336,7 +313,6 @@ function parseAttachmentIndex(reader: McapByteReader, recordLength: number): Typ
   const dataSize = reader.uint64();
   const name = reader.string();
   const mediaType = reader.string();
-  reader.offset = startOffset + recordLength;
 
   return {
     type: "AttachmentIndex",
@@ -350,8 +326,7 @@ function parseAttachmentIndex(reader: McapByteReader, recordLength: number): Typ
   };
 }
 
-function parseStatistics(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseStatistics(reader: McapByteReader): TypedMcapRecord {
   const messageCount = reader.uint64();
   const schemaCount = reader.uint16();
   const channelCount = reader.uint32();
@@ -364,7 +339,6 @@ function parseStatistics(reader: McapByteReader, recordLength: number): TypedMca
     (r) => r.uint16(),
     (r) => r.uint64(),
   );
-  reader.offset = startOffset + recordLength;
 
   return {
     type: "Statistics",
@@ -380,23 +354,19 @@ function parseStatistics(reader: McapByteReader, recordLength: number): TypedMca
   };
 }
 
-function parseMetadata(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseMetadata(reader: McapByteReader): TypedMcapRecord {
   const name = reader.string();
   const metadata = reader.map(
     (r) => r.string(),
     (r) => r.string(),
   );
-  reader.offset = startOffset + recordLength;
   return { type: "Metadata", metadata, name };
 }
 
-function parseMetadataIndex(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseMetadataIndex(reader: McapByteReader): TypedMcapRecord {
   const offset = reader.uint64();
   const length = reader.uint64();
   const name = reader.string();
-  reader.offset = startOffset + recordLength;
 
   return {
     type: "MetadataIndex",
@@ -406,12 +376,10 @@ function parseMetadataIndex(reader: McapByteReader, recordLength: number): Typed
   };
 }
 
-function parseSummaryOffset(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseSummaryOffset(reader: McapByteReader): TypedMcapRecord {
   const groupOpcode = reader.uint8();
   const groupStart = reader.uint64();
   const groupLength = reader.uint64();
-  reader.offset = startOffset + recordLength;
 
   return {
     type: "SummaryOffset",
@@ -421,10 +389,8 @@ function parseSummaryOffset(reader: McapByteReader, recordLength: number): Typed
   };
 }
 
-function parseDataEnd(reader: McapByteReader, recordLength: number): TypedMcapRecord {
-  const startOffset = reader.offset;
+function parseDataEnd(reader: McapByteReader): TypedMcapRecord {
   const dataSectionCrc = reader.uint32();
-  reader.offset = startOffset + recordLength;
   return {
     type: "DataEnd",
     dataSectionCrc,
