@@ -1,6 +1,7 @@
 # Slightly modified version of parser.py from
 # [rosidl_adapter](https://github.com/ros2/rosidl/tree/humble/rosidl_adapter)
-# to add type annotations to some of the exposed classes and functions.
+# to add type annotations to some of the exposed classes and functions, and to
+# accept the names of the messages that rosidl generates for services and actions.
 #
 # The original file license follows:
 #
@@ -42,6 +43,10 @@ ACTION_FEEDBACK_SUFFIX = '_Feedback'
 ACTION_GOAL_SERVICE_SUFFIX = '_Goal'
 ACTION_RESULT_SERVICE_SUFFIX = '_Result'
 ACTION_FEEDBACK_MESSAGE_SUFFIX = '_Feedback'
+
+# Suffixes of the messages that rosidl generates for service and action topics,
+# e.g. Foo_Event, Foo_FeedbackMessage and Foo_SendGoal_Request.
+GENERATED_MESSAGE_SUFFIXES = ['_Event', '_FeedbackMessage', '_SendGoal', '_GetResult']
 
 PRIMITIVE_TYPES = [
     'bool',
@@ -142,6 +147,7 @@ def is_valid_message_name(name):
             ACTION_GOAL_SERVICE_SUFFIX,
             ACTION_RESULT_SERVICE_SUFFIX,
             ACTION_FEEDBACK_MESSAGE_SUFFIX,
+            *GENERATED_MESSAGE_SUFFIXES,
         ]
         for suffix in suffixes:
             if name.endswith(suffix):

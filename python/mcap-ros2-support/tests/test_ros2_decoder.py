@@ -83,6 +83,37 @@ def test_ros2_decoder_recursive_type():
     assert msg.children[0].children == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "srv/Count_Event",
+        "action/Count_FeedbackMessage",
+        "action/Count_SendGoal_Request",
+        "action/Count_SendGoal_Response",
+        "action/Count_SendGoal_Event",
+        "action/Count_GetResult_Request",
+        "action/Count_GetResult_Response",
+        "action/Count_GetResult_Event",
+    ],
+)
+def test_ros2_decoder_generated_type_names(name):
+    # rosidl generates these message types from .srv and .action files. They are
+    # the types of service event and action topics, and of fields in those types.
+    field_type = f"test_msgs/{name.split('/')[-1]}"
+    separator = "=" * 80
+    schema = Schema(
+        id=1,
+        name=f"test_msgs/{name}",
+        encoding="ros2msg",
+        data=f"int32 value\n{field_type}[<=1] nested\n{separator}\n"
+        f"MSG: {field_type}\nint32 value\n{field_type}[<=1] nested".encode(),
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    msg = decoder(bytes.fromhex("00010000" "2a000000" "01000000" "07000000" "00000000"))
+    assert msg.value == 42
+    assert [nested.value for nested in msg.nested] == [7]
+
+
 @pytest.mark.parametrize("second_name", ["test_msgs/Reading", "test_msgs/OtherReading"])
 @pytest.mark.parametrize(
     "second_definition",
