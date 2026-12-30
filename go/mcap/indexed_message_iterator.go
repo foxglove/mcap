@@ -373,6 +373,41 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 	return nil
 }
 
+// metadataNeedsScan returns true if the summary does not index all of the file's metadata.
+func (it *indexedMessageIterator) metadataNeedsScan() bool {
+	if it.statistics == nil {
+		return len(it.metadataIndexes) == 0
+	}
+	return uint64(it.statistics.MetadataCount) > uint64(len(it.metadataIndexes))
+}
+
+// scanMetadataOffsets replaces it.metadataIndexes with the offsets of the metadata records in the
+// data section. It seeks past the content of every record.
+func (it *indexedMessageIterator) scanMetadataOffsets() error {
+	it.metadataIndexes = nil
+	offset := uint64(len(Magic))
+	header := make([]byte, 1+8)
+	for {
+		if err := it.seekTo(offset); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(it.rs, header); err != nil {
+			return fmt.Errorf("failed to read record header: %w", err)
+		}
+		switch OpCode(header[0]) {
+		case OpMetadata:
+			it.metadataIndexes = append(it.metadataIndexes, &MetadataIndex{Offset: offset})
+		case OpDataEnd, OpFooter:
+			return nil
+		}
+		next, overflow := checkedAdd(offset+1+8, binary.LittleEndian.Uint64(header[1:]))
+		if overflow {
+			return fmt.Errorf("record at offset %d extends past uint64 range", offset)
+		}
+		offset = next
+	}
+}
+
 func readRecord(r io.Reader, buf []byte) (OpCode, []byte, error) {
 	if cap(buf) < 9 {
 		buf = make([]byte, 9)
@@ -410,6 +445,11 @@ func (it *indexedMessageIterator) NextInto(msg *Message) (*Schema, *Channel, *Me
 		}
 		// take care of the metadata here
 		if it.metadataCallback != nil {
+			if it.metadataNeedsScan() {
+				if err := it.scanMetadataOffsets(); err != nil {
+					return nil, nil, nil, fmt.Errorf("failed to scan for metadata: %w", err)
+				}
+			}
 			for _, idx := range it.metadataIndexes {
 				err := it.seekTo(idx.Offset)
 				if err != nil {

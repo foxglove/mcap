@@ -644,26 +644,39 @@ func TestReaderMetadataCallback(t *testing.T) {
 	cases := []struct {
 		assertion string
 		useIndex  bool
+		opts      WriterOptions
 	}{
 		{
 			"using index",
 			true,
+			WriterOptions{},
 		},
 		{
 			"without index",
 			false,
+			WriterOptions{},
+		},
+		{
+			"using index, metadata not indexed",
+			true,
+			WriterOptions{SkipMetadataIndex: true},
+		},
+		{
+			"using index, metadata not indexed, no statistics",
+			true,
+			WriterOptions{SkipMetadataIndex: true, SkipStatistics: true},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.assertion, func(t *testing.T) {
 			buf := &bytes.Buffer{}
-			writer, err := NewWriter(buf, &WriterOptions{
-				IncludeCRC: false,
-				Chunked:    true,
-				ChunkSize:  1024,
-			})
+			c.opts.Chunked = true
+			c.opts.ChunkSize = 1024
+			writer, err := NewWriter(buf, &c.opts)
 			require.NoError(t, err)
 			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/test"}))
+			require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
 			require.NoError(t, writer.WriteMetadata(&Metadata{
 				Name:     "foo",
 				Metadata: map[string]string{"foo": "bar"},
@@ -679,7 +692,9 @@ func TestReaderMetadataCallback(t *testing.T) {
 				return nil
 			}))
 			require.NoError(t, err)
-			_, _, _, err = it.Next(nil)
+			_, _, _, err = it.NextInto(nil)
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
 			require.ErrorIs(t, err, io.EOF)
 
 			assert.Equal(t, "foo", recordName)
