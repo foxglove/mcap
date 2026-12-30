@@ -26,9 +26,18 @@ if __doc__ is not None:
 
 
 def _datetime_to_ns(value: datetime) -> int:
-    # Float POSIX seconds can move a bound past the message at that instant.
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    delta = value.astimezone(timezone.utc) - epoch
+    if value.utcoffset() is None:
+        # Preserve local time (including fold) without rounding microseconds.
+        # Both sentinels lie outside MCAP's uint64 nanosecond range in any
+        # time zone, and some platforms cannot convert them to local seconds.
+        if value not in (datetime.min, datetime.max):
+            seconds = int(value.replace(tzinfo=None, microsecond=0).timestamp())
+            return seconds * 10**9 + value.microsecond * 1000
+        value = value.replace(tzinfo=timezone.utc)
+
+    # Subtract directly: converting an extreme bound to UTC can overflow,
+    # and UTC offsets can themselves include fractional seconds.
+    delta = value - datetime(1970, 1, 1, tzinfo=timezone.utc)
     return (delta // timedelta(microseconds=1)) * 1000
 
 
