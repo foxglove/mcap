@@ -8,12 +8,16 @@
 #include <cstdio>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#  include <sys/mman.h>
+#endif
 #if defined _WIN32 || defined __CYGWIN__
 #  include <io.h>
 #  include <ioapiset.h>
@@ -282,6 +286,45 @@ TEST_CASE("internal::Parse*()", "[reader]") {
     REQUIRE(mcap::internal::ParseUint64(input.data()) == 0x1234567890abcdefull);
   }
 }
+
+#if defined(__linux__) && SIZE_MAX > UINT32_MAX
+TEST_CASE("McapReader::ParseAttachment() reads the CRC at a 64-bit offset", "[reader]") {
+  // Empty name and media type leave a 32-byte header. Either the header plus the
+  // payload or the payload alone can push the CRC offset past UINT32_MAX.
+  constexpr size_t headerSize = 32;
+  constexpr uint64_t fourGiB = uint64_t{1} << 32;
+  const uint64_t dataSize = GENERATE_COPY(fourGiB - headerSize, fourGiB);
+  const size_t recordSize = headerSize + dataSize + 4;
+
+  // Reserve address space without allocating physical memory for the payload.
+  const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+  void* region = mmap(nullptr, recordSize, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (region == MAP_FAILED) {
+    WARN("Could not reserve address space for a 4 GiB attachment");
+    return;
+  }
+  const auto unmap = [recordSize](void* p) {
+    munmap(p, recordSize);
+  };
+  const std::unique_ptr<void, decltype(unmap)> mapping(region, unmap);
+  auto* data = static_cast<std::byte*>(region);
+
+  // The final eight bytes of the header encode dataSize in little-endian order.
+  for (int i = 0; i < 8; ++i) {
+    data[headerSize - 8 + i] = std::byte((dataSize >> (8 * i)) & 0xff);
+  }
+  data[headerSize + dataSize] = std::byte{0x42};
+
+  mcap::Record record{mcap::OpCode::Attachment, recordSize, data};
+  mcap::Attachment attachment;
+  requireOk(mcap::McapReader::ParseAttachment(record, &attachment));
+  REQUIRE(attachment.crc == 0x42);
+
+  --record.dataSize;
+  REQUIRE(mcap::McapReader::ParseAttachment(record, &attachment).code ==
+          mcap::StatusCode::InvalidRecord);
+}
+#endif
 
 TEST_CASE("McapReader::ParseChunk()", "[reader]") {
   // Builds the body of a Chunk record (the bytes after opcode + record length).

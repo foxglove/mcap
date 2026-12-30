@@ -1145,7 +1145,7 @@ Status McapReader::ParseAttachment(const Record& record, Attachment* attachment)
     return Status{StatusCode::InvalidRecord, msg};
   }
 
-  uint32_t offset = 0;
+  uint64_t offset = 0;
   // log_time
   if (auto status =
         internal::ParseUint64(record.data + offset, record.dataSize - offset, &attachment->logTime);
@@ -1166,14 +1166,14 @@ Status McapReader::ParseAttachment(const Record& record, Attachment* attachment)
       !status.ok()) {
     return status;
   }
-  offset += 4 + (uint32_t)(attachment->name.size());
+  offset += 4ULL + attachment->name.size();
   // media_type
   if (auto status = internal::ParseString(record.data + offset, record.dataSize - offset,
                                           &attachment->mediaType);
       !status.ok()) {
     return status;
   }
-  offset += 4 + (uint32_t)(attachment->mediaType.size());
+  offset += 4ULL + attachment->mediaType.size();
   // data_size
   if (auto status = internal::ParseUint64(record.data + offset, record.dataSize - offset,
                                           &attachment->dataSize);
@@ -1187,7 +1187,7 @@ Status McapReader::ParseAttachment(const Record& record, Attachment* attachment)
     return Status{StatusCode::InvalidRecord, msg};
   }
   attachment->data = record.data + offset;
-  offset += (uint32_t)(attachment->dataSize);
+  offset += attachment->dataSize;
   // crc
   if (auto status =
         internal::ParseUint32(record.data + offset, record.dataSize - offset, &attachment->crc);
