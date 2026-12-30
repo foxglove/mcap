@@ -173,7 +173,10 @@ pub fn parse_record(op: u8, body: &[u8]) -> McapResult<records::Record<'_>> {
             let data_len = c.read_u64::<LE>()?;
             let header_len = c.position() as usize;
 
-            let mut data = &body[header_len..body.len() - 4];
+            // Leave room for the trailing CRC. If the record is too short to have one,
+            // reading it below returns an error.
+            let rest = &body[header_len..];
+            let mut data = &rest[..rest.len().saturating_sub(4)];
             if data_len > data.len() as u64 {
                 return Err(McapError::BadAttachmentLength {
                     header: data_len,
@@ -1086,6 +1089,29 @@ mod tests {
             Some(Ok(Record::Message { data, .. })) if data.as_ref() == b"hi"
         ));
         assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn truncated_attachment_record_is_an_error() {
+        for payload in [b"".as_slice(), b"payload"] {
+            // log_time, create_time, empty name, empty media_type, data length, data, CRC.
+            let mut body = vec![0; 24];
+            body.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            body.extend_from_slice(payload);
+            body.extend_from_slice(&0u32.to_le_bytes());
+
+            assert!(matches!(
+                parse_record(op::ATTACHMENT, &body),
+                Ok(Record::Attachment { data, crc: 0, .. }) if data.as_ref() == payload
+            ));
+            for len in 0..body.len() {
+                assert!(
+                    parse_record(op::ATTACHMENT, &body[..len]).is_err(),
+                    "{len} of {} bytes",
+                    body.len()
+                );
+            }
+        }
     }
 
     #[test]
