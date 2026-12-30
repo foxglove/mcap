@@ -168,7 +168,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LIBRARY_IDENTIFIER: &str = concat!("mcap-rust/", env!("CARGO_PKG_VERSION"));
 
 /// Compression options for chunks of channels, schemas, and messages in an MCAP file
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Compression {
     #[cfg(feature = "zstd")]
     Zstd,

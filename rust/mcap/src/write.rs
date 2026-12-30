@@ -1103,6 +1103,18 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
 
+    /// Set compression for subsequent chunks, or `None` to disable it.
+    /// Changing the setting finishes the current chunk without flushing the underlying writer.
+    pub fn set_compression(&mut self, compression: Option<Compression>) -> McapResult<()> {
+        let chunk_open = matches!(self.writer, Some(WriteMode::Chunk(_)));
+        if chunk_open && self.options.compression == compression {
+            return Ok(());
+        }
+        self.finish_chunk()?;
+        self.options.compression = compression;
+        Ok(())
+    }
+
     /// Finishes the current chunk, if we have one, and flushes the underlying
     /// [writer](Write).
     ///
@@ -1220,7 +1232,11 @@ impl<W: Write + Seek> Writer<W> {
                     #[cfg(feature = "zstd")]
                     ZstdChunkState {
                         compression_threads: self.options.compression_threads,
-                        reused_encoder: std::mem::take(&mut self.reusable_zstd_encoder),
+                        reused_encoder: if self.options.compression == Some(Compression::Zstd) {
+                            self.reusable_zstd_encoder.take()
+                        } else {
+                            None
+                        },
                     },
                 ) {
                     Ok(chunk) => WriteMode::Chunk(chunk),
@@ -1260,6 +1276,9 @@ impl<W: Write + Seek> Writer<W> {
                 Ok((w, mode, index, reused_encoder)) => {
                     self.chunk_indexes.push(index);
                     self.chunk_mode = mode;
+                    // Keep the cached encoder across intervening non-Zstd chunks.
+                    #[cfg(feature = "zstd")]
+                    let reused_encoder = reused_encoder.or(self.reusable_zstd_encoder.take());
                     self.reusable_zstd_encoder = reused_encoder;
                     self.writer = Some(WriteMode::Raw(w))
                 }
@@ -3155,6 +3174,29 @@ mod tests {
             e.to_string(),
             "Private records must have an opcode >= 0x80, got 0x01"
         );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn changing_compression_starts_a_new_chunk() -> McapResult<()> {
+        let mut writer = Writer::new(Cursor::new(Vec::new()))?;
+        let zstd = Some(Compression::Zstd);
+        for (compression, value) in [(zstd, 1), (None, 2), (None, 3), (zstd, 4)] {
+            writer.set_compression(compression)?;
+            writer.write(&message(&[value]))?;
+        }
+
+        let summary = writer.finish()?;
+        let file = writer.into_inner().into_inner();
+        assert_eq!(summary.chunk_indexes.len(), 3);
+        let mut messages = Vec::new();
+        for index in &summary.chunk_indexes {
+            for message in summary.stream_chunk(&file, index)? {
+                messages.push((index.compression.as_str(), message?.data[0]));
+            }
+        }
+        assert_eq!(messages, [("zstd", 1), ("", 2), ("", 3), ("zstd", 4)]);
+        Ok(())
     }
 
     #[cfg(feature = "zstd")]
