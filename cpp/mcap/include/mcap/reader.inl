@@ -467,7 +467,23 @@ Status McapReader::readSummarySection_(IReadable& reader) {
 
   // Read the Summary section
   bool readStatistics = false;
-  TypedRecordReader typedReader{reader, summaryStart, summaryOffsetStart};
+  // Avoid two source reads per record (header and body). Keep large summaries
+  // streaming and retry record by record if the source cannot serve a bulk read.
+  constexpr uint64_t MaxBufferedSummarySize = 64 * 1024 * 1024;
+  const auto length = summaryOffsetStart - summaryStart;
+  BufferReader buffer;
+  std::byte* data = nullptr;
+  const bool buffered = length != 0 && length <= MaxBufferedSummarySize &&
+                        summaryOffsetStart <= fileSize - internal::FooterLength &&
+                        reader.read(&data, summaryStart, length) == length;
+  if (buffered) {
+    buffer.reset(data, length, length);
+  }
+  TypedRecordReader typedReader{buffered ? static_cast<IReadable&>(buffer) : reader,
+                                buffered ? 0 : summaryStart,
+                                buffered ? length : summaryOffsetStart};
+  // The buffer ends at a record boundary, without the file's Footer and magic.
+  typedReader.endOfInput = TypedRecordReader::EndOfInput::AnyRecordBoundary;
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
@@ -509,6 +525,10 @@ Status McapReader::readSummarySection_(IReadable& reader) {
     }
   }
 
+  // A truncated record can make next() return false before the loop body runs.
+  if (!typedReader.status().ok()) {
+    return typedReader.status();
+  }
   dataEnd_ = summaryStart;
   return readStatistics ? StatusCode::Success : StatusCode::MissingStatistics;
 }

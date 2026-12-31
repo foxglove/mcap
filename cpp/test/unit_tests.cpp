@@ -456,6 +456,57 @@ TEST_CASE("McapWriter::write()", "[writer]") {
 }
 
 TEST_CASE("McapReader::readSummary()", "[reader]") {
+  SECTION("Read the summary in one request or fall back on a short read") {
+    struct CountingBuffer : Buffer {
+      uint64_t reads = 0;
+      bool shortRead = false;
+
+      uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+        ++reads;
+        if (shortRead && reads == 2) {
+          return Buffer::read(output, offset, size - 1);
+        }
+        return Buffer::read(output, offset, size);
+      }
+    } buffer;
+    const bool shortRead = GENERATE(false, true);
+    const bool noOffsets = GENERATE(false, true);
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions opts("");
+    opts.noSummaryOffsets = noOffsets;
+    opts.compression = mcap::Compression::None;
+    writer.open(buffer, opts);
+    mcap::Channel channel("topic", "raw", 0);
+    writer.addChannel(channel);
+    for (uint32_t i = 0; i < 10; ++i) {
+      WriteMsg(writer, channel.id, i, i, i, {std::byte{1}});
+      writer.closeLastChunk();
+    }
+    writer.close();
+
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    buffer.reads = 0;
+    buffer.shortRead = shortRead;
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    if (shortRead) {
+      REQUIRE(buffer.reads > 2);
+    } else {
+      REQUIRE(buffer.reads == 2);  // Footer and summary.
+    }
+    REQUIRE(reader.chunkIndexes().size() == 10);
+    REQUIRE(reader.channels().at(channel.id)->topic == "topic");
+    REQUIRE(reader.statistics()->messageCount == 10);
+
+    if (noOffsets && !shortRead) {
+      // Remove the last byte of the final ChunkIndex, leaving Statistics and the Footer intact.
+      buffer.buffer.erase(buffer.buffer.end() - mcap::internal::FooterLength - 1);
+      mcap::McapReader truncated;
+      requireOk(truncated.open(buffer));
+      REQUIRE_FALSE(truncated.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    }
+  }
+
   SECTION("NoFallbackScan") {
     mcap::McapReader reader;
     Buffer buffer;
