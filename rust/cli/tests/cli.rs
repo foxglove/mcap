@@ -57,11 +57,14 @@ fn build_mcap_with_options(use_chunks: bool, message_log_times: &[u64]) -> Vec<u
     buffer
 }
 
-/// Build a single-topic, `json`-encoded MCAP with caller-supplied JSON payloads.
-///
-/// Lets a test control each message's exact shape so it can produce both
-/// stable-shape and variable-shape inputs for CSV export.
-fn build_single_topic_json_mcap(topic: &str, messages: &[(u32, u64, &[u8])]) -> Vec<u8> {
+type JsonMessage<'a> = (u32, u64, &'a [u8]);
+
+fn build_single_topic_json_mcap(topic: &str, messages: &[JsonMessage<'_>]) -> Vec<u8> {
+    build_json_mcap(&[(topic, messages)])
+}
+
+/// Build a chunked, indexed MCAP with caller-supplied topics and JSON messages.
+fn build_json_mcap(channels: &[(&str, &[JsonMessage<'_>])]) -> Vec<u8> {
     let mut buffer = Vec::new();
     {
         let mut writer = mcap::WriteOptions::new()
@@ -71,21 +74,23 @@ fn build_single_topic_json_mcap(topic: &str, messages: &[(u32, u64, &[u8])]) -> 
         let schema_id = writer
             .add_schema("Example", "jsonschema", br#"{"type":"object"}"#)
             .expect("add schema");
-        let channel_id = writer
-            .add_channel(schema_id, topic, "json", &BTreeMap::new())
-            .expect("add channel");
-        for (sequence, log_time, data) in messages {
-            writer
-                .write_to_known_channel(
-                    &MessageHeader {
-                        channel_id,
-                        sequence: *sequence,
-                        log_time: *log_time,
-                        publish_time: *log_time,
-                    },
-                    data,
-                )
-                .expect("write message");
+        for &(topic, messages) in channels {
+            let channel_id = writer
+                .add_channel(schema_id, topic, "json", &BTreeMap::new())
+                .expect("add channel");
+            for &(sequence, log_time, data) in messages {
+                writer
+                    .write_to_known_channel(
+                        &MessageHeader {
+                            channel_id,
+                            sequence,
+                            log_time,
+                            publish_time: log_time,
+                        },
+                        data,
+                    )
+                    .expect("write message");
+            }
         }
         writer.finish().expect("finish writer");
     }
@@ -546,6 +551,122 @@ fn stdin_pipe_filter() {
     assert!(looks_like_mcap(
         &std::fs::read(&out_path).expect("filter output")
     ));
+}
+
+#[test]
+fn exit_code_2_on_conflicting_topic_selectors() {
+    for (command, first, second) in [
+        ("cat", "--topic", "--topics"),
+        ("filter", "--topic", "--include-topic-regex"),
+        ("filter", "--topic", "--exclude-topic-regex"),
+        ("filter", "--include-topic-regex", "--exclude-topic-regex"),
+    ] {
+        let output = mcap(&[command, first, "A", second, "B"]);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(first) && stderr.contains(second),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn cat_and_filter_select_literal_topics_from_files_and_pipes() {
+    let messages: &[JsonMessage<'_>] = &[(0, 10, br#"{"n":1}"#), (1, 20, br#"{"n":2}"#)];
+    let topics = ["A", "B", "A,B", "camera.*", "camera1", ""];
+    let channels: Vec<_> = topics.iter().map(|&topic| (topic, messages)).collect();
+    let input = build_json_mcap(&channels);
+    let dir = TempDir::new().unwrap();
+    let path = write_temp(&dir, "topics.mcap", &input);
+    let path = path_str(&path);
+
+    for (selectors, names) in [
+        (&[][..], &topics[..]),
+        (
+            &["--topic", "A,B", "--topic", "camera.*"][..],
+            &["A,B", "camera.*"][..],
+        ),
+        (&["--topic", ""][..], &[""][..]),
+        (&["--topic", "missing"][..], &[][..]),
+    ] {
+        for from_stdin in [false, true] {
+            let run = |command, flags: &[&str]| {
+                let mut args = vec![command];
+                if !from_stdin {
+                    args.push(path);
+                }
+                args.extend_from_slice(flags);
+                args.extend_from_slice(selectors);
+                let output = if from_stdin {
+                    mcap_with_stdin(&args, &input)
+                } else {
+                    mcap(&args)
+                };
+                assert!(
+                    output.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                output
+            };
+
+            let cat = run("cat", &["--format=ndjson"]);
+            let mut cat_topics: Vec<_> = stdout(&cat)
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["topic"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            cat_topics.sort();
+
+            let filter = run("filter", &["--compression=none"]);
+            let mut filtered_topics: Vec<_> = mcap::MessageStream::new(&filter.stdout)
+                .unwrap()
+                .map(|message| message.unwrap().channel.topic.clone())
+                .collect();
+            filtered_topics.sort();
+
+            let mut selected_topics: Vec<_> = names
+                .iter()
+                .flat_map(|&name| [name, name])
+                .map(str::to_owned)
+                .collect();
+            selected_topics.sort();
+            assert_eq!(cat_topics, selected_topics, "{selectors:?}");
+            assert_eq!(filtered_topics, selected_topics, "{selectors:?}");
+        }
+    }
+
+    let seeded = mcap(&[
+        "filter",
+        path,
+        "--topic",
+        "A",
+        "--start",
+        "20ns",
+        "--last-per-channel-topic-regex",
+        ".*",
+    ]);
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let seeded_messages: Vec<_> = mcap::MessageStream::new(&seeded.stdout)
+        .unwrap()
+        .map(|message| {
+            let message = message.unwrap();
+            (message.channel.topic.clone(), message.log_time)
+        })
+        .collect();
+    assert_eq!(
+        seeded_messages,
+        [(String::from("A"), 10), (String::from("A"), 20)]
+    );
 }
 
 #[test]

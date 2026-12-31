@@ -117,22 +117,22 @@ impl CatOptions {
             OutputMode::Fields
         };
 
-        let topics: Vec<String> = args
-            .topics
-            .split(',')
-            .filter(|topic| !topic.is_empty())
-            .map(str::to_string)
-            .collect();
+        let topics = if args.exact_topics.is_empty() {
+            args.topics
+                .split(',')
+                .filter(|topic| !topic.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            args.exact_topics.clone()
+        };
 
-        // CSV columns are derived from a single topic's fields, so require exactly one topic
-        // (supplied via --topics or its --topic alias).
+        // CSV columns are derived from a single topic's fields.
         if mode == OutputMode::Csv {
             match topics.len() {
                 1 => {}
-                0 => bail!("--format=csv requires exactly one topic (--topics <TOPIC>)"),
-                n => bail!(
-                    "--format=csv supports only one topic, but {n} were supplied via --topics"
-                ),
+                0 => bail!("--format=csv requires exactly one topic (--topic <NAME>)"),
+                n => bail!("--format=csv supports only one topic, but {n} were supplied"),
             }
         }
         let (start, end) = args.time_range.resolve()?;
@@ -479,7 +479,7 @@ fn cat_remote_indexed(
 ///
 /// When true, callers must (a) collect in-chunk definitions before resolving messages, and (b) skip
 /// reader-level topic filtering -- which keys on `summary.channels` only -- and filter per message
-/// instead, otherwise a chunk-local channel matching a `--topics` filter would be silently dropped.
+/// instead, otherwise a chunk-local channel matching a topic filter would be silently dropped.
 ///
 /// The standard writer repeats all channels or none, but `repeat_schemas(false)` repeats channels
 /// without their schemas, and files from other tools may repeat definitions partially, so the mixed
@@ -1488,6 +1488,7 @@ mod tests {
     fn cat_command(format: CatFormat, topics: &str) -> CatCommand {
         CatCommand {
             files: Vec::new(),
+            exact_topics: Vec::new(),
             topics: topics.to_string(),
             time_range: Default::default(),
             format,
@@ -3055,10 +3056,26 @@ mod tests {
     }
 
     #[test]
+    fn from_args_csv_counts_exact_names_instead_of_comma_segments() {
+        let mut args = cat_command(CatFormat::Csv, "");
+        for name in ["/tf,/odom", ""] {
+            args.exact_topics = vec![name.to_string()];
+            let opts = CatOptions::from_args(&args, TimeFormat::Auto).expect("one CSV topic");
+            assert_eq!(opts.topics, [name]);
+        }
+
+        args.exact_topics = vec!["/tf".to_string(), "/odom".to_string()];
+        let err = CatOptions::from_args(&args, TimeFormat::Auto).expect_err("multiple CSV topics");
+        assert!(err.to_string().contains("supports only one topic"));
+    }
+
+    #[test]
     fn from_args_non_csv_allows_multiple_topics() {
-        let opts =
-            CatOptions::from_args(&cat_command(CatFormat::Text, "/tf,/odom"), TimeFormat::Auto)
-                .expect("multiple topics should be allowed for text output");
+        let opts = CatOptions::from_args(
+            &cat_command(CatFormat::Text, ",/tf,,/odom,"),
+            TimeFormat::Auto,
+        )
+        .expect("multiple topics should be allowed for text output");
         assert_eq!(opts.topics, vec!["/tf".to_string(), "/odom".to_string()]);
     }
 

@@ -94,7 +94,9 @@ fn filter_indexed<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     opts: &ResolvedOptions,
 ) -> Result<()> {
-    let has_topic_filters = !opts.include_topics.is_empty() || !opts.exclude_topics.is_empty();
+    let has_topic_filters = !opts.exact_topics.is_empty()
+        || !opts.include_topics.is_empty()
+        || !opts.exclude_topics.is_empty();
     let included_topics: BTreeSet<String> = summary
         .channels
         .values()
@@ -722,6 +724,7 @@ mod tests {
     fn include_all_options() -> ResolvedOptions {
         ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -930,6 +933,7 @@ mod tests {
         let input = write_filter_test_input(true, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -957,6 +961,7 @@ mod tests {
         let input = write_filter_test_input(true, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: vec![Regex::new("^radar_a$").expect("regex")],
             last_per_channel_topics: Vec::new(),
@@ -985,6 +990,7 @@ mod tests {
         let input = write_filter_test_input(false, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: vec![Regex::new("^camera_.*$").expect("regex")],
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -1015,6 +1021,7 @@ mod tests {
         let input = write_filter_test_input(true, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: Vec::new(),
             last_per_channel_topics: vec![Regex::new("^camera_.*$").expect("regex")],
@@ -1043,6 +1050,7 @@ mod tests {
         let input = write_filter_test_input(false, true);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: Vec::new(),
             last_per_channel_topics: vec![Regex::new("^camera_.*$").expect("regex")],
@@ -1067,6 +1075,7 @@ mod tests {
         let input = write_filter_test_input(true, true);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: vec![Regex::new("^camera_.*$").expect("regex")],
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -1092,6 +1101,7 @@ mod tests {
         let input = write_filter_test_input_with_options(true, false, true, false, true, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: vec![Regex::new("^camera_.*$").expect("regex")],
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -1117,6 +1127,7 @@ mod tests {
         let input = write_filter_test_input_with_summary_repeats(true, false, false, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: vec![Regex::new("^camera_.*$").expect("regex")],
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -1139,6 +1150,7 @@ mod tests {
         let input = write_filter_test_input_with_options(true, false, false, false, false, true);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: vec![Regex::new("^camera_.*$").expect("regex")],
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -1161,6 +1173,7 @@ mod tests {
         let input = write_filter_test_input_with_summary_repeats(true, false, true, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),
@@ -1365,6 +1378,7 @@ mod tests {
         let input = write_filter_test_input(true, false);
         let opts = ResolvedOptions {
             output: None,
+            exact_topics: Vec::new(),
             include_topics: Vec::new(),
             exclude_topics: Vec::new(),
             last_per_channel_topics: Vec::new(),

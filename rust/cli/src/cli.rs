@@ -83,7 +83,7 @@ pub enum Command {
     ///
     /// By default prints one line per message (log time, topic, schema name, and a short byte
     /// preview). Use `--format=ndjson` to print one JSON object per message instead. Use
-    /// `--format=csv` to export a single topic (selected via `--topics`) as CSV.
+    /// `--format=csv` to export a single topic (selected via `--topic`) as CSV.
     Cat(CatCommand),
     /// Generate shell completion scripts.
     ///
@@ -237,7 +237,7 @@ pub enum CatFormat {
     Text,
     /// One JSON object per message (supports ros1, protobuf, and json message encodings).
     Ndjson,
-    /// CSV rows for a single topic (supports ros1, protobuf, and json message encodings). Requires exactly one --topics value.
+    /// CSV rows for a single topic (supports ros1, protobuf, and json message encodings). Requires exactly one topic.
     Csv,
 }
 
@@ -246,16 +246,12 @@ pub struct CatCommand {
     /// One or more paths or URLs to MCAP files. If omitted, reads from stdin.
     pub files: Vec<PathBuf>,
 
-    /// Comma-separated list of topics to include (exact match). If empty (the default), all topics are included.
-    ///
-    /// `--format=csv` uses this to pick the single topic whose fields become the CSV columns, so it
-    /// requires exactly one topic. `--topic` is accepted as a singular alias.
-    #[arg(
-        long = "topics",
-        alias = "topic",
-        default_value = "",
-        hide_default_value = true
-    )]
+    /// Include one exact topic name per occurrence (repeatable). Without a selector, include all topics.
+    #[arg(long = "topic", value_name = "NAME", conflicts_with = "topics")]
+    pub exact_topics: Vec<String>,
+
+    /// Include a comma-separated list of exact topic names. An empty list includes all topics.
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub topics: String,
 
     #[command(flatten)]
@@ -612,12 +608,20 @@ pub struct FilterCommand {
     #[command(flatten)]
     pub common: CommonRewriteArgs,
 
-    /// Include only topics matching this regex, matched against the full topic name (repeatable; cannot be combined with --exclude-topic-regex)
-    #[arg(short = 'y', long = "include-topic-regex")]
+    /// Include one exact topic name per occurrence (repeatable). Choose one of --topic, --include-topic-regex, or --exclude-topic-regex.
+    #[arg(
+        long = "topic",
+        value_name = "NAME",
+        conflicts_with_all = ["include_topic_regex", "exclude_topic_regex"]
+    )]
+    pub exact_topics: Vec<String>,
+
+    /// Include topics whose full name matches this regex (repeatable).
+    #[arg(short = 'y', long, conflicts_with = "exclude_topic_regex")]
     pub include_topic_regex: Vec<String>,
 
-    /// Exclude topics matching this regex, matched against the full topic name (repeatable; cannot be combined with --include-topic-regex)
-    #[arg(short = 'n', long = "exclude-topic-regex")]
+    /// Exclude topics whose full name matches this regex (repeatable).
+    #[arg(short = 'n', long)]
     pub exclude_topic_regex: Vec<String>,
 
     /// For topics matching this regex, also include the most recent message before the start time for each channel (captures latched/initial state). No effect when the start time is unset or 0. Requires an indexed input (errors on non-indexed files). Repeatable.

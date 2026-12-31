@@ -202,7 +202,7 @@ metadata:    0
 Echo messages for a specific topic to stdout as newline-delimited JSON (one object per message):
 
 ```
-$ mcap cat demo.mcap --topics /tf --format=ndjson | head -n 10
+$ mcap cat demo.mcap --topic /tf --format=ndjson | head -n 10
 {"topic":"/tf","sequence":2,"log_time":"2017-03-22T02:26:20.103843113Z","publish_time":"2017-03-22T02:26:20.103843113Z","data":{"transforms":[{"header":{"seq":0,"stamp":1490149580.117017840,"frame_id":"base_link"},"child_frame_id":"radar","transform":{"translation":{"x":3.835,"y":0,"z":0},"rotation":{"x":0,"y":0,"z":0,"w":1}}}]}}
 {"topic":"/tf","sequence":3,"log_time":"2017-03-22T02:26:20.113944947Z","publish_time":"2017-03-22T02:26:20.113944947Z","data":{"transforms":[{"header":{"seq":0,"stamp":1490149580.127078895,"frame_id":"base_link"},"child_frame_id":"radar","transform":{"translation":{"x":3.835,"y":0,"z":0},"rotation":{"x":0,"y":0,"z":0,"w":1}}}]}}
 {"topic":"/tf","sequence":8,"log_time":"2017-03-22T02:26:20.124028613Z","publish_time":"2017-03-22T02:26:20.124028613Z","data":{"transforms":[{"header":{"seq":0,"stamp":1490149580.137141823,"frame_id":"base_link"},"child_frame_id":"radar","transform":{"translation":{"x":3.835,"y":0,"z":0},"rotation":{"x":0,"y":0,"z":0,"w":1}}}]}}
@@ -214,6 +214,27 @@ $ mcap cat demo.mcap --topics /tf --format=ndjson | head -n 10
 {"topic":"/tf","sequence":21,"log_time":"2017-03-22T02:26:20.185428613Z","publish_time":"2017-03-22T02:26:20.185428613Z","data":{"transforms":[{"header":{"seq":0,"stamp":1490149580.197612248,"frame_id":"base_link"},"child_frame_id":"radar","transform":{"translation":{"x":3.835,"y":0,"z":0},"rotation":{"x":0,"y":0,"z":0,"w":1}}}]}}
 {"topic":"/tf","sequence":22,"log_time":"2017-03-22T02:26:20.196638030Z","publish_time":"2017-03-22T02:26:20.196638030Z","data":{"transforms":[{"header":{"seq":0,"stamp":1490149580.207699065,"frame_id":"base_link"},"child_frame_id":"radar","transform":{"translation":{"x":3.835,"y":0,"z":0},"rotation":{"x":0,"y":0,"z":0,"w":1}}}]}}
 ```
+
+### Selecting topics
+
+Use one `--topic NAME` per exact topic name with `cat` and `filter`. Repeat the
+flag to select multiple topics. Omit the selector to include every topic.
+
+```sh
+mcap cat demo.mcap --topic /tf --topic /diagnostics --format=ndjson
+mcap filter demo.mcap --topic /tf --topic /diagnostics -o selected.mcap
+```
+
+`filter` also accepts the repeatable `--include-topic-regex` and
+`--exclude-topic-regex` flags. Choose one of these or `--topic`.
+`--last-per-channel-topic-regex` can be used with any selection and only adds
+messages from the selected channels.
+
+**Migrating from the old `cat --topic` alias.** `--topic A,B` now selects a single
+topic named `A,B`. To select two topics, use `--topic A --topic B` or the existing
+`cat --topics A,B`. `--topic ''` selects a topic with an empty name. Remove the
+flag to include all topics. The comma-separated `cat --topics` option retains
+its behavior and cannot be combined with `--topic`.
 
 ### Entering timestamps
 
@@ -281,7 +302,7 @@ positions, and `doctor` diagnostics print stored timestamps in nanoseconds.
 
 ### CSV output
 
-Export a single topic to CSV with `--format=csv --topics <TOPIC>`. Message fields
+Export a single topic to CSV with `--format=csv --topic <NAME>`. Message fields
 are decoded (same encodings as `--format=ndjson`: `ros1`, `protobuf`, and `json`)
 and flattened into columns: nested object fields use dot notation
 (`pose.position.x`, in alphabetical order) and array elements use an index suffix
@@ -291,7 +312,7 @@ reading bounded-memory, without pre-scanning the file), and `--format=csv`
 requires exactly one topic:
 
 ```
-$ mcap cat demo.mcap --format=csv --topics /chatter
+$ mcap cat demo.mcap --format=csv --topic /chatter
 log_time,publish_time,sequence,data
 1970-01-01T00:00:00.000000042Z,1970-01-01T00:00:00.000000042Z,0,hello world
 1970-01-01T00:00:00.000000043Z,1970-01-01T00:00:00.000000043Z,1,hello again
