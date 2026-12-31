@@ -515,6 +515,62 @@ def test_no_summary_not_seeking(tmpdir: Path):
         assert len(list(NonSeekingReader(f).iter_metadata())) == 1
 
 
+def write_chunked_no_repeat_mcap(filepath: Path):
+    with open(filepath, "wb") as f:
+        writer = Writer(
+            f,
+            compression=CompressionType.NONE,
+            chunk_size=64,
+            repeat_channels=False,
+            repeat_schemas=False,
+        )
+        writer.start()
+        schema = writer.register_schema("json", "jsonschema", b"{}")
+        foo_channel = writer.register_channel("/foo", "json", schema)
+        bar_channel = writer.register_channel("/bar", "json", schema)
+        for i in range(50):
+            channel = foo_channel if i % 2 == 0 else bar_channel
+            writer.add_message(channel, i, json.dumps({"a": i}).encode("utf8"), i)
+        writer.finish()
+
+
+@pytest.mark.parametrize("log_time_order", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("topics", [None, ["/foo"]])
+def test_chunked_records_not_in_summary(
+    tmpdir: Path, log_time_order: bool, reverse: bool, topics: Any
+):
+    if reverse and not log_time_order:
+        pytest.skip("reverse is only valid with log_time_order=True")
+    filepath = tmpdir / "chunked_no_repeat.mcap"
+    write_chunked_no_repeat_mcap(filepath)
+
+    with open(filepath, "rb") as f:
+        reader = SeekingReader(f)
+        messages = list(
+            reader.iter_messages(
+                topics=topics, log_time_order=log_time_order, reverse=reverse
+            )
+        )
+    expected = 25 if topics == ["/foo"] else 50
+    assert len(messages) == expected
+    if topics is not None:
+        assert all(channel.topic == "/foo" for _, channel, _ in messages)
+    times = [message.log_time for _, _, message in messages]
+    if reverse:
+        assert times == sorted(times, reverse=True)
+    else:
+        assert times == sorted(times)
+
+
+def test_chunked_records_not_in_summary_not_seeking(tmpdir: Path):
+    filepath = tmpdir / "chunked_no_repeat.mcap"
+    write_chunked_no_repeat_mcap(filepath)
+
+    with open(filepath, "rb") as f:
+        assert len(list(NonSeekingReader(f).iter_messages())) == 50
+
+
 def test_detect_invalid_initial_magic(tmpdir: Path):
     filepath = tmpdir / "invalid_magic.mcap"
     with open(filepath, "w") as f:
