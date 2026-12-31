@@ -558,6 +558,33 @@ TEST_CASE("McapReader::readSummary()", "[reader]") {
     REQUIRE(stats.channelMessageCounts.size() == 1);
     REQUIRE(stats.channelMessageCounts.at(1) == 1);
   }
+
+  SECTION("close() forgets the metadata and attachment indexes") {
+    Buffer buffer;
+    {
+      mcap::McapWriter writer;
+      writer.open(buffer, mcap::McapWriterOptions("test"));
+      mcap::Metadata metadata;
+      metadata.name = "metadata";
+      metadata.metadata = {{"key", "value"}};
+      requireOk(writer.write(metadata));
+      mcap::Attachment attachment{};
+      attachment.name = "attachment";
+      requireOk(writer.write(attachment));
+      writer.close();
+    }
+
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    REQUIRE(reader.metadataIndexes().size() == 1);
+    REQUIRE(reader.attachmentIndexes().size() == 1);
+
+    // A closed reader must not keep describing the file it had open.
+    reader.close();
+    REQUIRE(reader.metadataIndexes().empty());
+    REQUIRE(reader.attachmentIndexes().empty());
+  }
 }
 
 TEST_CASE("McapReader::byteRange()", "[reader]") {

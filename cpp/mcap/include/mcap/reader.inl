@@ -387,6 +387,7 @@ void McapReader::reset_() {
   statistics_ = std::nullopt;
   chunkIndexes_.clear();
   attachmentIndexes_.clear();
+  metadataIndexes_.clear();
   schemas_.clear();
   channels_.clear();
   dataStart_ = 0;
