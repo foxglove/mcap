@@ -322,6 +322,46 @@ def make_reader(
     )
 
 
+class _FileOrderCursor(io.RawIOBase):
+    """Read a shared seekable stream from this iterator's own offset.
+
+    BufferedReader calls readinto on refills, so a chunk containing many
+    messages doesn't need a position check at each yield. Closing this view
+    leaves the caller's stream open.
+    """
+
+    def __init__(self, stream: IO[bytes]):
+        self._stream = stream
+        self._offset = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> Optional[int]:
+        self._stream.seek(self._offset, io.SEEK_SET)
+        count = self._fill(b)
+        if count is not None:
+            self._offset += count
+        return count
+
+    def _fill(self, b: Any) -> Optional[int]:
+        # Avoid copying large chunks when possible. File-like sources may
+        # only implement read and seek, as required by the indexed path.
+        readinto: Optional[Callable[[Any], Optional[int]]] = getattr(
+            self._stream, "readinto", None
+        )
+        if callable(readinto):
+            try:
+                return readinto(b)
+            except (io.UnsupportedOperation, NotImplementedError):
+                pass
+        data = self._stream.read(len(b))
+        if data is None:
+            return None
+        b[: len(data)] = data
+        return len(data)
+
+
 class SeekingReader(McapReader):
     """an McapReader for reading out of seekable data sources.
 
@@ -380,11 +420,16 @@ class SeekingReader(McapReader):
             topics = set(topics)
         summary = self.get_summary()
         if summary is None or len(summary.chunk_indexes) == 0:
-            # No chunk indices available, so there is no index to search for messages.
-            # use a non-seeking reader to read linearly through the stream.
-            self._stream.seek(0, io.SEEK_SET)
+            # A file-order scan can suspend between reads. Other queries on
+            # this reader may move the shared stream while it is suspended.
+            stream: IO[bytes]
+            if log_time_order:
+                self._stream.seek(0, io.SEEK_SET)
+                stream = self._stream
+            else:
+                stream = io.BufferedReader(_FileOrderCursor(self._stream))
             yield from NonSeekingReader(
-                self._stream,
+                stream,
                 validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).iter_messages(
