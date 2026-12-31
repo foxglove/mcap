@@ -1017,6 +1017,20 @@ mod tests {
     }
 
     #[test]
+    fn linear_filtering_selects_an_exact_topic() {
+        let input = write_filter_test_input(false, false);
+        let opts = ResolvedOptions {
+            exact_topics: vec!["camera_a".to_string()],
+            start: 10,
+            end: 20,
+            ..include_all_options()
+        };
+        let output = run_filter(&input, &opts);
+        let stats = analyze_output(&output);
+        assert_eq!(stats.topic_counts, [("camera_a".to_string(), 10)].into());
+    }
+
+    #[test]
     fn indexed_last_per_channel_adds_one_pre_start_message_per_matching_topic() {
         let input = write_filter_test_input(true, false);
         let opts = ResolvedOptions {
