@@ -572,14 +572,11 @@ fn exit_code_2_on_conflicting_topic_selectors() {
 }
 
 #[test]
-fn cat_and_filter_select_literal_topics_from_files_and_pipes() {
+fn stdin_pipe_cat_and_filter_select_literal_topics() {
     let messages: &[JsonMessage<'_>] = &[(0, 10, br#"{"n":1}"#), (1, 20, br#"{"n":2}"#)];
     let topics = ["A", "B", "A,B", "camera.*", "camera1", ""];
     let channels: Vec<_> = topics.iter().map(|&topic| (topic, messages)).collect();
     let input = build_json_mcap(&channels);
-    let dir = TempDir::new().unwrap();
-    let path = write_temp(&dir, "topics.mcap", &input);
-    let path = path_str(&path);
 
     for (selectors, names) in [
         (&[][..], &topics[..]),
@@ -590,67 +587,105 @@ fn cat_and_filter_select_literal_topics_from_files_and_pipes() {
         (&["--topic", ""][..], &[""][..]),
         (&["--topic", "missing"][..], &[][..]),
     ] {
-        for from_stdin in [false, true] {
-            let run = |command, flags: &[&str]| {
-                let mut args = vec![command];
-                if !from_stdin {
-                    args.push(path);
-                }
-                args.extend_from_slice(flags);
-                args.extend_from_slice(selectors);
-                let output = if from_stdin {
-                    mcap_with_stdin(&args, &input)
-                } else {
-                    mcap(&args)
-                };
-                assert!(
-                    output.status.success(),
-                    "{args:?}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                output
-            };
+        let run = |command, flag| {
+            let mut args = vec![command, flag];
+            args.extend_from_slice(selectors);
+            let output = mcap_with_stdin(&args, &input);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
 
-            let cat = run("cat", &["--format=ndjson"]);
-            let mut cat_topics: Vec<_> = stdout(&cat)
-                .lines()
-                .map(|line| {
-                    serde_json::from_str::<serde_json::Value>(line).unwrap()["topic"]
-                        .as_str()
-                        .unwrap()
-                        .to_string()
-                })
-                .collect();
-            cat_topics.sort();
+        let cat = run("cat", "--format=ndjson");
+        let mut cat_topics: Vec<_> = stdout(&cat)
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["topic"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        cat_topics.sort();
 
-            let filter = run("filter", &["--compression=none"]);
-            let mut filtered_topics: Vec<_> = mcap::MessageStream::new(&filter.stdout)
-                .unwrap()
-                .map(|message| message.unwrap().channel.topic.clone())
-                .collect();
-            filtered_topics.sort();
+        let filter = run("filter", "--compression=none");
+        let mut filtered_topics: Vec<_> = mcap::MessageStream::new(&filter.stdout)
+            .unwrap()
+            .map(|message| message.unwrap().channel.topic.clone())
+            .collect();
+        filtered_topics.sort();
 
-            let mut selected_topics: Vec<_> = names
-                .iter()
-                .flat_map(|&name| [name, name])
-                .map(str::to_owned)
-                .collect();
-            selected_topics.sort();
-            assert_eq!(cat_topics, selected_topics, "{selectors:?}");
-            assert_eq!(filtered_topics, selected_topics, "{selectors:?}");
-        }
+        let mut selected_topics: Vec<_> = names
+            .iter()
+            .flat_map(|&name| [name, name])
+            .map(str::to_owned)
+            .collect();
+        selected_topics.sort();
+        assert_eq!(cat_topics, selected_topics, "{selectors:?}");
+        assert_eq!(filtered_topics, selected_topics, "{selectors:?}");
+    }
+}
+
+#[test]
+fn stdin_pipe_cat_hints_for_unmatched_literal_commas() {
+    let input = build_single_topic_json_mcap("A", &[(0, 10, br#"{"n":1}"#)]);
+    for (format, status) in [("--format=ndjson", 0), ("--format=csv", 1)] {
+        let output = mcap_with_stdin(&["cat", format, "--topic", "A,B"], &input);
+        assert_eq!(output.status.code(), Some(status));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("not found"), "{stderr}");
+        assert!(stderr.contains("--topic A --topic B"), "{stderr}");
+        assert!(stderr.contains("--topics A,B"), "{stderr}");
     }
 
-    let seeded = mcap(&[
-        "filter",
-        path,
-        "--topic",
-        "A",
-        "--start",
-        "20ns",
-        "--last-per-channel-topic-regex",
-        ".*",
-    ]);
+    for flags in [["--topic", "missing"], ["--topics", "missing,also-missing"]] {
+        let output = mcap_with_stdin(&["cat", flags[0], flags[1]], &input);
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn stdin_pipe_cat_does_not_hint_for_known_comma_topic_outside_time_range() {
+    let input = build_single_topic_json_mcap("A,B", &[(0, 10, br#"{"n":1}"#)]);
+    for format in ["--format=ndjson", "--format=csv"] {
+        let output = mcap_with_stdin(
+            &["cat", format, "--topic", "A,B", "--start", "20ns"],
+            &input,
+        );
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("--topic A --topic B"), "{stderr}");
+        assert_eq!(
+            stderr.contains("has no messages to export"),
+            format == "--format=csv"
+        );
+    }
+}
+
+#[test]
+fn stdin_pipe_filter_keeps_pre_start_messages_for_selected_topics() {
+    let messages: &[JsonMessage<'_>] = &[(0, 10, br#"{"n":1}"#), (1, 20, br#"{"n":2}"#)];
+    let input = build_json_mcap(&[("A", messages), ("B", messages)]);
+
+    let seeded = mcap_with_stdin(
+        &[
+            "filter",
+            "--topic",
+            "A",
+            "--start",
+            "20ns",
+            "--last-per-channel-topic-regex",
+            ".*",
+        ],
+        &input,
+    );
     assert!(
         seeded.status.success(),
         "{}",

@@ -232,9 +232,10 @@ messages from the selected channels.
 
 **Migrating from the old `cat --topic` alias.** `--topic A,B` now selects a single
 topic named `A,B`. To select two topics, use `--topic A --topic B` or the existing
-`cat --topics A,B`. `--topic ''` selects a topic with an empty name. Remove the
-flag to include all topics. The comma-separated `cat --topics` option retains
-its behavior and cannot be combined with `--topic`.
+`cat --topics A,B`. When the channel definitions it reads confirm that the
+literal name is absent, `cat` prints a migration hint. `--topic ''` selects a
+topic with an empty name. Remove the flag to include all topics. The comma-separated
+`cat --topics` option retains its behavior and cannot be combined with `--topic`.
 
 ### Entering timestamps
 
