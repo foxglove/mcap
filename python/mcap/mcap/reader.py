@@ -1,6 +1,9 @@
 """High-level classes for reading content out of MCAP data sources."""
 
+# cspell:words fstat
 import io
+import os
+import stat
 import warnings
 from abc import ABC, abstractmethod
 from typing import (
@@ -307,13 +310,22 @@ class McapReader(ABC):
         raise NotImplementedError()
 
 
+def _is_pipe(stream: IO[bytes]) -> bool:
+    """Checks for a pipe, which Python on Windows reports as seekable before version 3.16.
+    See https://github.com/python/cpython/issues/86768."""
+    try:
+        return stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
+    except (AttributeError, OSError):
+        return False  # not backed by a file descriptor, like BytesIO
+
+
 def make_reader(
     stream: IO[bytes],
     validate_crcs: bool = False,
     decoder_factories: Iterable[DecoderFactory] = (),
 ) -> McapReader:
     """constructs the appropriate McapReader implementation for this data source."""
-    if stream.seekable():
+    if stream.seekable() and not _is_pipe(stream):
         return SeekingReader(
             stream, validate_crcs=validate_crcs, decoder_factories=decoder_factories
         )

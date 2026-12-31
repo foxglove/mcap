@@ -4,7 +4,7 @@
 import json
 import os
 import warnings
-from io import BytesIO
+from io import BufferedReader, BytesIO, FileIO
 from pathlib import Path
 from typing import IO, Any, Dict, List, Optional, Tuple, Type, Union
 
@@ -56,6 +56,25 @@ def test_make_not_seeking(pipe: Tuple[IO[bytes], IO[bytes]]):
     r, _ = pipe
     reader: McapReader = make_reader(r)
     assert isinstance(reader, NonSeekingReader)
+
+
+class SeekablePipe(BufferedReader):
+    """A pipe that claims to be seekable, as pipes do on Windows before Python 3.16."""
+
+    def seekable(self) -> bool:
+        return True
+
+
+def test_make_reader_from_pipe_claiming_to_be_seekable():
+    """test that pipes get read with the non-seeking reader whatever seekable() says."""
+    r, w = os.pipe()
+    with SeekablePipe(FileIO(r)) as source:
+        with os.fdopen(w, "wb") as sink:
+            sink.write(_topic_filter_mcap())
+        reader = make_reader(source)
+        assert isinstance(reader, NonSeekingReader)
+        log_times = [message.log_time for _, _, message in reader.iter_messages()]
+        assert log_times == [0, 1, 2, 3, 4]
 
 
 READER_SUBCLASSES = [SeekingReader, NonSeekingReader]
