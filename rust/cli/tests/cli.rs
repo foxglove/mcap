@@ -638,8 +638,21 @@ fn stdin_pipe_cat_hints_for_unmatched_literal_commas() {
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("not found"), "{stderr}");
-        assert!(stderr.contains("--topic A --topic B"), "{stderr}");
-        assert!(stderr.contains("--topics A,B"), "{stderr}");
+        assert!(
+            stderr.contains("--topic treats commas literally"),
+            "{stderr}"
+        );
+        if format == "--format=csv" {
+            assert!(
+                stderr.contains("--topic A and --topic B in separate commands"),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains("--topic A --topic B or --topics A,B"),
+                "{stderr}"
+            );
+        }
     }
 
     for flags in [["--topic", "missing"], ["--topics", "missing,also-missing"]] {
@@ -661,12 +674,43 @@ fn stdin_pipe_cat_does_not_hint_for_known_comma_topic_outside_time_range() {
         assert!(output.status.success());
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("--topic A --topic B"), "{stderr}");
+        assert!(
+            !stderr.contains("--topic treats commas literally"),
+            "{stderr}"
+        );
         assert_eq!(
             stderr.contains("has no messages to export"),
             format == "--format=csv"
         );
     }
+}
+
+#[test]
+fn exit_code_0_on_cat_with_comma_topic_only_in_later_file() {
+    let dir = TempDir::new().unwrap();
+    let messages: &[JsonMessage<'_>] = &[(0, 10, b"{}")];
+    let first = write_temp(
+        &dir,
+        "first.mcap",
+        &build_single_topic_json_mcap("A", messages),
+    );
+    let second = write_temp(
+        &dir,
+        "second.mcap",
+        &build_single_topic_json_mcap("A,B", messages),
+    );
+    let output = mcap(&[
+        "cat",
+        path_str(&first),
+        path_str(&second),
+        "--topic",
+        "A,B",
+        "--start",
+        "20ns",
+    ]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
 }
 
 #[test]

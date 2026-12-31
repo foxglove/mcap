@@ -15,6 +15,7 @@ use super::CommandOutcome;
 
 const MESSAGE_PREVIEW_LEN: usize = 10;
 const TOPIC_MIGRATION_HINT: &str = ". --topic treats commas literally. To select multiple topics, use --topic A --topic B or --topics A,B";
+const CSV_TOPIC_MIGRATION_HINT: &str = ". --topic treats commas literally. Export one CSV per topic, using --topic A and --topic B in separate commands";
 
 /// The fixed leading CSV columns holding message metadata. A payload field that flattens to one of
 /// these names would produce a duplicate header, so it is treated as a colliding column instead.
@@ -73,7 +74,7 @@ pub fn run(ctx: &CommandContext, args: CatCommand) -> Result<CommandOutcome> {
             let hint = if !output_state.incomplete_topic_discovery
                 && output_state.missing_comma_topics.contains(topic)
             {
-                TOPIC_MIGRATION_HINT
+                CSV_TOPIC_MIGRATION_HINT
             } else {
                 ""
             };
