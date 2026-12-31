@@ -38,11 +38,12 @@ class MessageIndexCursor: Comparable {
   }
 
   static func == (lhs: MessageIndexCursor, rhs: MessageIndexCursor) -> Bool {
-    lhs.records[lhs.index].logTime == rhs.records[rhs.index].logTime
+    lhs.records[lhs.index] == rhs.records[rhs.index]
   }
 
+  /// Orders by log time, then by offset in the chunk, so that messages with the same log time are read in file order.
   static func < (lhs: MessageIndexCursor, rhs: MessageIndexCursor) -> Bool {
-    lhs.records[lhs.index].logTime < rhs.records[rhs.index].logTime
+    lhs.records[lhs.index] < rhs.records[rhs.index]
   }
 }
 

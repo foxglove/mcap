@@ -73,6 +73,76 @@ struct MCAPRandomAccessReaderTests {
   }
 
   @Test
+  func readsEqualLogTimesInFileOrder() throws {
+    let chanA = Channel(id: 0, schemaID: 0, topic: "a", messageEncoding: "enc", metadata: [:])
+    let chanB = Channel(id: 1, schemaID: 0, topic: "b", messageEncoding: "enc", metadata: [:])
+    // Two channels take turns in one chunk, and the messages have only two distinct log times.
+    let channelsAndLogTimes: [(ChannelID, Timestamp)] = [
+      (chanA.id, 1), (chanB.id, 1), (chanA.id, 1), (chanB.id, 1), (chanB.id, 2), (chanA.id, 2),
+    ]
+    let messages = channelsAndLogTimes.enumerated().map {
+      Message(channelID: $1.0, sequence: UInt32($0), logTime: $1.1, publishTime: $1.1, data: Data())
+    }
+
+    var chunkRecords = Data()
+    chanA.serialize(to: &chunkRecords)
+    chanB.serialize(to: &chunkRecords)
+    var messageIndexA = MessageIndex(channelID: chanA.id, records: [])
+    var messageIndexB = MessageIndex(channelID: chanB.id, records: [])
+    for message in messages {
+      let record = (logTime: message.logTime, offset: UInt64(chunkRecords.count))
+      if message.channelID == chanA.id {
+        messageIndexA.records.append(record)
+      } else {
+        messageIndexB.records.append(record)
+      }
+      message.serialize(to: &chunkRecords)
+    }
+
+    // The writer is not used here, so that the Message Index records are in a known order: by channel,
+    // which is not the order of the messages.
+    let buffer = Buffer()
+    buffer.data.append(mcapMagic)
+    Header(profile: "", library: "").serialize(to: &buffer.data)
+    let chunkStartOffset = UInt64(buffer.data.count)
+    Chunk(
+      messageStartTime: 1,
+      messageEndTime: 2,
+      uncompressedSize: UInt64(chunkRecords.count),
+      uncompressedCRC: 0,
+      compression: "",
+      records: chunkRecords
+    ).serialize(to: &buffer.data)
+    let chunkLength = UInt64(buffer.data.count) - chunkStartOffset
+    let messageIndexOffsetA = UInt64(buffer.data.count)
+    messageIndexA.serialize(to: &buffer.data)
+    let messageIndexOffsetB = UInt64(buffer.data.count)
+    messageIndexB.serialize(to: &buffer.data)
+    let messageIndexLength = UInt64(buffer.data.count) - messageIndexOffsetA
+    DataEnd(dataSectionCRC: 0).serialize(to: &buffer.data)
+    let summaryStart = UInt64(buffer.data.count)
+    chanA.serialize(to: &buffer.data)
+    chanB.serialize(to: &buffer.data)
+    ChunkIndex(
+      messageStartTime: 1,
+      messageEndTime: 2,
+      chunkStartOffset: chunkStartOffset,
+      chunkLength: chunkLength,
+      messageIndexOffsets: [chanA.id: messageIndexOffsetA, chanB.id: messageIndexOffsetB],
+      messageIndexLength: messageIndexLength,
+      compression: "",
+      compressedSize: UInt64(chunkRecords.count),
+      uncompressedSize: UInt64(chunkRecords.count)
+    ).serialize(to: &buffer.data)
+    Footer(summaryStart: summaryStart, summaryOffsetStart: 0, summaryCRC: 0).serialize(to: &buffer.data)
+    buffer.data.append(mcapMagic)
+
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(try reader.messageIterator().readAll() == messages)
+    #expect(try reader.messageIterator(startTime: 2).readAll() == Array(messages[4...]))
+  }
+
+  @Test
   func filtersByTime() async throws {
     let buffer = Buffer()
     let writer = MCAPWriter(buffer)
