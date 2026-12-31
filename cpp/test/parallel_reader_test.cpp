@@ -29,6 +29,8 @@ struct Spec {
   size_t payload;
   bool overlap;      // interleave channels so chunk time-ranges overlap
   bool tie = false;  // all channels share identical timestamps (RecordOffset tie-break)
+  bool noMessageIndex = false;
+  bool omitDefinitions = false;
 };
 
 std::string writeFile(const std::filesystem::path& dir, const Spec& s) {
@@ -36,6 +38,8 @@ std::string writeFile(const std::filesystem::path& dir, const Spec& s) {
   McapWriterOptions o{"parallel-test"};
   o.compression = s.compression;
   o.chunkSize = s.chunkSize;
+  o.noMessageIndex = s.noMessageIndex;
+  o.noRepeatedSchemas = o.noRepeatedChannels = s.omitDefinitions;
   o.forceCompression = (s.compression != Compression::None);
   McapWriter w;
   REQUIRE(w.open(path, o).ok());
@@ -124,6 +128,7 @@ std::vector<Canonical> serialMessages(const std::string& path, const ReadMessage
   std::vector<Canonical> out;
   auto view = reader.readMessages([](const Status&) {}, opts);
   for (const auto& mv : view) out.push_back(canonical(mv));
+  REQUIRE(view.status().ok());
   std::fclose(fp);
   return out;
 }
@@ -191,6 +196,42 @@ TEST_CASE("ParallelReader matches the serial reader", "[parallel][parity]") {
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST_CASE("ParallelReader recovers definitions omitted from the summary", "[parallel]") {
+  const auto dir = uniqueTempDir("mcap_par_defs_");
+  const auto path =
+    writeFile(dir, {"defs", Compression::None, 1024, 2, 20, 128, true, false, true, true});
+  auto opts = parallelOpts(Order::LogTimeOrder, 2);
+  opts.read.topicFilter = [](auto topic) {
+    return topic == "/t1";
+  };
+  REQUIRE(parallelMessages(path, opts).size() == 20);
+  REQUIRE(serialMessages(path, opts.read).size() == 20);
+  opts.read.topicFilter = [](auto) {
+    return false;
+  };
+  opts.maxBytesInFlight = 1;
+  opts.capPolicy = MemoryCapPolicy::Strict;
+  REQUIRE(parallelMessages(path, opts).empty());
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("ParallelReader applies named bounds without message indexes", "[parallel][parity]") {
+  const auto dir = uniqueTempDir("mcap_par_bounds_");
+  const auto path =
+    writeFile(dir, {"bounds", Compression::None, 1024, 2, 20, 128, true, false, true});
+  for (auto order : {Order::FileOrder, Order::LogTimeOrder, Order::ReverseLogTimeOrder}) {
+    auto opts = parallelOpts(order, 2);
+    opts.read.startingAfter(3000).endingAt(12000);
+    const auto expected = serialMessages(path, opts.read);
+    REQUIRE(expected.size() == 9);
+    std::string detail;
+    const bool equal = sameSequence(expected, parallelMessages(path, opts), detail);
+    INFO(detail);
+    REQUIRE(equal);
+  }
+  std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("ParallelReader is deterministic across repeated runs", "[parallel][parity]") {
   auto dir = uniqueTempDir("mcap_par_det_");
   const auto path = writeFile(dir, {"det", Compression::None, 8 * 1024, 8, 400, 256, true});
@@ -218,11 +259,11 @@ TEST_CASE("ParallelReader honors time-range and topic filters", "[parallel][pari
   SECTION("time range") {
     ReadMessageOptions sOpts;
     sOpts.readOrder = Order::LogTimeOrder;
-    sOpts.endTime = mid;
+    sOpts.endingBefore(mid);
     const auto expected = serialMessages(path, sOpts);
 
     auto pOpts = parallelOpts(Order::LogTimeOrder, 4);
-    pOpts.read.endTime = mid;
+    pOpts.read.endingBefore(mid);
     const auto got = parallelMessages(path, pOpts);
 
     std::string detail;
@@ -353,6 +394,16 @@ TEST_CASE("residency profile matches a brute-force oracle", "[parallel][cap]") {
     REQUIRE(p.maxDepthChunks == b.maxChunks);
     REQUIRE(p.maxDepthBytes == b.maxBytes);
   }
+}
+
+TEST_CASE("Residency includes the last timestamp and honors the query window", "[parallel]") {
+  const std::vector<ChunkIndex> chunks{mkChunk(1, 2, 100), mkChunk(4, MaxTime, 2),
+                                       mkChunk(MaxTime, MaxTime, 3)};
+  ReadMessageOptions opts;
+  opts.startingAt(4).endingAt(MaxTime);
+  const auto profile = computeResidencyProfile(chunks, {}, &opts);
+  REQUIRE(profile.maxDepthBytes == 5);
+  REQUIRE(profile.consideredChunks == 2);
 }
 
 TEST_CASE("byte semaphore tryAcquire never exceeds capacity under concurrency", "[parallel][cap]") {

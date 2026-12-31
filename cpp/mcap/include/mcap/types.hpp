@@ -24,6 +24,14 @@ using KeyValueMap = std::unordered_map<std::string, std::string>;
 using ByteArray = std::vector<std::byte>;
 using ProblemCallback = std::function<void(const Status&)>;
 
+// A deferred message payload. Keep the anchor alive while using data.
+// A null data pointer indicates that the payload could not be resolved.
+struct ByteView {
+  const std::byte* data = nullptr;
+  std::size_t size = 0;
+  std::shared_ptr<const void> anchor;
+};
+
 constexpr char SpecVersion = '0';
 constexpr char LibraryVersion[] = MCAP_LIBRARY_VERSION;
 constexpr uint8_t Magic[] = {137, 77, 67, 65, 80, SpecVersion, 13, 10};  // "\x89MCAP0\r\n"

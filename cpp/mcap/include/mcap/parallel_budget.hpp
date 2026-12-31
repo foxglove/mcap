@@ -25,8 +25,7 @@
 // C++17. Header-only; no implementation macro required (pure inline helpers over
 // the public ChunkIndex type).
 //
-#include <mcap/types.hpp>
-
+#include "reader.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -46,10 +45,10 @@ struct ResidencyProfile {
 
 namespace internal {
 
-// A chunk counts if no filter is given, or it carries at least one selected channel.
+// Without message indexes, channel membership is unknown until decompression.
 inline bool chunkSelected(const ChunkIndex& c,
                           const std::unordered_set<ChannelId>& selectedChannels) {
-  if (selectedChannels.empty()) {
+  if (selectedChannels.empty() || c.messageIndexOffsets.empty()) {
     return true;
   }
   for (const auto& [channelId, _offset] : c.messageIndexOffsets) {
@@ -64,7 +63,8 @@ inline bool chunkSelected(const ChunkIndex& c,
 
 inline ResidencyProfile computeResidencyProfile(
   const std::vector<ChunkIndex>& chunkIndexes,
-  const std::unordered_set<ChannelId>& selectedChannels = {}) {
+  const std::unordered_set<ChannelId>& selectedChannels = {},
+  const ReadMessageOptions* options = nullptr) {
   ResidencyProfile p;
 
   // Sweep-line events. A chunk is live over the CLOSED interval
@@ -82,16 +82,19 @@ inline ResidencyProfile computeResidencyProfile(
   events.reserve(chunkIndexes.size() * 2);
 
   for (const auto& c : chunkIndexes) {
-    if (!internal::chunkSelected(c, selectedChannels)) {
+    if (c.messageStartTime > c.messageEndTime ||
+        (options && !options->overlapsLogTimes(c.messageStartTime, c.messageEndTime)) ||
+        !internal::chunkSelected(c, selectedChannels)) {
       continue;
     }
     p.consideredChunks++;
     p.totalUncompressed += c.uncompressedSize;
     p.uMaxBytes = std::max(p.uMaxBytes, c.uncompressedSize);
     const Timestamp start = c.messageStartTime;
-    const Timestamp expire = (c.messageEndTime == MaxTime) ? MaxTime : (c.messageEndTime + 1);
     events.push_back({start, 1, +1, int64_t(c.uncompressedSize)});
-    events.push_back({expire, 0, -1, -int64_t(c.uncompressedSize)});
+    if (c.messageEndTime != MaxTime) {
+      events.push_back({c.messageEndTime + 1, 0, -1, -int64_t(c.uncompressedSize)});
+    }
   }
 
   std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) {
