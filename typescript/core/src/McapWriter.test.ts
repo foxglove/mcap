@@ -42,6 +42,42 @@ describe("McapWriter", () => {
     expect(LIBRARY_IDENTIFIER).toMatch(/^mcap-typescript\/.+/);
   });
 
+  it("reads back strings that start with U+FEFF unchanged", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer });
+
+    await writer.start();
+    const channelId = await writer.registerChannel({
+      topic: "\uFEFFtopic",
+      schemaId: 0,
+      messageEncoding: "json",
+      metadata: new Map([["\uFEFFkey", "\uFEFFvalue"]]),
+    });
+    await writer.addMessage({
+      channelId,
+      data: new Uint8Array(),
+      sequence: 0,
+      logTime: 0n,
+      publishTime: 0n,
+    });
+    await writer.addMetadata({ name: "\uFEFFname", metadata: new Map([["key", "\uFEFFvalue"]]) });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    expect(reader.channelsById.get(channelId)).toEqual({
+      type: "Channel",
+      id: channelId,
+      schemaId: 0,
+      topic: "\uFEFFtopic",
+      messageEncoding: "json",
+      metadata: new Map([["\uFEFFkey", "\uFEFFvalue"]]),
+    });
+    expect(await collect(reader.readMetadata())).toEqual([
+      { type: "Metadata", name: "\uFEFFname", metadata: new Map([["key", "\uFEFFvalue"]]) },
+    ]);
+    expect(await collect(reader.readMessages({ topics: ["\uFEFFtopic"] }))).toHaveLength(1);
+  });
+
   it("supports messages with logTime 0", async () => {
     const tempBuffer = new TempBuffer();
     const writer = new McapWriter({ writable: tempBuffer });
