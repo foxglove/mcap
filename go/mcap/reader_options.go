@@ -276,6 +276,11 @@ func UsingIndex(useIndex bool) ReadOpt {
 	}
 }
 
+// WithMetadataCallback calls callback with each metadata record in the MCAP. When reading with the
+// index, this happens before the first message is returned. If the statistics count more metadata than
+// the summary indexes, or the summary has neither statistics nor a metadata index, that first read
+// also visits the header of every record in the data section, which can be slow on a large file or a
+// remote input.
 func WithMetadataCallback(callback func(*Metadata) error) ReadOpt {
 	return func(ro *ReadOptions) error {
 		ro.MetadataCallback = callback

@@ -373,7 +373,8 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 	return nil
 }
 
-// metadataNeedsScan returns true if the summary does not index all of the file's metadata.
+// metadataNeedsScan returns true if the statistics count more metadata than the summary indexes, or
+// if the summary has neither statistics nor a metadata index. The Python reader does the same.
 func (it *indexedMessageIterator) metadataNeedsScan() bool {
 	if it.statistics == nil {
 		return len(it.metadataIndexes) == 0
@@ -382,16 +383,18 @@ func (it *indexedMessageIterator) metadataNeedsScan() bool {
 }
 
 // scanMetadataOffsets replaces it.metadataIndexes with the offsets of the metadata records in the
-// data section. It seeks past the content of every record.
+// data section. It seeks past the content of every record that is not already buffered, so that a
+// run of small records, such as message indexes, does not cost a seek each.
 func (it *indexedMessageIterator) scanMetadataOffsets() error {
 	it.metadataIndexes = nil
 	offset := uint64(len(Magic))
+	if err := it.seekTo(offset); err != nil {
+		return err
+	}
+	reader := bufio.NewReader(it.rs)
 	header := make([]byte, 1+8)
 	for {
-		if err := it.seekTo(offset); err != nil {
-			return err
-		}
-		if _, err := io.ReadFull(it.rs, header); err != nil {
+		if _, err := io.ReadFull(reader, header); err != nil {
 			return fmt.Errorf("failed to read record header: %w", err)
 		}
 		switch OpCode(header[0]) {
@@ -400,11 +403,23 @@ func (it *indexedMessageIterator) scanMetadataOffsets() error {
 		case OpDataEnd, OpFooter:
 			return nil
 		}
-		next, overflow := checkedAdd(offset+1+8, binary.LittleEndian.Uint64(header[1:]))
+		length := binary.LittleEndian.Uint64(header[1:])
+		next, overflow := checkedAdd(offset+1+8, length)
 		if overflow {
 			return fmt.Errorf("record at offset %d extends past uint64 range", offset)
 		}
 		offset = next
+		// At the end of the file, seekTo returns an error that is not io.EOF.
+		if length <= uint64(reader.Buffered()) && offset < uint64(it.fileSize) {
+			if _, err := reader.Discard(int(length)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := it.seekTo(offset); err != nil {
+			return err
+		}
+		reader.Reset(it.rs)
 	}
 }
 
