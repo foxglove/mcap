@@ -549,7 +549,8 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 			return ErrChunkTooLarge
 		}
 		if uint64(len(l.uncompressedChunk)) < uncompressedSize {
-			l.uncompressedChunk, err = makeSafe(uncompressedSize * 2)
+			// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
+			l.uncompressedChunk, err = makeSafe(max(uncompressedSize, uncompressedSize*2))
 			if err != nil {
 				return fmt.Errorf("failed to allocate chunk buffer: %w", err)
 			}
