@@ -837,7 +837,7 @@ func TestReadingAttachmentFromPipe(t *testing.T) {
 		DataSize: 3,
 		Data:     bytes.NewReader([]byte("abc")),
 	}))
-	attachmentEnd := buf.Len()
+	truncated := bytes.Clone(buf.Bytes()[:buf.Len()-1])
 	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
 	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
 	require.NoError(t, writer.Close())
@@ -865,8 +865,11 @@ func TestReadingAttachmentFromPipe(t *testing.T) {
 		assert.Equal(t, "hello", string(msg.Data))
 	})
 	t.Run("truncated in attachment", func(t *testing.T) {
-		_, err := readPipe(t, buf.Bytes()[:attachmentEnd-1])
-		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		_, err := readPipe(t, truncated)
+		var truncatedRecord *ErrTruncatedRecord
+		require.ErrorAs(t, err, &truncatedRecord)
+		assert.Equal(t, OpAttachment, truncatedRecord.opcode)
+		assert.Equal(t, truncatedRecord.expectedLen-1, uint64(truncatedRecord.actualLen))
 	})
 }
 
