@@ -85,6 +85,52 @@ struct MCAPRandomAccessReaderTests {
   }
 
   @Test
+  func readsChunkWithZeroMessageIndexLength() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer)
+    await writer.start(library: "lib", profile: "prof")
+    let chan = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    let message = Message(channelID: chan, sequence: 0, logTime: 1, publishTime: 1, data: Data([3, 4, 5]))
+    await writer.addMessage(message)
+    await writer.end()
+
+    // Keep the chunk's message index offset, but declare that its Message Index records have no length.
+    var chunkIndex = try #require(try MCAPRandomAccessReader(buffer).chunkIndexes.first)
+    var original = Data()
+    chunkIndex.serialize(to: &original)
+    chunkIndex.messageIndexLength = 0
+    var modified = Data()
+    chunkIndex.serialize(to: &modified)
+    let range = try #require(buffer.data.range(of: original))
+    buffer.data.replaceSubrange(range, with: modified)
+    // Zero the summary CRC, which is before the trailing magic, so that the reader does not validate the change.
+    let crcOffset = buffer.data.count - mcapMagic.count - 4
+    buffer.data.replaceSubrange(crcOffset ..< crcOffset + 4, with: repeatElement(0, count: 4))
+
+    #expect(try MCAPRandomAccessReader(buffer).messageIterator().readAll() == [message])
+  }
+
+  @Test
+  func doesNotReadChunksWhenNoChannelMatches() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(
+      buffer,
+      MCAPWriter.Options(useMessageIndex: false, compressChunk: { ("unsupported", $0) })
+    )
+    await writer.start(library: "lib", profile: "prof")
+    let chan = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    await writer.addMessage(Message(channelID: chan, sequence: 0, logTime: 1, publishTime: 1, data: Data()))
+    await writer.end()
+
+    // Reading the chunk would throw, because there is no handler for its compression.
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(try reader.messageIterator(topics: ["other"]).readAll() == [])
+    #expect(throws: MCAPReadError.unsupportedCompression("unsupported")) {
+      try reader.messageIterator(topics: ["topic"]).readAll()
+    }
+  }
+
+  @Test
   func rejectsRecordLengthBeyondChunkWithoutMessageIndexes() async throws {
     let buffer = Buffer()
     let writer = MCAPWriter(buffer, MCAPWriter.Options(useMessageIndex: false))
@@ -172,6 +218,8 @@ struct MCAPRandomAccessReaderTests {
       }
       message.serialize(to: &chunkRecords)
     }
+    // The entries of a Message Index record can be in any order.
+    messageIndexA.records.reverse()
 
     // The writer is not used here, so that the Message Index records are in a known order: by channel,
     // which is not the order of the messages.
