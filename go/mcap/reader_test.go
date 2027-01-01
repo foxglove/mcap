@@ -252,7 +252,8 @@ func TestReadingFromPipe(t *testing.T) {
 	pipeReader, pipeWriter, err := os.Pipe()
 	require.NoError(t, err)
 	defer pipeReader.Close()
-	writer, err := NewWriter(pipeWriter, &WriterOptions{Chunked: true, Compression: CompressionZSTD})
+	// Each message gets its own chunk, so the lexer has to find the next chunk after Info fails.
+	writer, err := NewWriter(pipeWriter, &WriterOptions{Chunked: true, ChunkSize: 1, Compression: CompressionZSTD})
 	require.NoError(t, err)
 	require.NoError(t, writer.WriteHeader(&Header{}))
 	require.NoError(t, writer.WriteSchema(&Schema{ID: 1}))

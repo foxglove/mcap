@@ -126,11 +126,13 @@ func (r *Reader) indexedMessageIterator(
 }
 
 // Messages returns an iterator over the messages in the MCAP. If the input can seek, every call
-// starts from the first message, wherever the input was left.
+// starts from the first message, even if the input was moved after NewReader. To resume a partial
+// read, keep using the same iterator.
 //
-// An iterator that does not use the index shares its position with the reader, and can read ahead.
-// Read it to the end before calling GetMetadata or GetAttachmentReader. Do not use it again once the
-// reader or another iterator has been used, and do not use earlier iterators after it.
+// An iterator that does not use the index, because of UsingIndex(false) or because the file has no
+// chunk indexes, shares its position with the reader, and can read ahead. Read it to the end before
+// calling GetMetadata or GetAttachmentReader. Do not use it again once the reader or another iterator
+// has been used, and do not use earlier iterators after it.
 func (r *Reader) Messages(
 	opts ...ReadOpt,
 ) (MessageIterator, error) {
