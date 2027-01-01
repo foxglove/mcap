@@ -418,7 +418,8 @@ func readExactly(r io.Reader, buf []byte) error {
 	if err != nil {
 		return err
 	}
-	// Reading to the end also consumes the checksum that can follow the data in an LZ4 frame.
+	// Reading to the end also consumes the checksum that can follow the data in an LZ4 frame, and
+	// ends the zstd decoder's background reads before the lexer uses the input again.
 	var extra [1]byte
 	n, err = io.ReadFull(r, extra[:])
 	if n > 0 {
@@ -428,6 +429,26 @@ func readExactly(r io.Reader, buf []byte) error {
 		return nil
 	}
 	return err
+}
+
+// chunkInput reads the chunk record that the lexer is in. If the input ends first, it returns an
+// ErrTruncatedRecord, so that a truncated file is not mistaken for a chunk with the wrong size.
+type chunkInput struct{ l *Lexer }
+
+func (c chunkInput) Read(p []byte) (int, error) {
+	n, err := c.l.basereader.Read(p)
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return n, err
+	}
+	missing := uint64(c.l.chunkRecord.N) - uint64(n)
+	if missing == 0 {
+		return n, nil
+	}
+	return n, &ErrTruncatedRecord{
+		opcode:      OpChunk,
+		expectedLen: c.l.chunkRecordLen,
+		actualLen:   int(c.l.chunkRecordLen - missing),
+	}
 }
 
 // chunkFixedFieldsLen is the length of the fixed-size fields that start a chunk record: message
@@ -540,6 +561,9 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	// The chunk data is the next recordsLength bytes. chunkRecord tracks how much of the record
 	// is left, so that the lexer resumes at the next record once the chunk data ends.
 	l.chunkRecord = io.LimitedReader{R: l.reader, N: int64(remaining)}
+	if l.validateChunkCRCs {
+		l.chunkRecord.R = chunkInput{l}
+	}
 	l.chunkRecordLen = recordLen
 	lr := io.LimitReader(&l.chunkRecord, int64(recordsLength))
 	switch {
