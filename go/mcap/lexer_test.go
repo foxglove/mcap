@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/pierrec/lz4/v4"
@@ -364,6 +365,26 @@ func TestEndOfInput(t *testing.T) {
 		require.ErrorAs(t, err, &truncated)
 		require.NotErrorIs(t, err, io.EOF)
 	})
+	t.Run("ends inside a chunk when validating CRCs", func(t *testing.T) {
+		for _, compression := range []CompressionFormat{CompressionNone, CompressionLZ4, CompressionZSTD} {
+			for _, endErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
+				t.Run(fmt.Sprintf("%s %s", compression, endErr), func(t *testing.T) {
+					fullChunk := chunk(t, compression, true, channelInfo(), message())
+					for end := 9; end < len(fullChunk); end++ {
+						input := io.MultiReader(
+							bytes.NewReader(flatten(Magic, header(), fullChunk[:end])), iotest.ErrReader(endErr))
+						lexer, err := NewLexer(input, &LexerOptions{ValidateChunkCRCs: true})
+						require.NoError(t, err)
+						expectTokens(t, lexer, TokenHeader)
+						_, _, err = lexer.Next(nil)
+						var truncated *ErrTruncatedRecord
+						require.ErrorAs(t, err, &truncated)
+						require.NotErrorIs(t, err, io.EOF)
+					}
+				})
+			}
+		}
+	})
 	t.Run("bytes after the trailing magic", func(t *testing.T) {
 		lexer, err := NewLexer(bytes.NewReader(flatten(Magic, header(), footer(), Magic, []byte{'\n'})))
 		require.NoError(t, err)
@@ -560,6 +581,26 @@ func TestChunkCRCValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "invalid chunk CRC")
 	})
+}
+
+func TestEmptyChunkBeforeAnotherWhenValidatingCRCs(t *testing.T) {
+	for _, compression := range []CompressionFormat{CompressionNone, CompressionLZ4, CompressionZSTD} {
+		t.Run(string(compression), func(t *testing.T) {
+			lexer, err := NewLexer(bytes.NewReader(file(
+				header(),
+				chunk(t, compression, true),
+				chunk(t, compression, true, channelInfo(), message()),
+				footer(),
+			)), &LexerOptions{ValidateChunkCRCs: true})
+			require.NoError(t, err)
+			defer lexer.Close()
+			for _, expected := range []TokenType{TokenHeader, TokenChannel, TokenMessage, TokenFooter} {
+				token, _, err := lexer.Next(nil)
+				require.NoError(t, err)
+				require.Equal(t, expected, token)
+			}
+		})
+	}
 }
 
 func TestAttachmentHandling(t *testing.T) {

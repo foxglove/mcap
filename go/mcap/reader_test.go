@@ -1894,3 +1894,47 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 	_, err = reader.Info()
 	require.ErrorIs(t, err, ErrBadOffset)
 }
+
+func TestChunkUncompressedSizeMismatch(t *testing.T) {
+	const messageRecordLen = 9 + 22
+	for _, compression := range []CompressionFormat{CompressionZSTD, CompressionLZ4} {
+		for name, declaredSize := range map[string]func(actual uint64) uint64{
+			"too large": func(actual uint64) uint64 { return actual + messageRecordLen },
+			// Leaves out exactly one message, so the records still parse.
+			"too small": func(actual uint64) uint64 { return actual - messageRecordLen },
+			"zero":      func(uint64) uint64 { return 0 },
+		} {
+			t.Run(fmt.Sprintf("%s %s", compression, name), func(t *testing.T) {
+				buf := &bytes.Buffer{}
+				writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: compression})
+				require.NoError(t, err)
+				require.NoError(t, writer.WriteHeader(&Header{}))
+				require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+				require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+				require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+				require.NoError(t, writer.Close())
+				index := writer.ChunkIndexes[0]
+				sizeField := buf.Bytes()[index.ChunkStartOffset+9+8+8:]
+				binary.LittleEndian.PutUint64(sizeField, declaredSize(index.UncompressedSize))
+
+				reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+				require.NoError(t, err)
+				defer reader.Close()
+				it, err := reader.Messages()
+				require.NoError(t, err)
+				_, _, _, err = it.NextInto(nil)
+				require.ErrorContains(t, err, "chunk has")
+				require.NotErrorIs(t, err, io.EOF)
+
+				lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+				require.NoError(t, err)
+				defer lexer.Close()
+				_, _, err = lexer.Next(nil) // header
+				require.NoError(t, err)
+				_, _, err = lexer.Next(nil)
+				require.ErrorContains(t, err, "chunk has")
+				require.NotErrorIs(t, err, io.EOF)
+			})
+		}
+	}
+}
