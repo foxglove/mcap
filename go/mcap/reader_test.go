@@ -796,47 +796,75 @@ func TestReaderMetadataCallback(t *testing.T) {
 	cases := []struct {
 		assertion string
 		useIndex  bool
+		// indexed is how many of the two metadata records get a metadata index.
+		indexed        int
+		skipStatistics bool
 	}{
-		{
-			"using index",
-			true,
-		},
-		{
-			"without index",
-			false,
-		},
+		{"using index", true, 2, false},
+		{"without index", false, 2, false},
+		{"using index, one metadata indexed", true, 1, false},
+		{"using index, metadata not indexed", true, 0, false},
+		{"using index, metadata not indexed, no statistics", true, 0, true},
 	}
 	for _, c := range cases {
 		t.Run(c.assertion, func(t *testing.T) {
 			buf := &bytes.Buffer{}
 			writer, err := NewWriter(buf, &WriterOptions{
-				IncludeCRC: false,
-				Chunked:    true,
-				ChunkSize:  1024,
+				Chunked:        true,
+				ChunkSize:      1024,
+				SkipStatistics: c.skipStatistics,
 			})
 			require.NoError(t, err)
 			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/test"}))
+			// Large enough that the scan for metadata has to seek past the chunk.
+			require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: make([]byte, 10000)}))
 			require.NoError(t, writer.WriteMetadata(&Metadata{
 				Name:     "foo",
 				Metadata: map[string]string{"foo": "bar"},
 			}))
+			require.NoError(t, writer.WriteMetadata(&Metadata{Name: "baz"}))
+			writer.MetadataIndexes = writer.MetadataIndexes[:c.indexed]
 			require.NoError(t, writer.Close())
 			data := bytes.NewReader(buf.Bytes())
 			reader, err := NewReader(data)
 			require.NoError(t, err)
 
-			var recordName string
+			var recordNames []string
 			it, err := reader.Messages(UsingIndex(c.useIndex), WithMetadataCallback(func(m *Metadata) error {
-				recordName = m.Name
+				recordNames = append(recordNames, m.Name)
 				return nil
 			}))
 			require.NoError(t, err)
-			_, _, _, err = it.Next(nil)
+			_, _, _, err = it.NextInto(nil)
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
 			require.ErrorIs(t, err, io.EOF)
 
-			assert.Equal(t, "foo", recordName)
+			assert.Equal(t, []string{"foo", "baz"}, recordNames)
 		})
 	}
+}
+
+func TestMetadataScanPastEndIsNotEOF(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, SkipStatistics: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/test"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	// Corrupt the length of the first record, the header, so that it ends where the file does.
+	offset := len(Magic)
+	binary.LittleEndian.PutUint64(buf.Bytes()[offset+1:], uint64(buf.Len()-offset-9))
+
+	it, err := reader.Messages(WithMetadataCallback(func(*Metadata) error { return nil }))
+	require.NoError(t, err)
+	_, _, _, err = it.NextInto(nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, io.EOF)
 }
 
 func TestReadingDiagnostics(t *testing.T) {
