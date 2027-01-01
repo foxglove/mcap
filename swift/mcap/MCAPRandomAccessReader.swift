@@ -100,7 +100,7 @@ class ChunkCursor: Comparable {
     }
 
     let nextRecord: () throws -> Record?
-    if let messageIndexStart = chunkIndex.messageIndexOffsets.values.min() {
+    if chunkIndex.messageIndexLength > 0, let messageIndexStart = chunkIndex.messageIndexOffsets.values.min() {
       let messageIndexes = try readable.checkedRead(offset: messageIndexStart, length: chunkIndex.messageIndexLength)
       let reader = RecordReader(messageIndexes)
       nextRecord = { try reader.nextRecord() }
@@ -114,7 +114,7 @@ class ChunkCursor: Comparable {
         guard relevantChannels?.contains(record.channelID) ?? true else {
           continue
         }
-        var records = record.records.sorted { $0.logTime < $1.logTime }
+        var records = record.records.sorted { $0 < $1 }
         if let endTime = endTime {
           // Drop the messages after the end of the time range.
           records.removeSubrange(records.partitioningIndex { $0.logTime > endTime }...)
@@ -403,6 +403,9 @@ public class MCAPRandomAccessReader {
         relevantChannels = Set(reader.channelsById.lazy.filter { topics.contains($1.topic) }.map(\.key))
       }
       chunkCursors = Heap<ChunkCursor>(reader.chunkIndexes.compactMap {
+        if relevantChannels?.isEmpty == true {
+          return nil
+        }
         if let startTime = startTime, $0.messageEndTime < startTime {
           return nil
         }
