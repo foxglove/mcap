@@ -2,6 +2,10 @@ use std::io::{self, prelude::*};
 
 use crc32fast::Hasher;
 
+/// The most bytes the stream readers ask their source for at once. A record's length field is
+/// untrusted, so a longer record is read in steps, and the input buffer grows only as bytes arrive.
+pub const MAX_READ_SIZE: usize = 32 * 1024 * 1024;
+
 /// Bytes are hashed in batches of at least this size (except at drain points), so the
 /// hasher's SIMD fast path gets bulk input even when the writer receives many small
 /// writes. Record serialization emits individual fields as 1-8 byte writes; hashing at

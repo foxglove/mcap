@@ -1,5 +1,6 @@
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::io_utils::MAX_READ_SIZE;
 pub use crate::sans_io::linear_reader::LinearReaderOptions;
 use crate::sans_io::{decompressor::Decompressor, LinearReadEvent, LinearReader as SansIoReader};
 use crate::McapResult;
@@ -62,7 +63,11 @@ where
         while let Some(event) = self.reader.next_event() {
             match event {
                 Ok(LinearReadEvent::ReadRequest(n)) => {
-                    let written = match self.source.read(self.reader.insert(n)).await {
+                    let written = match self
+                        .source
+                        .read(self.reader.insert(n.min(MAX_READ_SIZE)))
+                        .await
+                    {
                         Ok(n) => n,
                         Err(err) => return Some(Err(err.into())),
                     };
@@ -82,5 +87,24 @@ where
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::McapError;
+
+    #[tokio::test]
+    async fn a_huge_record_length_is_an_error() {
+        let mut mcap = crate::MAGIC.to_vec();
+        mcap.push(crate::records::op::METADATA);
+        mcap.extend_from_slice(&(usize::MAX as u64 / 2).to_le_bytes());
+        let mut reader = LinearReader::new(&mcap[..]);
+        let result = reader.next_record(&mut Vec::new()).await;
+        assert!(
+            matches!(result, Some(Err(McapError::UnexpectedEof))),
+            "{result:?}"
+        );
     }
 }
