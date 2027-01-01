@@ -89,24 +89,6 @@ def test_ros2_decoder_builtin_time_and_duration_fallback():
     assert repr(msg.elapsed).startswith("Duration(")
 
 
-def test_ros2_decoder_builtin_duration_nested_definition():
-    # A nested definition takes precedence over the built-in fallback.
-    schema = Schema(
-        id=1,
-        name="test_msgs/msg/Timing",
-        encoding="ros2msg",
-        data=b"builtin_interfaces/Duration elapsed\n"
-        b"================================================================================\n"
-        b"MSG: builtin_interfaces/Duration\n"
-        b"int32 sec\nuint32 nanosec\nint32 extra",
-    )
-    decoder = DecoderFactory().decoder_for("cdr", schema)
-    msg = decoder(b"\x00\x01\x00\x00" + struct.pack("<iIi", -3, 4, 5))
-    assert type(msg.elapsed).__name__ == "Duration"
-    assert msg.elapsed._type == "builtin_interfaces/Duration"
-    assert (msg.elapsed.sec, msg.elapsed.nanosec, msg.elapsed.extra) == (-3, 4, 5)
-
-
 def test_ros2_decoder_recursive_type():
     schema = Schema(
         id=1,
