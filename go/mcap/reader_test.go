@@ -827,6 +827,52 @@ func TestGetAttachmentReader(t *testing.T) {
 	assert.Equal(t, []byte{'a', 'b', 'c'}, data)
 }
 
+func TestReadingAttachmentFromPipe(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteAttachment(&Attachment{
+		Name:     "foo",
+		DataSize: 3,
+		Data:     bytes.NewReader([]byte("abc")),
+	}))
+	truncated := bytes.Clone(buf.Bytes()[:buf.Len()-1])
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
+	require.NoError(t, writer.Close())
+
+	// readPipe returns the first message. A pipe has a Seek method, and it always fails.
+	readPipe := func(t *testing.T, data []byte) (*Message, error) {
+		pipeReader, pipeWriter, err := os.Pipe()
+		require.NoError(t, err)
+		defer pipeReader.Close()
+		_, err = pipeWriter.Write(data)
+		require.NoError(t, err)
+		require.NoError(t, pipeWriter.Close())
+		reader, err := NewReader(pipeReader)
+		require.NoError(t, err)
+		defer reader.Close()
+		it, err := reader.Messages(UsingIndex(false))
+		require.NoError(t, err)
+		_, _, msg, err := it.NextInto(nil)
+		return msg, err
+	}
+
+	t.Run("complete file", func(t *testing.T) {
+		msg, err := readPipe(t, buf.Bytes())
+		require.NoError(t, err)
+		assert.Equal(t, "hello", string(msg.Data))
+	})
+	t.Run("truncated in attachment", func(t *testing.T) {
+		_, err := readPipe(t, truncated)
+		var truncatedRecord *ErrTruncatedRecord
+		require.ErrorAs(t, err, &truncatedRecord)
+		assert.Equal(t, OpAttachment, truncatedRecord.opcode)
+		assert.Equal(t, truncatedRecord.expectedLen-1, uint64(truncatedRecord.actualLen))
+	})
+}
+
 func TestReadingMessageOrderWithOverlappingChunks(t *testing.T) {
 	buf := &bytes.Buffer{}
 	// write an MCAP with two chunks, where in each chunk all messages have ascending timestamps,

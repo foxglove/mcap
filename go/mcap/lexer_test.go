@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -633,6 +634,15 @@ func TestAttachmentHandling(t *testing.T) {
 			assert.True(t, called)
 		})
 	}
+}
+
+func TestAttachmentLengthOutOfRange(t *testing.T) {
+	// As an int64 this is -9, which would skip back to the start of the same record.
+	record := binary.LittleEndian.AppendUint64([]byte{byte(OpAttachment)}, math.MaxUint64-8)
+	lexer, err := NewLexer(bytes.NewReader(file(record)))
+	require.NoError(t, err)
+	_, _, err = lexer.Next(nil)
+	require.ErrorContains(t, err, "attachment record length")
 }
 
 func TestChunkEmission(t *testing.T) {

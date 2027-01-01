@@ -207,6 +207,9 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 				continue
 			}
 		case OpAttachment:
+			if recordLen > math.MaxInt64 {
+				return TokenError, nil, fmt.Errorf("attachment record length %d is out of range", recordLen)
+			}
 			limitReader := &io.LimitedReader{
 				R: l.reader,
 				N: int64(recordLen),
@@ -227,7 +230,14 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 			}
 
 			// skip the base reader ahead to cover any unconsumed bytes of the attachment
-			err := skipReader(limitReader.R, limitReader.N)
+			skipped, err := skipReader(limitReader.R, limitReader.N)
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return TokenError, nil, &ErrTruncatedRecord{
+					opcode:      OpAttachment,
+					expectedLen: recordLen,
+					actualLen:   int(recordLen - uint64(limitReader.N-skipped)),
+				}
+			}
 			if err != nil {
 				return TokenError, nil, fmt.Errorf("failed to consume unhandled attachment data: %w", err)
 			}
@@ -418,12 +428,12 @@ func (l *Lexer) skipChunkRemainder() error {
 		return nil
 	}
 	l.chunkRecord.N = 0
-	err := skipReader(l.basereader, remainder)
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	skipped, err := skipReader(l.basereader, remainder)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return &ErrTruncatedRecord{
 			opcode:      OpChunk,
 			expectedLen: l.chunkRecordLen,
-			actualLen:   int(l.chunkRecordLen - uint64(remainder)),
+			actualLen:   int(l.chunkRecordLen - uint64(remainder-skipped)),
 		}
 	}
 	return err
