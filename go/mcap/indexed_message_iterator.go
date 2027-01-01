@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -273,7 +272,7 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 			return fmt.Errorf("failed to decode chunk data: %w", err)
 		}
 		if uint64(len(chunkSlot.buf)) != bufSize {
-			return fmt.Errorf("chunk decompressed to %d bytes, expected %d", len(chunkSlot.buf), bufSize)
+			return fmt.Errorf("chunk has %d bytes, expected %d", len(chunkSlot.buf), bufSize)
 		}
 	case CompressionLZ4:
 		if it.lz4Reader == nil {
@@ -281,14 +280,7 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 		} else {
 			it.lz4Reader.Reset(bytes.NewReader(parsedChunk.Records))
 		}
-		n, err := io.ReadFull(it.lz4Reader, chunkSlot.buf)
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("chunk decompressed to %d bytes, expected %d", n, bufSize)
-			}
-			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
-		}
-		if err := verifyChunkEOF(it.lz4Reader, bufSize); err != nil {
+		if err := readExactly(it.lz4Reader, chunkSlot.buf); err != nil {
 			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
 		}
 	default:

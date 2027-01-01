@@ -130,7 +130,6 @@ type Lexer struct {
 	// record's length. Whatever chunkRecord has left once the chunk's records end is skipped.
 	chunkRecord              io.LimitedReader
 	chunkRecordLen           uint64
-	chunkSizeChecker         chunkSizeChecker
 	buf                      []byte
 	uncompressedChunk        []byte
 	validateChunkCRCs        bool
@@ -406,64 +405,29 @@ func (l *Lexer) setLZ4Decoder(r io.Reader) {
 	l.reader = l.decoders.lz4
 }
 
-// verifyChunkEOF confirms that a chunk decompressor has no bytes left beyond its declared
-// uncompressed size and drains any trailing frame checksum (such as LZ4 content checksums).
-func verifyChunkEOF(r io.Reader, expected uint64) error {
+// readExactly fills buf from r, and returns an error if r holds fewer or more bytes than that. The
+// error is never io.EOF, which callers would take for the end of the file.
+func readExactly(r io.Reader, buf []byte) error {
+	n, err := io.ReadFull(r, buf)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("chunk has %d bytes, expected %d: %w", n, len(buf), err)
+	}
+	if err != nil {
+		return err
+	}
+	// Reading to the end also consumes the checksum that can follow the data in an LZ4 frame.
 	var extra [1]byte
-	n, err := io.ReadFull(r, extra[:])
+	n, err = io.ReadFull(r, extra[:])
 	if n > 0 {
-		return fmt.Errorf("chunk decompressed size exceeds declared uncompressed size %d", expected)
+		return fmt.Errorf("chunk has more than the expected %d bytes", len(buf))
 	}
 	if errors.Is(err, io.EOF) {
 		return nil
 	}
 	return err
-}
-
-// chunkSizeChecker wraps a chunk decompressor during streaming reads so that any mismatch between
-// the actual decompressed byte count and the chunk's declared uncompressed size is rejected
-// without buffering the full chunk in memory.
-type chunkSizeChecker struct {
-	r        io.Reader
-	expected uint64
-	read     uint64
-	eof      bool
-}
-
-func (c *chunkSizeChecker) reset(r io.Reader, expected uint64) {
-	c.r = r
-	c.expected = expected
-	c.read = 0
-	c.eof = false
-}
-
-func (c *chunkSizeChecker) Read(p []byte) (int, error) {
-	if c.eof {
-		if c.read != c.expected {
-			return 0, fmt.Errorf("chunk decompressed to %d bytes, expected %d", c.read, c.expected)
-		}
-		return 0, io.EOF
-	}
-	if c.read == c.expected {
-		if err := verifyChunkEOF(c.r, c.expected); err != nil {
-			return 0, err
-		}
-		c.eof = true
-		return 0, io.EOF
-	}
-	remaining := c.expected - c.read
-	if uint64(len(p)) > remaining {
-		p = p[:remaining]
-	}
-	n, err := c.r.Read(p)
-	c.read += uint64(n)
-	if errors.Is(err, io.EOF) {
-		c.eof = true
-		if c.read != c.expected {
-			return n, fmt.Errorf("chunk decompressed to %d bytes, expected %d", c.read, c.expected)
-		}
-	}
-	return n, err
 }
 
 // chunkFixedFieldsLen is the length of the fixed-size fields that start a chunk record: message
@@ -587,10 +551,6 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 		}
 		l.reader = decoder
 	case compression == CompressionNone:
-		if uncompressedSize != recordsLength {
-			return fmt.Errorf("uncompressed chunk declares uncompressed size %d but carries %d bytes",
-				uncompressedSize, recordsLength)
-		}
 		l.reader = lr
 	case compression == CompressionZSTD:
 		err = l.setZSTDDecoder(lr)
@@ -620,17 +580,7 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 			}
 		}
 
-		n, err := io.ReadFull(l.reader, l.uncompressedChunk[:uncompressedSize])
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("chunk decompressed to %d bytes, expected %d", n, uncompressedSize)
-			}
-			return fmt.Errorf("failed to decompress chunk: %w", err)
-		}
-
-		// Verify the decompressor has no bytes left past the declared uncompressed size
-		// and drain any trailing frame checksum (e.g. LZ4 content checksum).
-		if err := verifyChunkEOF(l.reader, uncompressedSize); err != nil {
+		if err := readExactly(l.reader, l.uncompressedChunk[:uncompressedSize]); err != nil {
 			return fmt.Errorf("failed to decompress chunk: %w", err)
 		}
 
@@ -639,9 +589,6 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 			return &errInvalidChunkCrc{expected: uncompressedCRC, actual: crc}
 		}
 		l.setNoneDecoder(l.uncompressedChunk[:uncompressedSize])
-	} else if compression != CompressionNone || l.decompressors[compression] != nil {
-		l.chunkSizeChecker.reset(l.reader, uncompressedSize)
-		l.reader = &l.chunkSizeChecker
 	}
 	return nil
 }
