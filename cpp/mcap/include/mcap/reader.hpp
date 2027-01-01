@@ -1,10 +1,12 @@
 #pragma once
 
-#include "intervaltree.hpp"
 #include "read_job_queue.hpp"
 #include "types.hpp"
 #include "visibility.hpp"
 #include <cstdio>
+#if !defined _WIN32 && !defined __CYGWIN__
+#  include <sys/types.h>  // off_t
+#endif
 #include <fstream>
 #include <map>
 #include <memory>
@@ -66,6 +68,24 @@ struct MCAP_PUBLIC IReadable {
    *   method should return 0.
    */
   virtual uint64_t read(std::byte** output, uint64_t offset, uint64_t size) = 0;
+  virtual uint64_t readInto(std::byte* dst, uint64_t offset, uint64_t size) {
+    std::byte* src = nullptr;
+    auto n = read(&src, offset, size);
+    if (n) std::copy_n(src, n, dst);
+    return n;
+  }
+
+  /**
+   * @brief Returns true if read() is safe to call concurrently from multiple
+   * threads (i.e. it has no shared mutable cursor/buffer). The default is false,
+   * which is correct for any source returning a pointer into one shared buffer
+   * (FileReader, FileStreamReader). Sources that read by absolute offset
+   * (ConcurrentFileReader) or back an immutable buffer override this to return true. The
+   * parallel reader requires a source for which this is true.
+   */
+  virtual bool supportsConcurrentRead() const {
+    return false;
+  }
 };
 
 /**
@@ -80,14 +100,18 @@ public:
   uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override;
 
 private:
-  // Numeric type returned by the tell/seek operations. Necessary because long on Windows is 32
-  // bits so the standard C library interfaces don't work for files larger than 2GiB.
+  // 64-bit offsets on 32-bit POSIX targets such as wasm32, also in
+  // FileReader's ftello/fseeko calls in reader.inl.
+  // Numeric type returned by the tell/seek operations. Not `long`: it is 32 bits on Windows and on
+  // 32-bit targets such as WebAssembly, where std::ftell/std::fseek cannot address past 2 GiB.
+  // POSIX uses the off_t of ftello/fseeko instead.
 #if defined _WIN32 || defined __CYGWIN__
   typedef __int64 offset_type;
 #else
-  typedef long offset_type;
+  typedef off_t offset_type;
 #endif
 
+  // On 32-bit POSIX, build with _FILE_OFFSET_BITS=64 for files larger than 2 GiB.
   static_assert((offset_type)(uint64_t)std::numeric_limits<offset_type>::max() ==
                   std::numeric_limits<offset_type>::max(),
                 "offset_type should fit in uint64_t");
@@ -222,6 +246,10 @@ public:
    */
   Status decompressAll(const std::byte* data, uint64_t size, uint64_t uncompressedSize,
                        ByteArray* output);
+  // Same, into `output`, which must hold `uncompressedSize` bytes; on error its contents are
+  // unspecified.
+  Status decompressAll(const std::byte* data, uint64_t size, uint64_t uncompressedSize,
+                       std::byte* output, bool verifyChunkCrc = false);
   LZ4Reader();
   LZ4Reader(const LZ4Reader&) = delete;
   LZ4Reader& operator=(const LZ4Reader&) = delete;
@@ -331,6 +359,8 @@ public:
    * if readOrder == ReverseLogTimeOrder, messages will be returned in descending log time order.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
+  // Disable for recovery scans that must ignore suspect index metadata.
+  bool skipUnselectedChunks = true;
 
   // Constructors and special members are declared inside this suppression region: their
   // implicit initialization of the deprecated members counts as a use.
@@ -431,9 +461,8 @@ public:
    * If the reader has not been opened, the returned view is empty and its
    * `status()` reports `NotOpen`. Problems encountered while iterating are
    * also recorded on the view, so `status()` can be checked after iteration
-   * to find out whether the read completed without problems. A record that
-   * cannot be read stops the iteration, in either read order; messages after
-   * it are not returned.
+   * to find out whether the read completed without problems. Iteration can resume after a damaged
+   * chunk if the next record boundary is known.
    */
   LinearMessageView readMessages();
   /**
@@ -443,8 +472,8 @@ public:
    * `status()` reports `NotOpen`. Problems encountered while iterating are
    * delivered to `onProblem` and also recorded on the view, so `status()` can
    * be checked after iteration to find out whether the read completed without
-   * problems. A record that cannot be read stops the iteration, in either read
-   * order; messages after it are not returned.
+   * problems. Iteration can resume after a damaged chunk
+   * if the next record boundary is known.
    *
    * @param onProblem A callback that will be called when a parsing error
    *   occurs. Problems can either be recoverable, indicating some data could
@@ -518,8 +547,8 @@ public:
    * same status. Problems encountered while iterating are delivered to
    * `onProblem` and also recorded on the view, so `status()` can be checked
    * after iteration to find out whether the read completed without problems.
-   * A record that cannot be read stops the iteration, in either read order;
-   * messages after it are not returned.
+   * Iteration can resume after a damaged chunk
+   * if the next record boundary is known.
    *
    * @param onProblem A callback that will be called when a parsing error
    *   occurs. Problems can either be recoverable, indicating some data could
@@ -601,6 +630,12 @@ public:
    */
   const std::vector<ChunkIndex>& chunkIndexes() const;
 
+  // A scan can encounter both chunks and standalone messages. Planning from
+  // chunk indexes alone would silently drop the latter.
+  bool canReadInLogTimeOrder() const {
+    return !chunkIndexes_.empty() && !hasUnchunkedMessages_;
+  }
+
   /**
    * @brief Returns all of the parsed MetadataIndex records. Call `readSummary()`
    * first to fully populate this data structure.
@@ -632,6 +667,11 @@ public:
   static Status ParseSchema(const Record& record, Schema* schema);
   static Status ParseChannel(const Record& record, Channel* channel);
   static Status ParseMessage(const Record& record, Message* message);
+  // ParseChunk rejects a chunk declaring a larger
+  // uncompressed size than this. Every lz4/zstd reader sizes its output buffer from that field
+  // before decompressing, so without the bound a crafted chunk makes any reader attempt an
+  // arbitrary allocation.
+  static constexpr uint64_t MaxChunkUncompressedSize = uint64_t{2} << 30;
   static Status ParseChunk(const Record& record, Chunk* chunk);
   static Status ParseMessageIndex(const Record& record, MessageIndex* messageIndex);
   static Status ParseChunkIndex(const Record& record, ChunkIndex* chunkIndex);
@@ -649,7 +689,6 @@ public:
   static std::optional<Compression> ParseCompression(const std::string_view compression);
 
 private:
-  using ChunkInterval = internal::Interval<ByteOffset, ChunkIndex>;
   friend LinearMessageView;
   friend IndexedMessageReader;
 
@@ -661,7 +700,6 @@ private:
   std::optional<Footer> footer_;
   std::optional<Statistics> statistics_;
   std::vector<ChunkIndex> chunkIndexes_;
-  internal::IntervalTree<ByteOffset, ChunkIndex> chunkRanges_;
   std::multimap<std::string, AttachmentIndex> attachmentIndexes_;
   std::multimap<std::string, MetadataIndex> metadataIndexes_;
   std::unordered_map<SchemaId, SchemaPtr> schemas_;
@@ -677,7 +715,7 @@ private:
   // section without a summary.
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
   Status readSummarySection_(IReadable& reader);
-  Status readSummaryFromScan_(IReadable& reader);
+  Status readSummaryFromScan_(IReadable& reader, const ProblemCallback& onProblem);
 };
 
 /**
@@ -784,6 +822,9 @@ struct MCAP_PUBLIC TypedRecordReader {
   std::function<void(const Record&, ByteOffset, std::optional<ByteOffset>)> onUnknownRecord;
   std::function<void(ByteOffset)> onChunkEnd;
 
+  // Sorted by physical offset, populated only for indexed file-order reads.
+  std::vector<std::pair<ByteOffset, ByteOffset>> skipRanges;
+
   TypedRecordReader(IReadable& dataSource, ByteOffset startOffset,
                     ByteOffset endOffset = EndOffset);
 
@@ -801,6 +842,8 @@ struct MCAP_PUBLIC TypedRecordReader {
 private:
   IReadable* dataSource_;
   RecordReader reader_;
+  size_t nextSkip_ = 0;
+  friend class McapReader;
   TypedChunkReader chunkReader_;
   Status status_;
   bool parsingChunk_;
@@ -821,7 +864,8 @@ private:
 struct MCAP_PUBLIC IndexedMessageReader {
 public:
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
-                       const std::function<void(const Message&, RecordOffset)> onMessage);
+                       const std::function<void(const Message&, RecordOffset)> onMessage,
+                       ProblemCallback onProblem = {});
 
   /**
    * @brief reads the next message out of the MCAP.
@@ -838,16 +882,24 @@ public:
    * @return Status
    */
   Status status() const;
+  // Recoverable chunk failures are reported through onProblem_ as they occur.
+  const Status& terminalStatus() const {
+    return status_;
+  }
 
 private:
   struct ChunkSlot {
     ByteArray decompressedChunk;
     ByteOffset chunkStartOffset;
-    int unreadMessages = 0;
+    std::vector<std::pair<Timestamp, ByteOffset>> entries;
+    size_t next = 0;
+    internal::ReadMessageJob take(size_t slot) {
+      const auto& [time, offset] = entries[next++];
+      return {time, RecordOffset{offset, chunkStartOffset}, slot};
+    }
   };
   size_t findFreeChunkSlot();
   void decompressChunk(const Chunk& chunk, ChunkSlot& slot);
-  bool scanChunkForMessages(size_t chunkReaderIndex, ByteOffset chunkStartOffset);
   Status status_;
   McapReader& mcapReader_;
   RecordReader recordReader_;
@@ -859,6 +911,9 @@ private:
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;
+  std::optional<size_t> finishedSlot_;
+  Status skippedChunk_;
+  ProblemCallback onProblem_;
 };
 
 /**

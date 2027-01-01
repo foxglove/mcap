@@ -259,6 +259,18 @@ TEST_CASE("internal::ByteBuffer", "[writer]") {
 }
 
 #if defined(__linux__)
+TEST_CASE("Finalizing a buffered chunk on a full device cannot throw from destruction",
+          "[writer]") {
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("");
+  opts.compression = mcap::Compression::None;
+  opts.chunkSize = 1024 * 1024;
+  requireOk(writer.open("/dev/full", opts));
+  mcap::Channel channel("topic", "raw", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 0, 0, mcap::ByteArray(65536));
+}
+
 TEST_CASE("FileWriter reports filesystem write errors", "[writer]") {
   mcap::FileWriter writer;
   requireOk(writer.open("/dev/full"));
@@ -456,6 +468,79 @@ TEST_CASE("McapWriter::write()", "[writer]") {
 }
 
 TEST_CASE("McapReader::readSummary()", "[reader]") {
+  SECTION("Read the summary in one request or fall back on a short read") {
+    struct CountingBuffer : Buffer {
+      uint64_t reads = 0;
+      bool shortRead = false;
+
+      uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+        ++reads;
+        if (shortRead && reads == 2) {
+          return Buffer::read(output, offset, size - 1);
+        }
+        return Buffer::read(output, offset, size);
+      }
+    } buffer;
+    const bool shortRead = GENERATE(false, true);
+    const bool noOffsets = GENERATE(false, true);
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions opts("");
+    opts.noSummaryOffsets = noOffsets;
+    opts.compression = mcap::Compression::None;
+    writer.open(buffer, opts);
+    mcap::Channel channel("topic", "raw", 0);
+    writer.addChannel(channel);
+    for (uint32_t i = 0; i < 10; ++i) {
+      WriteMsg(writer, channel.id, i, i, i, {std::byte{1}});
+      writer.closeLastChunk();
+    }
+    writer.close();
+
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    buffer.reads = 0;
+    buffer.shortRead = shortRead;
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    if (shortRead) {
+      REQUIRE(buffer.reads > 2);
+    } else {
+      REQUIRE(buffer.reads == 2);  // Footer and summary.
+    }
+    REQUIRE(reader.chunkIndexes().size() == 10);
+    REQUIRE(reader.channels().at(channel.id)->topic == "topic");
+    REQUIRE(reader.statistics()->messageCount == 10);
+
+    if (noOffsets && shortRead) {
+      // Replace the final two indexes with an earlier duplicate followed by two out-of-order
+      // indexes.
+      Buffer last;
+      mcap::McapWriter::write(last, reader.chunkIndexes().back());
+      Buffer replacement;
+      for (auto i : {2, 9, 8}) {
+        mcap::McapWriter::write(replacement, reader.chunkIndexes()[i]);
+      }
+      const auto end = buffer.buffer.end() - mcap::internal::FooterLength;
+      const auto pos = buffer.buffer.erase(end - 2 * last.size(), end);
+      buffer.buffer.insert(pos, replacement.buffer.begin(), replacement.buffer.end());
+      mcap::McapReader reordered;
+      requireOk(reordered.open(buffer));
+      requireOk(reordered.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+      REQUIRE(reordered.chunkIndexes().size() == 10);
+      for (size_t i = 0; i < 10; ++i) {
+        REQUIRE(reordered.chunkIndexes()[i].chunkStartOffset ==
+                reader.chunkIndexes()[i].chunkStartOffset);
+      }
+    }
+
+    if (noOffsets && !shortRead) {
+      // Remove the last byte of the final ChunkIndex, leaving Statistics and the Footer intact.
+      buffer.buffer.erase(buffer.buffer.end() - mcap::internal::FooterLength - 1);
+      mcap::McapReader truncated;
+      requireOk(truncated.open(buffer));
+      REQUIRE_FALSE(truncated.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    }
+  }
+
   SECTION("NoFallbackScan") {
     mcap::McapReader reader;
     Buffer buffer;
@@ -2072,7 +2157,7 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageStartTime = 100;
       chunk.messageEndTime = 200;
       chunk.chunkStartOffset = 1000;
-      chunk.messageIndexEndOffset = 2000;
+      chunk.chunkEndOffset = 2000;
       q.push(std::move(chunk));
     }
     {
@@ -2080,9 +2165,10 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageStartTime = 0;
       chunk.messageEndTime = 100;
       chunk.chunkStartOffset = 2000;
-      chunk.messageIndexEndOffset = 3000;
+      chunk.chunkEndOffset = 3000;
       q.push(std::move(chunk));
     }
+    q.finishPlanning();
 
     {
       auto result = q.pop();
@@ -2102,7 +2188,7 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageStartTime = 100;
       chunk.messageEndTime = 200;
       chunk.chunkStartOffset = 1000;
-      chunk.messageIndexEndOffset = 2000;
+      chunk.chunkEndOffset = 2000;
       q.push(std::move(chunk));
     }
     {
@@ -2110,9 +2196,10 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageStartTime = 0;
       chunk.messageEndTime = 100;
       chunk.chunkStartOffset = 2000;
-      chunk.messageIndexEndOffset = 3000;
+      chunk.chunkEndOffset = 3000;
       q.push(std::move(chunk));
     }
+    q.finishPlanning();
 
     {
       auto result = q.pop();

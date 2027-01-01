@@ -1,4 +1,5 @@
 #include "crc32.hpp"
+#include "local_utf8_path.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -51,16 +52,27 @@ FileWriter::~FileWriter() {
 
 Status FileWriter::open(std::string_view filename) {
   end();
-  file_ = std::fopen(filename.data(), "wb");
+  status_ = StatusCode::Success;
+#ifdef _WIN32
+  // fopen reads the UTF-8 name in the ANSI code page.
+  file_ = ::_wfopen(internal::pathFromUtf8(filename).c_str(), L"wb");
+#else
+  file_ = std::fopen(std::string(filename).c_str(), "wb");
+#endif
   if (!file_) {
     const auto msg = internal::StrCat("failed to open file \"", filename, "\" for writing");
-    return Status(StatusCode::OpenFailed, msg);
+    status_ = Status(StatusCode::OpenFailed, msg);
+    return status_;
   }
   return StatusCode::Success;
 }
 
 void FileWriter::handleWrite(const std::byte* data, uint64_t size) {
-  assert(file_);
+  if (!status_.ok()) return;
+  if (!file_) {
+    status_ = Status(StatusCode::NotOpen, "file is not open for writing");
+    return;
+  }
   errno = 0;
   // file_ is owned exclusively by FileWriter rather than a handle shared with
   // the caller, so fwrite()'s internal per-call lock protects nothing real here.
@@ -76,27 +88,40 @@ void FileWriter::handleWrite(const std::byte* data, uint64_t size) {
                                   : std::error_code(errno, std::generic_category());
     const auto message =
       internal::StrCat("failed to write ", size, " bytes (", written, " bytes written)");
+    size_ += written;
+    status_ = Status(StatusCode::WriteFailed, message);
     throw std::system_error(error, message);
   }
   size_ += size;
 }
 
 void FileWriter::flush() {
-  if (file_) {
-    std::fflush(file_);
+  if (file_ && std::fflush(file_) != 0 && status_.ok()) {
+    const int err = errno;
+    status_ = Status(StatusCode::WriteFailed,
+                     internal::StrCat("failed to flush output file: ", std::strerror(err)));
   }
 }
 
 void FileWriter::end() {
   if (file_) {
-    std::fclose(file_);
+    const int rc = std::fclose(file_);
     file_ = nullptr;
+    if (rc != 0 && status_.ok()) {
+      const int err = errno;
+      status_ = Status(StatusCode::WriteFailed,
+                       internal::StrCat("failed to close output file: ", std::strerror(err)));
+    }
   }
   size_ = 0;
 }
 
 uint64_t FileWriter::size() const {
   return size_;
+}
+
+Status FileWriter::status() const {
+  return status_;
 }
 
 // StreamWriter ////////////////////////////////////////////////////////////////
@@ -106,12 +131,22 @@ StreamWriter::StreamWriter(std::ostream& stream)
     , size_(0) {}
 
 void StreamWriter::handleWrite(const std::byte* data, uint64_t size) {
+  if (!status_.ok()) {
+    return;
+  }
   stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size));
+  if (!stream_) {
+    status_ = Status(StatusCode::WriteFailed, "failed to write to output stream");
+    return;
+  }
   size_ += size;
 }
 
 void StreamWriter::flush() {
   stream_.flush();
+  if (!stream_ && status_.ok()) {
+    status_ = Status(StatusCode::WriteFailed, "failed to flush output stream");
+  }
 }
 
 void StreamWriter::end() {
@@ -120,6 +155,10 @@ void StreamWriter::end() {
 
 uint64_t StreamWriter::size() const {
   return size_;
+}
+
+Status StreamWriter::status() const {
+  return status_;
 }
 
 // IChunkWriter ////////////////////////////////////////////////////////////////
@@ -395,12 +434,19 @@ const std::byte* ZStdWriter::compressedData() const {
 // McapWriter //////////////////////////////////////////////////////////////////
 
 McapWriter::~McapWriter() {
-  close();
+  // Explicit close() can report an I/O failure. Destruction must not throw
+  // if flushing the last buffered chunk is the first write to fail.
+  try {
+    close();
+  } catch (...) {
+    terminate();
+  }
 }
 
 void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
   // If the writer was opened, close it first
   close();
+  lastStatus_ = StatusCode::Success;
   options_ = options;
   opened_ = true;
   chunkSize_ = options.noChunking ? 0 : options.chunkSize;
@@ -432,6 +478,9 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
   output_ = &writer;
   writeMagic(writer);
   write(writer, Header{options.profile, options.library});
+  if (auto st = writer.status(); !st.ok()) {
+    lastStatus_ = st;
+  }
 }
 
 Status McapWriter::open(const std::string_view filename, const McapWriterOptions& options) {
@@ -440,11 +489,12 @@ Status McapWriter::open(const std::string_view filename, const McapWriterOptions
   fileOutput_ = std::make_unique<FileWriter>();
   const auto status = fileOutput_->open(filename);
   if (!status.ok()) {
+    lastStatus_ = status;
     fileOutput_.reset();
     return status;
   }
   open(*fileOutput_, options);
-  return StatusCode::Success;
+  return lastStatus_;
 }
 
 void McapWriter::open(std::ostream& stream, const McapWriterOptions& options) {
@@ -462,6 +512,9 @@ void McapWriter::closeLastChunk() {
   auto* chunkWriter = getChunkWriter();
   if (chunkWriter && !chunkWriter->empty()) {
     writeChunk(fileOutput, *chunkWriter);
+    if (auto st = fileOutput.status(); !st.ok() && lastStatus_.ok()) {
+      lastStatus_ = st;
+    }
   }
 }
 
@@ -571,6 +624,9 @@ void McapWriter::close() {
 
   // Flush output
   fileOutput.end();
+  if (auto st = fileOutput.status(); !st.ok() && lastStatus_.ok()) {
+    lastStatus_ = st;
+  }
 
   terminate();
 }
@@ -706,6 +762,13 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
     }
   }
 
+  if (auto st = output_->status(); !st.ok()) {
+    if (lastStatus_.ok()) {
+      lastStatus_ = st;
+    }
+    return st;
+  }
+
   return StatusCode::Success;
 }
 
@@ -766,6 +829,13 @@ Status McapWriter::writeAttachment(const AttachmentHeader& header, const ByteSpa
     }
   }
 
+  if (auto st = fileOutput.status(); !st.ok()) {
+    if (lastStatus_.ok()) {
+      lastStatus_ = st;
+    }
+    return st;
+  }
+
   return StatusCode::Success;
 }
 
@@ -807,7 +877,21 @@ Status McapWriter::write(const Metadata& metadata) {
     }
   }
 
+  if (auto st = fileOutput.status(); !st.ok()) {
+    if (lastStatus_.ok()) {
+      lastStatus_ = st;
+    }
+    return st;
+  }
+
   return StatusCode::Success;
+}
+
+Status McapWriter::status() const {
+  if (output_ && lastStatus_.ok()) {
+    return output_->status();
+  }
+  return lastStatus_;
 }
 
 const Statistics& McapWriter::statistics() const {

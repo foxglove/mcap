@@ -6,10 +6,6 @@
 
 namespace mcap::internal {
 
-// Helper for writing compile-time exhaustive variant visitors.
-template <class>
-inline constexpr bool always_false_v = false;
-
 /**
  * @brief A job to read a specific message at offset `offset` from the decompressed chunk
  * stored in `chunkReaderIndex`. A timestamp is provided to order this job relative to other jobs.
@@ -21,14 +17,13 @@ struct ReadMessageJob {
 };
 
 /**
- * @brief A job to decompress the chunk at `chunkStartOffset` and scan it for messages.
- * `messageIndexEndOffset` orders the job in reverse reads.
+ * @brief Decompress and scan one chunk, excluding any following message indexes.
  */
 struct DecompressChunkJob {
   Timestamp messageStartTime;
   Timestamp messageEndTime;
   ByteOffset chunkStartOffset;
-  ByteOffset messageIndexEndOffset;
+  ByteOffset chunkEndOffset;
 };
 
 /**
@@ -42,104 +37,60 @@ using ReadJob = std::variant<ReadMessageJob, DecompressChunkJob>;
 struct ReadJobQueue {
 private:
   bool reverse_ = false;
-  std::vector<ReadJob> heap_;
+  // Pending chunks form a sorted stream. Only the next message of each
+  // open chunk competes in the heap.
+  std::vector<DecompressChunkJob> chunks_;
+  std::vector<ReadMessageJob> heap_;
 
-  /**
-   * @brief return the timestamp key that should be used to compare jobs.
-   */
-  static Timestamp TimeComparisonKey(const ReadJob& job, bool reverse) {
-    Timestamp result = 0;
-    std::visit(
-      [&](auto&& arg) {
-        using T = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<T, ReadMessageJob>) {
-          result = arg.timestamp;
-        } else if constexpr (std::is_same_v<T, DecompressChunkJob>) {
-          if (reverse) {
-            result = arg.messageEndTime;
-          } else {
-            result = arg.messageStartTime;
-          }
-        } else {
-          static_assert(always_false_v<T>, "non-exhaustive visitor!");
-        }
-      },
-      job);
-    return result;
-  }
-  static RecordOffset PositionComparisonKey(const ReadJob& job, bool reverse) {
-    RecordOffset result;
-    std::visit(
-      [&](auto&& arg) {
-        using T = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<T, ReadMessageJob>) {
-          result = arg.offset;
-        } else if constexpr (std::is_same_v<T, DecompressChunkJob>) {
-          if (reverse) {
-            result.offset = arg.messageIndexEndOffset;
-          } else {
-            result.offset = arg.chunkStartOffset;
-          }
-        } else {
-          static_assert(always_false_v<T>, "non-exhaustive visitor!");
-        }
-      },
-      job);
-    return result;
-  }
-
-  static bool CompareForward(const ReadJob& a, const ReadJob& b) {
-    auto aTimestamp = TimeComparisonKey(a, false);
-    auto bTimestamp = TimeComparisonKey(b, false);
-    if (aTimestamp == bTimestamp) {
-      return PositionComparisonKey(a, false) > PositionComparisonKey(b, false);
+  struct Later {
+    bool reverse;
+    bool operator()(const ReadMessageJob& a, const ReadMessageJob& b) const {
+      if (a.timestamp != b.timestamp)
+        return reverse ? a.timestamp < b.timestamp : a.timestamp > b.timestamp;
+      return reverse ? a.offset < b.offset : a.offset > b.offset;
     }
-    return aTimestamp > bTimestamp;
-  }
-
-  static bool CompareReverse(const ReadJob& a, const ReadJob& b) {
-    auto aTimestamp = TimeComparisonKey(a, true);
-    auto bTimestamp = TimeComparisonKey(b, true);
-    if (aTimestamp == bTimestamp) {
-      return PositionComparisonKey(a, true) < PositionComparisonKey(b, true);
-    }
-    return aTimestamp < bTimestamp;
-  }
+  };
 
 public:
   explicit ReadJobQueue(bool reverse)
       : reverse_(reverse) {}
-  void push(DecompressChunkJob&& decompressChunkJob) {
-    heap_.emplace_back(std::move(decompressChunkJob));
-    if (!reverse_) {
-      std::push_heap(heap_.begin(), heap_.end(), CompareForward);
-    } else {
-      std::push_heap(heap_.begin(), heap_.end(), CompareReverse);
-    }
+
+  void push(DecompressChunkJob job) {
+    chunks_.push_back(job);
   }
 
-  void push(ReadMessageJob&& readMessageJob) {
-    heap_.emplace_back(std::move(readMessageJob));
-    if (!reverse_) {
-      std::push_heap(heap_.begin(), heap_.end(), CompareForward);
-    } else {
-      std::push_heap(heap_.begin(), heap_.end(), CompareReverse);
-    }
+  void finishPlanning() {
+    // Pop the earliest start (latest end for reverse reads) from the back.
+    std::sort(chunks_.begin(), chunks_.end(), [this](const auto& a, const auto& b) {
+      return reverse_ ? a.messageEndTime < b.messageEndTime
+                      : a.messageStartTime > b.messageStartTime;
+    });
+  }
+
+  void push(ReadMessageJob job) {
+    heap_.push_back(job);
+    std::push_heap(heap_.begin(), heap_.end(), Later{reverse_});
   }
 
   ReadJob pop() {
-    if (!reverse_) {
-      std::pop_heap(heap_.begin(), heap_.end(), CompareForward);
-    } else {
-      std::pop_heap(heap_.begin(), heap_.end(), CompareReverse);
+    if (!chunks_.empty()) {
+      const auto& chunk = chunks_.back();
+      // Admit ties before emitting, so physical record offsets decide them.
+      if (heap_.empty() || (reverse_ ? chunk.messageEndTime >= heap_.front().timestamp
+                                     : chunk.messageStartTime <= heap_.front().timestamp)) {
+        auto job = chunk;
+        chunks_.pop_back();
+        return job;
+      }
     }
-    auto popped = heap_.back();
+    std::pop_heap(heap_.begin(), heap_.end(), Later{reverse_});
+    auto job = heap_.back();
     heap_.pop_back();
-    return popped;
+    return job;
   }
 
   size_t len() const {
-    return heap_.size();
+    return chunks_.size() + heap_.size();
   }
 };
 
