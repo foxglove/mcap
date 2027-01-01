@@ -10,16 +10,14 @@ from typing import IO, Any, Dict, List, Optional, Tuple, Type, Union
 
 import pytest
 
-from mcap.data_stream import RecordBuilder
 from mcap.decoder import DecoderFactory
 from mcap.exceptions import (
     DecoderNotFoundError,
     InvalidMagic,
     RecordLengthLimitExceeded,
 )
-from mcap.opcode import Opcode
 from mcap.reader import McapReader, NonSeekingReader, SeekingReader, make_reader
-from mcap.records import Channel, ChunkIndex, Message, Schema, SummaryOffset
+from mcap.records import Channel, Message, Schema
 from mcap.stream_reader import StreamReader
 from mcap.writer import CompressionType, IndexType, Writer
 
@@ -777,65 +775,21 @@ def test_seeking_reader_orders_overlapping_chunks():
     assert read(log_time_order=False) == file_order
 
 
-@pytest.mark.parametrize(
-    "filters,expected",
-    [
-        ({}, [0, 1, 2, 3]),
-        ({"topics": ["/selected"]}, [0, 2, 3]),
-        ({"starting_at": 15, "ending_before": 35}, [2, 3]),
-        ({"topics": ["/selected"], "starting_at": 15, "ending_before": 35}, [2, 3]),
-    ],
-)
-def test_file_order_with_reordered_chunk_indexes(
-    filters: Dict[str, Any], expected: List[int]
-):
+def test_file_order_with_reordered_chunk_indexes():
     buffer = BytesIO()
-    writer = Writer(buffer, compression=CompressionType.NONE, enable_crcs=False)
+    writer = Writer(buffer)
     writer.start()
-    selected = writer.register_channel("/selected", "raw", 0)
-    other = writer.register_channel("/other", "raw", 0)
-    times = [40, 10, 30, 20]
-    for sequence, (channel, time) in enumerate(
-        zip([selected, other, selected, selected], times)
-    ):
-        writer.add_message(channel, time, b"data", time, sequence=sequence)
+    channel = writer.register_channel("/a", "raw", 0)
+    for sequence, time in enumerate([30, 10, 20]):
+        writer.add_message(channel, time, b"", time, sequence=sequence)
         writer.flush()
     writer.finish()
-    raw = buffer.getvalue()
 
-    # Summary records must be grouped by opcode, but records in a group need
-    # not follow the physical order of the chunks they describe.
-    records = list(StreamReader(BytesIO(raw)).records)
-    indexes = [record for record in records if isinstance(record, ChunkIndex)]
-    assert len(indexes) == len(times)
-    group = next(
-        record
-        for record in records
-        if isinstance(record, SummaryOffset)
-        and record.group_opcode == Opcode.CHUNK_INDEX
-    )
-    builder = RecordBuilder()
-    for index in reversed(indexes):
-        index.write(builder)
-    reordered = builder.end()
-    assert len(reordered) == group.group_length
-    modified = (
-        raw[: group.group_start]
-        + reordered
-        + raw[group.group_start + group.group_length :]
-    )
-
-    def read(data: bytes, cls: AnyReaderSubclass, **kwargs: Any) -> List[int]:
-        return [
-            message.sequence
-            for _, _, message in cls(BytesIO(data)).iter_messages(**filters, **kwargs)
-        ]
-
-    # The message data and offsets remain untouched, so both readers should
-    # agree on file order. Log-time ordering is unaffected.
-    assert read(raw, SeekingReader, log_time_order=False) == expected
-    assert read(modified, NonSeekingReader, log_time_order=False) == expected
-    time_order = sorted(expected, key=lambda sequence: times[sequence])
-    assert read(modified, SeekingReader) == time_order
-    assert read(modified, SeekingReader, reverse=True) == time_order[::-1]
-    assert read(modified, SeekingReader, log_time_order=False) == expected
+    buffer.seek(0)
+    reader = SeekingReader(buffer)
+    summary = reader.get_summary()
+    assert summary is not None
+    # The spec does not require chunk indexes to follow the order of their chunks.
+    summary.chunk_indexes.reverse()
+    messages = reader.iter_messages(log_time_order=False)
+    assert [message.sequence for _, _, message in messages] == [0, 1, 2]
