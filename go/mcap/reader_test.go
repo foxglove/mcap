@@ -787,6 +787,68 @@ func TestReadingMetadataAfterSequentialRead(t *testing.T) {
 	assert.Equal(t, expectedMetadata, metadata)
 }
 
+func TestCorruptRecordLengths(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: CompressionZSTD})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteMetadata(&Metadata{Name: "foo"}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	metadataOffset := writer.MetadataIndexes[0].Offset
+	chunkIndex := writer.ChunkIndexes[0]
+
+	t.Run("metadata", func(t *testing.T) {
+		data := bytes.Clone(buf.Bytes())
+		binary.LittleEndian.PutUint64(data[metadataOffset+1:], math.MaxUint64)
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		_, err = reader.GetMetadata(metadataOffset)
+		require.ErrorIs(t, err, ErrLengthOutOfRange)
+	})
+	t.Run("chunk uncompressed size", func(t *testing.T) {
+		data := bytes.Clone(buf.Bytes())
+		// The size follows the record header and two timestamps.
+		binary.LittleEndian.PutUint64(data[chunkIndex.ChunkStartOffset+9+16:], math.MaxUint64)
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		it, err := reader.Messages()
+		require.NoError(t, err)
+		_, _, _, err = it.NextInto(nil)
+		require.ErrorIs(t, err, ErrLengthOutOfRange)
+	})
+	t.Run("chunk uncompressed size with CRC validation", func(t *testing.T) {
+		data := bytes.Clone(buf.Bytes())
+		// Doubling this size overflows to 0.
+		binary.LittleEndian.PutUint64(data[chunkIndex.ChunkStartOffset+9+16:], 1<<63)
+		lexer, err := NewLexer(bytes.NewReader(data), &LexerOptions{ValidateChunkCRCs: true})
+		require.NoError(t, err)
+		defer lexer.Close()
+		for err == nil {
+			_, _, err = lexer.Next(nil)
+		}
+		require.ErrorIs(t, err, ErrLengthOutOfRange)
+	})
+	// A length below 9 cannot hold the chunk's opcode and record length.
+	for _, length := range []uint64{8, uint64(buf.Len()), math.MaxUint64} {
+		t.Run(fmt.Sprintf("chunk index length %d", length), func(t *testing.T) {
+			data := bytes.Clone(buf.Bytes())
+			lengths := binary.LittleEndian.AppendUint64(nil, chunkIndex.ChunkStartOffset)
+			lengths = binary.LittleEndian.AppendUint64(lengths, chunkIndex.ChunkLength)
+			pos := bytes.LastIndex(data, lengths)
+			require.NotEqual(t, -1, pos)
+			binary.LittleEndian.PutUint64(data[pos+8:], length)
+			reader, err := NewReader(bytes.NewReader(data))
+			require.NoError(t, err)
+			it, err := reader.Messages()
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
+			require.ErrorContains(t, err, "outside the supported range")
+		})
+	}
+}
+
 func TestGetAttachmentReader(t *testing.T) {
 	buf := &bytes.Buffer{}
 	writer, err := NewWriter(buf, &WriterOptions{
