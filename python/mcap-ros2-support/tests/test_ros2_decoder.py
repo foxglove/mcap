@@ -86,6 +86,7 @@ def test_ros2_decoder_recursive_type():
 @pytest.mark.parametrize(
     "name",
     [
+        "msg/Count",
         "srv/Count_Event",
         "action/Count_FeedbackMessage",
         "action/Count_SendGoal_Request",
@@ -97,13 +98,14 @@ def test_ros2_decoder_recursive_type():
     ],
 )
 def test_ros2_decoder_generated_type_names(name):
-    # rosidl generates these message types from .srv and .action files. They are
-    # the types of service event and action topics, and of fields in those types.
-    field_type = f"test_msgs/{name.split('/')[-1]}"
+    # rosidl generates the srv and action types here. They are the types of service
+    # event and action topics, and of fields in those types. foxglove_bridge writes
+    # field types with the msg, srv or action part included.
+    field_type = f"test_msgs/{name}"
     separator = "=" * 80
     schema = Schema(
         id=1,
-        name=f"test_msgs/{name}",
+        name=field_type,
         encoding="ros2msg",
         data=f"int32 value\n{field_type}[<=1] nested\n{separator}\n"
         f"MSG: {field_type}\nint32 value\n{field_type}[<=1] nested".encode(),

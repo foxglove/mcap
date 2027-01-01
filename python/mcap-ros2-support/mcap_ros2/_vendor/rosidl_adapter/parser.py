@@ -1,7 +1,8 @@
 # Slightly modified version of parser.py from
 # [rosidl_adapter](https://github.com/ros2/rosidl/tree/humble/rosidl_adapter)
 # to add type annotations to some of the exposed classes and functions, and to
-# accept the names of the messages that rosidl generates for services and actions.
+# accept the names of the messages that rosidl generates for services and actions
+# and field types that include the interface kind (pkg/msg/Type).
 #
 # The original file license follows:
 #
@@ -202,6 +203,9 @@ class BaseType:
         else:
             # split non-primitive type information
             parts = type_string.split(PACKAGE_NAME_MESSAGE_TYPE_SEPARATOR)
+            # foxglove_bridge writes some fields as pkg/msg/Type instead of pkg/Type
+            if len(parts) == 3 and parts[1] in ('msg', 'srv', 'action'):
+                del parts[1]
             if not (len(parts) == 2 or
                     (len(parts) == 1 and context_package_name is not None)):
                 raise InvalidResourceName(type_string)
