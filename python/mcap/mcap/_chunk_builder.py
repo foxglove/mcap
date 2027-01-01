@@ -81,7 +81,7 @@ class ChunkBuilder:
             log_time,
             publish_time,
         )
-        # Not +=, which numpy overrides with elementwise addition.
+        # Not +=, which numpy overrides with its own addition.
         buffer.extend(data)
         return len(buffer)
 
