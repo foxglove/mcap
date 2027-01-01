@@ -773,3 +773,23 @@ def test_seeking_reader_orders_overlapping_chunks():
     assert read(reverse=True) == forward[::-1]
     file_order = [b"0:1", b"0:5", b"1:3", b"1:7", b"2:5", b"2:2"]
     assert read(log_time_order=False) == file_order
+
+
+def test_file_order_with_reordered_chunk_indexes():
+    buffer = BytesIO()
+    writer = Writer(buffer)
+    writer.start()
+    channel = writer.register_channel("/a", "raw", 0)
+    for sequence, time in enumerate([30, 10, 20]):
+        writer.add_message(channel, time, b"", time, sequence=sequence)
+        writer.flush()
+    writer.finish()
+
+    buffer.seek(0)
+    reader = SeekingReader(buffer)
+    summary = reader.get_summary()
+    assert summary is not None
+    # The spec does not require chunk indexes to follow the order of their chunks.
+    summary.chunk_indexes.reverse()
+    messages = reader.iter_messages(log_time_order=False)
+    assert [message.sequence for _, _, message in messages] == [0, 1, 2]
