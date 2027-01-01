@@ -115,7 +115,8 @@ class RecordBuilder:
         return buf
 
     def write(self, data: Union[bytes, bytearray, memoryview]):
-        self.buffer += data
+        # Not +=, which numpy overrides with elementwise addition.
+        self.buffer.extend(data)
 
     def write_prefixed_string(self, value: str):
         bytes = value.encode()

@@ -9,6 +9,7 @@ from tempfile import TemporaryFile
 from typing import List, cast
 
 import lz4.frame
+import numpy as np
 import pytest
 
 from mcap.opcode import Opcode
@@ -218,6 +219,26 @@ def test_out_of_order_messages():
     chunk_index = next(r for r in records if isinstance(r, ChunkIndex))
     assert chunk_index.message_start_time == 0
     assert chunk_index.message_end_time == 100
+
+
+def test_write_numpy_buffer():
+    # One element, because numpy adds it to every byte of the record written so far.
+    payload = np.array([7], dtype=np.uint8)
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    schema_id = writer.register_schema("s", "raw", cast(bytes, payload))
+    channel_id = writer.register_channel("/t", "raw", schema_id)
+    writer.add_message(channel_id, 1, cast(bytes, payload), 1)
+    writer.add_attachment(1, 1, "a", "raw", cast(bytes, payload))
+    writer.finish()
+
+    output.seek(0)
+    reader = make_reader(output)
+    [(schema, _, message)] = reader.iter_messages()
+    [attachment] = reader.iter_attachments()
+    assert schema is not None
+    assert [schema.data, message.data, attachment.data] == [b"\x07"] * 3
 
 
 @pytest.mark.parametrize("use_chunking", [True, False])
