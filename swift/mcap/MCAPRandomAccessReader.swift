@@ -260,6 +260,10 @@ public class MCAPRandomAccessReader {
       let headerLength = try magicAndHeader.withUnsafeBytes {
         try $0.read(littleEndian: UInt64.self, from: &offset)
       }
+      // The length comes from the file. Adding it to the offset unchecked would trap on overflow.
+      guard headerLength <= readableSize, UInt64(offset) <= readableSize - headerLength else {
+        throw MCAPReadError.readBeyondBounds(offset: UInt64(offset), length: headerLength)
+      }
       magicAndHeaderLength = UInt64(offset) + headerLength
       let headerData = try readable.checkedRead(offset: UInt64(offset), length: headerLength)
       header = try Header.deserializingFields(from: headerData)
@@ -292,6 +296,10 @@ public class MCAPRandomAccessReader {
 
     if footer.summaryStart == 0 {
       throw MCAPReadError.missingSummary
+    }
+    // The summary ends where the footer starts. A summary start past that would trap in the subtraction below.
+    guard footer.summaryStart <= footerOffset else {
+      throw MCAPReadError.readBeyondBounds(offset: footer.summaryStart, length: 0)
     }
 
     // Read summary
