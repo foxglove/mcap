@@ -49,6 +49,80 @@ struct MCAPRandomAccessReaderTests {
   }
 
   @Test
+  func readsChunksWithoutMessageIndexes() async throws {
+    let buffer = Buffer()
+    // The small chunk size splits the messages across several chunks.
+    let writer = MCAPWriter(buffer, MCAPWriter.Options(useMessageIndex: false, chunkSize: 100))
+    await writer.start(library: "lib", profile: "prof")
+
+    let chan1 = await writer.addChannel(schemaID: 0, topic: "topic1", messageEncoding: "enc", metadata: [:])
+    let chan2 = await writer.addChannel(schemaID: 0, topic: "topic2", messageEncoding: "enc", metadata: [:])
+
+    let message1 = Message(channelID: chan1, sequence: 0, logTime: 1, publishTime: 1, data: Data([3, 4, 5]))
+    let message2 = Message(channelID: chan2, sequence: 0, logTime: 2, publishTime: 2, data: Data([3, 4, 5]))
+    let message3 = Message(channelID: chan1, sequence: 0, logTime: 3, publishTime: 3, data: Data([3, 4, 5]))
+    let message4 = Message(channelID: chan2, sequence: 0, logTime: 4, publishTime: 4, data: Data([3, 4, 5]))
+    let message5 = Message(channelID: chan1, sequence: 0, logTime: 5, publishTime: 5, data: Data([3, 4, 5]))
+
+    // Written out of log time order, both within a chunk and across chunks.
+    for message in [message3, message5, message2, message4, message1] {
+      await writer.addMessage(message)
+    }
+
+    await writer.end()
+
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(reader.chunkIndexes.count > 1)
+    #expect(reader.chunkIndexes.map(\.messageIndexOffsets.count).allSatisfy { $0 == 0 })
+
+    #expect(try reader.messageIterator().readAll() == [message1, message2, message3, message4, message5])
+    #expect(try reader.messageIterator(topics: ["topic1"]).readAll() == [message1, message3, message5])
+    #expect(try reader.messageIterator(topics: ["topic2"]).readAll() == [message2, message4])
+    #expect(try reader.messageIterator(topics: ["topic3"]).readAll() == [])
+    #expect(try reader.messageIterator(startTime: 3).readAll() == [message3, message4, message5])
+    #expect(try reader.messageIterator(topics: ["topic2"], startTime: 3).readAll() == [message4])
+    #expect(try reader.messageIterator(startTime: 6).readAll() == [])
+  }
+
+  @Test
+  func rejectsRecordLengthBeyondChunkWithoutMessageIndexes() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer, MCAPWriter.Options(useMessageIndex: false))
+    await writer.start(library: "lib", profile: "prof")
+    let chan = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    await writer.addMessage(Message(channelID: chan, sequence: 0, logTime: 1, publishTime: 1, data: Data([3, 4, 5])))
+    await writer.end()
+
+    let chunkIndex = try #require(try MCAPRandomAccessReader(buffer).chunkIndexes.first)
+    let chunkStart = Int(chunkIndex.chunkStartOffset)
+    let chunkEnd = chunkStart + Int(chunkIndex.chunkLength)
+
+    // Zero the chunk CRC, which follows the opcode, record length, start time, end time, and uncompressed size,
+    // so that the reader does not validate the modified records.
+    let crcOffset = chunkStart + 1 + 8 + 8 + 8 + 8
+    buffer.data.replaceSubrange(crcOffset ..< crcOffset + 4, with: repeatElement(0, count: 4))
+
+    // The message is the last record in the uncompressed chunk. Declare it longer than the chunk.
+    let messageFieldsLength = 2 + 4 + 8 + 8 + 3
+    let lengthOffset = chunkEnd - messageFieldsLength - 8
+    #expect(buffer.data[lengthOffset - 1] == Opcode.message.rawValue)
+    let declaredLength = UInt64(1 << 20)
+    withUnsafeBytes(of: declaredLength.littleEndian) {
+      buffer.data.replaceSubrange(lengthOffset ..< lengthOffset + 8, with: $0)
+    }
+
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(
+      throws: MCAPReadError.readBeyondBounds(
+        offset: chunkIndex.uncompressedSize - UInt64(messageFieldsLength),
+        length: declaredLength
+      )
+    ) {
+      try reader.messageIterator().readAll()
+    }
+  }
+
+  @Test
   func filtersTopics() async throws {
     let buffer = Buffer()
     let writer = MCAPWriter(buffer)
