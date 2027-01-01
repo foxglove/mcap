@@ -125,25 +125,12 @@ func (r *Reader) indexedMessageIterator(
 	}
 }
 
-// rewind moves the reader back to the first record after the header, if its input can seek. Info,
-// GetMetadata, and earlier reads all share the input, and leave it at some other position.
-func (r *Reader) rewind() error {
-	if r.dataStart < 0 {
-		return nil
-	}
-	// Reset the lexer first, so that it is not reading from the input during the seek.
-	r.l.reset()
-	_, err := r.rs.Seek(r.dataStart, io.SeekStart)
-	if err != nil {
-		return fmt.Errorf("failed to seek to start: %w", err)
-	}
-	return nil
-}
-
 // Messages returns an iterator over the messages in the MCAP. If the input can seek, every call
-// starts from the first message. An iterator that does not use the index shares its position with
-// the reader, so it must not be used after a later call to Messages, Info, GetMetadata, or
-// GetAttachmentReader.
+// starts from the first message, wherever the input was left.
+//
+// An iterator that does not use the index shares its position with the reader, and can read ahead.
+// Read it to the end before calling GetMetadata or GetAttachmentReader. Do not use it again once the
+// reader or another iterator has been used, and do not use earlier iterators after it.
 func (r *Reader) Messages(
 	opts ...ReadOpt,
 ) (MessageIterator, error) {
@@ -166,28 +153,28 @@ func (r *Reader) Messages(
 	if options.logTimeBounds().isCrossed() {
 		return nil, fmt.Errorf("end cannot come before start")
 	}
-	if err := r.rewind(); err != nil {
-		return nil, err
-	}
 	if options.UseIndex {
 		if r.dataStart < 0 {
 			return nil, fmt.Errorf("indexed reader requires a seekable reader")
 		}
+		// Stop the lexer from reading ahead. The indexed iterator seeks the input itself.
+		r.l.reset()
 		info, err := r.Info()
 		if err != nil {
 			return nil, fmt.Errorf("could not get info: %w", err)
 		}
-		if !info.CanReadMessagesUsingIndex() {
-			if options.Order != FileOrder {
-				return nil, fmt.Errorf("no index available, only file-order reads are supported")
-			}
-			// Info may have moved the input.
-			if err := r.rewind(); err != nil {
-				return nil, err
-			}
-			return r.unindexedIterator(&options), nil
+		if info.CanReadMessagesUsingIndex() {
+			return r.indexedMessageIterator(&options), nil
 		}
-		return r.indexedMessageIterator(&options), nil
+		if options.Order != FileOrder {
+			return nil, fmt.Errorf("no index available, only file-order reads are supported")
+		}
+	}
+	if r.dataStart >= 0 {
+		r.l.reset()
+		if _, err := r.rs.Seek(r.dataStart, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to seek to start: %w", err)
+		}
 	}
 	return r.unindexedIterator(&options), nil
 }
@@ -203,9 +190,11 @@ func (r *Reader) Info() (*Info, error) {
 	if r.info != nil {
 		return r.info, nil
 	}
-	if r.rs == nil {
+	if r.dataStart < 0 {
 		return nil, fmt.Errorf("cannot get info from non-seekable reader")
 	}
+	// Stop the lexer from reading ahead while the summary is read.
+	r.l.reset()
 	it := r.indexedMessageIterator(&ReadOptions{
 		UseIndex: true,
 	})

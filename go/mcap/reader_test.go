@@ -212,28 +212,39 @@ func (r slowReader) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
-func TestMessagesStopsZSTDReadAhead(t *testing.T) {
+func TestReaderStopsZSTDReadAhead(t *testing.T) {
 	// The chunk has to be larger than what the decoder reads ahead, and the input slow enough that
-	// it is still reading when Messages is called again.
+	// it is still reading when the reader is used again.
 	data := make([]byte, 128*1024)
 	_, err := rand.Read(data)
 	require.NoError(t, err)
 	expected := []uint64{0, 1, 2, 3, 4, 5, 6, 7}
 	file := fileWithLogTimes(t, &WriterOptions{
-		Chunked:        true,
-		ChunkSize:      4 * 1024 * 1024,
-		SkipChunkIndex: true,
-		Compression:    CompressionZSTD,
+		Chunked:     true,
+		ChunkSize:   4 * 1024 * 1024,
+		Compression: CompressionZSTD,
 	}, expected, data)
 	for _, useIndex := range []bool{true, false} {
 		t.Run(fmt.Sprintf("with index %v", useIndex), func(t *testing.T) {
 			reader, err := NewReader(slowReader{bytes.NewReader(file)})
 			require.NoError(t, err)
 			defer reader.Close()
+			// Once cached, Info does not stop the read-ahead itself.
+			_, err = reader.Info()
+			require.NoError(t, err)
 			assert.Equal(t, expected[:1], readLogTimes(t, reader, false, 1))
 			assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
 		})
 	}
+	t.Run("Info", func(t *testing.T) {
+		reader, err := NewReader(slowReader{bytes.NewReader(file)})
+		require.NoError(t, err)
+		defer reader.Close()
+		assert.Equal(t, expected[:1], readLogTimes(t, reader, false, 1))
+		info, err := reader.Info()
+		require.NoError(t, err)
+		assert.Equal(t, uint64(len(expected)), info.Statistics.MessageCount)
+	})
 }
 
 func TestReadingFromPipe(t *testing.T) {
@@ -241,12 +252,13 @@ func TestReadingFromPipe(t *testing.T) {
 	pipeReader, pipeWriter, err := os.Pipe()
 	require.NoError(t, err)
 	defer pipeReader.Close()
-	writer, err := NewWriter(pipeWriter, &WriterOptions{})
+	writer, err := NewWriter(pipeWriter, &WriterOptions{Chunked: true, Compression: CompressionZSTD})
 	require.NoError(t, err)
 	require.NoError(t, writer.WriteHeader(&Header{}))
 	require.NoError(t, writer.WriteSchema(&Schema{ID: 1}))
 	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/foo"}))
 	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("world")}))
 	require.NoError(t, writer.Close())
 	require.NoError(t, pipeWriter.Close())
 
@@ -259,6 +271,12 @@ func TestReadingFromPipe(t *testing.T) {
 	_, _, msg, err := it.NextInto(nil)
 	require.NoError(t, err)
 	assert.Equal(t, "hello", string(msg.Data))
+	// Info needs to seek, so it fails, and must not disturb the read.
+	_, err = reader.Info()
+	require.Error(t, err)
+	_, _, msg, err = it.NextInto(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "world", string(msg.Data))
 	_, _, _, err = it.NextInto(nil)
 	require.ErrorIs(t, err, io.EOF)
 }
