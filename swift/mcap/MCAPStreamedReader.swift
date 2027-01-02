@@ -81,7 +81,7 @@ public class MCAPStreamedReader {
         return nil
       }
       guard readFooter, try recordReader.readMagic() else {
-        throw MCAPReadError.unexpectedEndOfInput(bytesRemaining: recordReader.bytesRemaining)
+        throw MCAPReadError.unexpectedEndOfInput(unparsedBytes: recordReader.bytesRemaining)
       }
       readTrailingMagic = true
     }
