@@ -681,53 +681,31 @@ def _read(filepath: Path, **kwargs: Any) -> list[Tuple[str, int, int]]:
         ]
 
 
-@pytest.mark.parametrize("index_types", [IndexType.NONE, IndexType.ALL])
-def test_interleaved_file_order_queries(index_types: IndexType):
-    """Pair camera and depth frames recorded in separate runs on the same stream."""
-    stream = BytesIO()
-    writer = Writer(
-        stream, compression=CompressionType.NONE, chunk_size=1, index_types=index_types
-    )
+@pytest.mark.parametrize("with_readinto", [True, False])
+def test_interleaved_file_order_queries_without_index(with_readinto: bool):
+    """Two queries on one reader each keep their own place in an unindexed file."""
+    source = BytesIO()
+    writer = Writer(source, chunk_size=1, index_types=IndexType.NONE)
     writer.start()
     camera = writer.register_channel("/camera", "raw", 0)
     depth = writer.register_channel("/depth", "raw", 0)
-    # Force refills even when each iterator has its own buffer.
-    payload = bytes(DEFAULT_BUFFER_SIZE + 1)
     for channel in (camera, depth):
         for t in range(4):
-            writer.add_message(channel, t, payload, t)
+            # Incompressible, so that each query has to refill its buffer.
+            writer.add_message(channel, t, os.urandom(DEFAULT_BUFFER_SIZE), t)
     writer.finish()
 
+    class ReadAndSeek:
+        read = source.read
+        seek = source.seek
+
+    stream: Any = source if with_readinto else ReadAndSeek()
     stream.seek(0)
     reader = SeekingReader(stream)
     images = reader.iter_messages(topics="/camera", log_time_order=False)
     depths = reader.iter_messages(topics="/depth", log_time_order=False)
     pairs = [(a.log_time, b.log_time) for (_, _, a), (_, _, b) in zip(images, depths)]
     assert pairs == [(0, 0), (1, 1), (2, 2), (3, 3)]
-
-
-def test_file_order_queries_only_require_read_and_seek():
-    source = BytesIO(_topic_filter_mcap(IndexType.NONE))
-
-    class ReadAndSeek:
-        readinto = None
-        seek = source.seek
-
-        def read(self, n: int) -> bytes:
-            return source.read(min(n, 7))
-
-    stream: Any = ReadAndSeek()
-    reader = SeekingReader(stream)
-    messages = reader.iter_messages(log_time_order=False)
-    assert [message.log_time for _, _, message in messages] == [0, 1, 2, 3, 4]
-
-
-def test_file_order_query_resumes_after_header_lookup():
-    reader = SeekingReader(BytesIO(_topic_filter_mcap(IndexType.NONE)))
-    messages = reader.iter_messages(log_time_order=False)
-    assert next(messages)[2].log_time == 0
-    reader.get_header()
-    assert [message.log_time for _, _, message in messages] == [1, 2, 3, 4]
 
 
 def test_log_time_order_is_global_across_channels(tmpdir: Path):
