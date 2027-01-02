@@ -300,7 +300,8 @@ class StreamReader:
                 yield record
             if isinstance(record, Footer):
                 self._footer = record
-                read_magic(self._stream)
+                if not self._skip_magic:
+                    read_magic(self._stream)
 
     def _check_section_crc(
         self, record: Optional[McapRecord], length: int, checksum_before_read: int

@@ -639,6 +639,9 @@ class SeekingReader(McapReader):
             raise McapError(
                 f"expected footer at end of MCAP file, found {type(footer)}"
             )
+        # The summary reader below skips magic, so validate the trailing magic here,
+        # while the stream is positioned right after the footer.
+        read_magic(ReadDataStream(self._stream))
         if footer.summary_start == 0:
             return None
         self._stream.seek(footer.summary_start, io.SEEK_SET)
