@@ -274,6 +274,31 @@ TEST_CASE("FileWriter reports filesystem write errors", "[writer]") {
 }
 #endif
 
+TEST_CASE("File names do not need to be null terminated", "[reader][writer]") {
+  const auto path = (std::filesystem::temp_directory_path() / "mcap_file_name_test.mcap").string();
+  const auto longer = path + "x";
+  const auto name = std::string_view(longer).substr(0, path.size());
+
+  mcap::McapWriter writer;
+  requireOk(writer.open(name, mcap::McapWriterOptions("")));
+  writer.close();
+  CHECK(std::filesystem::exists(path));
+  CHECK_FALSE(std::filesystem::exists(longer));
+
+  mcap::McapReader reader;
+  CHECK(reader.open(name).ok());
+  reader.close();
+  std::filesystem::remove(path);
+  std::filesystem::remove(longer);
+}
+
+TEST_CASE("McapReader::byteRange() is empty when the reader is not open", "[reader]") {
+  const mcap::McapReader reader;
+  const auto [start, end] = reader.byteRange(0);
+  REQUIRE(start == 0);
+  REQUIRE(end == 0);
+}
+
 TEST_CASE("internal::Parse*()", "[reader]") {
   SECTION("uint64_t") {
     const std::array<std::byte, 8> input = {std::byte(0xef), std::byte(0xcd), std::byte(0xab),

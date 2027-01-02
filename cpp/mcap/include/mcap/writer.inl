@@ -51,7 +51,7 @@ FileWriter::~FileWriter() {
 
 Status FileWriter::open(std::string_view filename) {
   end();
-  file_ = std::fopen(filename.data(), "wb");
+  file_ = std::fopen(std::string(filename).c_str(), "wb");
   if (!file_) {
     const auto msg = internal::StrCat("failed to open file \"", filename, "\" for writing");
     return Status(StatusCode::OpenFailed, msg);
