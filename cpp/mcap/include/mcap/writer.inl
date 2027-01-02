@@ -1000,27 +1000,35 @@ bool McapWriter::compressChunk() {
 }
 
 void McapWriter::writeChunk(IWritable& output) {
+  // Start a new chunk even if writing this one throws. Otherwise it would keep growing if the caller
+  // goes on writing messages. This is not done in a destructor, because GCC 13 drops some of the
+  // assignments there when it optimizes.
+  try {
+    writeChunkRecords(output);
+  } catch (...) {
+    resetChunk();
+    throw;
+  }
+  resetChunk();
+}
+
+void McapWriter::resetChunk() {
+  uncompressedSize_ = 0;
+  currentChunkStart_ = MaxTime;
+  currentChunkEnd_ = 0;
+  uncompressedChunk_.clear();
+  compressedChunk_.clear();
+  // Clear the records instead of the message indexes, to re-use their allocations.
+  for (auto& messageIndex : currentMessageIndex_) {
+    messageIndex.records.clear();
+  }
+}
+
+void McapWriter::writeChunkRecords(IWritable& output) {
   // Both LZ4 and ZSTD recommend ~1KB as the minimum size for compressed data
   constexpr uint64_t MIN_COMPRESSION_SIZE = 1024;
   // Throw away any compression results that save less than 2% of the original size
   constexpr double MIN_COMPRESSION_RATIO = 1.02;
-
-  // Start a new chunk afterwards, even if writing this one throws. Otherwise this chunk would keep
-  // growing if the caller goes on writing messages.
-  struct ResetChunk {
-    McapWriter& writer;
-    ~ResetChunk() {
-      writer.uncompressedSize_ = 0;
-      writer.currentChunkStart_ = MaxTime;
-      writer.currentChunkEnd_ = 0;
-      writer.uncompressedChunk_.clear();
-      writer.compressedChunk_.clear();
-      // Clear the records instead of the message indexes, to re-use their allocations.
-      for (auto& messageIndex : writer.currentMessageIndex_) {
-        messageIndex.records.clear();
-      }
-    }
-  } resetChunkOnExit{*this};
 
   Compression compression = Compression::None;
   const uint64_t uncompressedSize = uncompressedSize_;

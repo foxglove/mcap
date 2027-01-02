@@ -621,6 +621,8 @@ private:
 
   bool compressChunk();
   void writeChunk(IWritable& output);
+  void writeChunkRecords(IWritable& output);
+  void resetChunk();
   Status writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
                          std::size_t payloadCount, uint32_t& crc);
 };
