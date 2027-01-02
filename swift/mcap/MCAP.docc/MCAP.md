@@ -35,7 +35,7 @@ In `Package.swift`, add a dependency on this repo, and include the `"MCAP"` libr
 ```swift
 Package(
   dependencies: [
-    .package(url: "https://github.com/foxglove/mcap", from: "0.1.0"),
+    .package(url: "https://github.com/foxglove/mcap", revision: "releases/swift/v1.1.0"),
   ],
   targets: [
     .target(name: "<target>", dependencies: [
@@ -44,5 +44,7 @@ Package(
   ]
 )
 ```
+
+If Swift Package Manager reports a Git LFS error, set the environment variable `GIT_LFS_SKIP_SMUDGE=1` and try again. The package does not need the LFS files.
 
 Import the library using `import MCAP`.
