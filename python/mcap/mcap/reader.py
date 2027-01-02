@@ -368,10 +368,11 @@ class SeekingReader(McapReader):
     """an McapReader for reading out of seekable data sources.
 
     :param stream: a file-like object for reading the source data from.
-    :param validate_crcs: if ``True``, will validate Chunk CRCs for any chunks read. This class
-        does not validate the data section CRC in the DataEnd record because it is designed not to
-        read the entire data section when reading messages. To read messages while validating the
-        data section CRC, use :py:class:`NonSeekingReader`.
+    :param validate_crcs: if ``True``, will validate the CRCs of the summary section and of any
+        chunks and attachments read. This class does not validate the data section CRC in the
+        DataEnd record because it is designed not to read the entire data section when reading
+        messages. To read messages while validating the data section CRC, use
+        :py:class:`NonSeekingReader`.
     :param decoder_factories: An iterable of :py:class:`~mcap.decoder.DecoderFactory`
         instances which can provide decoding functionality to
         :py:meth:`~mcap.reader.McapReader.iter_decoded_messages`.
@@ -630,6 +631,7 @@ class SeekingReader(McapReader):
             StreamReader(
                 self._stream,
                 skip_magic=True,
+                validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).records
         )
@@ -640,11 +642,14 @@ class SeekingReader(McapReader):
         if footer.summary_start == 0:
             return None
         self._stream.seek(footer.summary_start, io.SEEK_SET)
-        self._summary = _read_summary_from_stream_reader(
-            StreamReader(
-                self._stream, skip_magic=True, record_size_limit=self._record_size_limit
-            )
+        summary_reader = StreamReader(
+            self._stream,
+            skip_magic=True,
+            validate_crcs=self._validate_crcs,
+            record_size_limit=self._record_size_limit,
         )
+        summary_reader._in_summary = True
+        self._summary = _read_summary_from_stream_reader(summary_reader)
         return self._summary
 
     def _scan_data_section(self, opcode: Opcode) -> Iterator[McapRecord]:
@@ -671,6 +676,7 @@ class SeekingReader(McapReader):
                     StreamReader(
                         self._stream,
                         skip_magic=True,
+                        validate_crcs=self._validate_crcs,
                         record_size_limit=self._record_size_limit,
                     ).records
                 )
@@ -695,6 +701,7 @@ class SeekingReader(McapReader):
                 StreamReader(
                     self._stream,
                     skip_magic=True,
+                    validate_crcs=self._validate_crcs,
                     record_size_limit=self._record_size_limit,
                 ).records
             )
@@ -735,7 +742,8 @@ class NonSeekingReader(McapReader):
     """an McapReader for reading out of non-seekable data sources, such as a pipe or socket.
 
     :param stream: a file-like object for reading the source data from.
-    :param validate_crcs: if ``True``, will validate chunk and data section CRC values.
+    :param validate_crcs: if ``True``, will validate chunk, attachment, data section and summary
+        section CRC values.
     :param decoder_factories: An iterable of :py:class:`~mcap.decoder.DecoderFactory`
         instances which can provide decoding functionality to
         :py:meth:`~mcap.reader.McapReader.iter_decoded_messages`.
