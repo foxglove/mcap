@@ -419,7 +419,7 @@ offset  length  start        end          compression  compressed size  uncompre
 
 #### Recovering data from a corrupt file
 
-`mcap recover` reads a potentially corrupt or truncated MCAP file and writes a valid, readable copy, rebuilding the chunk indexes and summary section.
+`mcap recover` reads a potentially corrupt or truncated MCAP file and writes a valid, readable copy, rebuilding the chunk indexes and summary section. If a chunk is damaged, `recover` keeps the records it can read from that chunk and continues with the next one.
 
 ```
 $ mcap recover damaged.mcap -o recovered.mcap

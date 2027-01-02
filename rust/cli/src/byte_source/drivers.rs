@@ -191,7 +191,7 @@ pub fn service_indexed_chunk(
                 | mcap::McapError::UnexpectedEoc => {
                     "a chunk or its index is damaged; run `mcap doctor` for details, or \
                      `mcap recover` to write a copy of what it can read, which may include damaged \
-                     messages or stop at the damage"
+                     messages"
                 }
                 _ => "failed to insert chunk data into indexed reader",
             };
