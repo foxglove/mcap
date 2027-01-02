@@ -1,6 +1,9 @@
 import type { IReadable } from "@mcap/core";
 import type { FileHandle } from "node:fs/promises";
 
+/** Node.js throws an error or aborts the process if asked to read 2 GiB or more at once. */
+const MAX_READ_LENGTH = 2 ** 30;
+
 /**
  * IReadable implementation for FileHandle.
  */
@@ -23,15 +26,20 @@ export class FileHandleReadable implements IReadable {
     if (length > this.#buffer.byteLength) {
       this.#buffer = new ArrayBuffer(Number(length * 2n));
     }
-    const result = await this.#handle.read({
-      buffer: new DataView(this.#buffer, 0, Number(length)),
-      position: Number(offset),
-    });
-    if (result.bytesRead !== Number(length)) {
-      throw new Error(
-        `Read only ${result.bytesRead} bytes from offset ${offset}, expected ${length}`,
+    const buffer = new Uint8Array(this.#buffer, 0, Number(length));
+    let bytesRead = 0;
+    while (bytesRead < buffer.byteLength) {
+      const result = await this.#handle.read(
+        buffer,
+        bytesRead,
+        Math.min(buffer.byteLength - bytesRead, MAX_READ_LENGTH),
+        Number(offset) + bytesRead,
       );
+      if (result.bytesRead === 0) {
+        throw new Error(`Read only ${bytesRead} bytes from offset ${offset}, expected ${length}`);
+      }
+      bytesRead += result.bytesRead;
     }
-    return new Uint8Array(result.buffer.buffer, result.buffer.byteOffset, result.bytesRead);
+    return buffer;
   }
 }
