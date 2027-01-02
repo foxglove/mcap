@@ -10,6 +10,8 @@ string(REGEX REPLACE "^#define MCAP_LIBRARY_VERSION \"([0-9]+\\.[0-9]+\\.[0-9]+)
 if(NOT MCAP_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
   message(FATAL_ERROR "Could not read MCAP_LIBRARY_VERSION from ${_mcap_types_hpp}")
 endif()
+# Configure again when the version changes.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mcap_types_hpp}")
 unset(_mcap_types_hpp)
 unset(_mcap_version_line)
 
@@ -45,8 +47,7 @@ add_library(mcap INTERFACE)
 add_library(mcap::mcap ALIAS mcap)
 
 target_include_directories(mcap INTERFACE
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/mcap/include>
-  $<INSTALL_INTERFACE:include>)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/mcap/include>)
 target_compile_features(mcap INTERFACE cxx_std_17)
 
 # MODULE keeps CMAKE_FIND_PACKAGE_PREFER_CONFIG from bypassing cmake/Find*.cmake.
@@ -74,7 +75,8 @@ if(MCAP_INSTALL)
   set(MCAP_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/mcap"
       CACHE STRING "Install directory for the mcap CMake package files")
 
-  install(TARGETS mcap EXPORT mcapTargets)
+  install(TARGETS mcap EXPORT mcapTargets
+    INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
   install(DIRECTORY mcap/include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
   install(EXPORT mcapTargets
     NAMESPACE mcap::

@@ -85,6 +85,8 @@ class McapConan(ConanFile):
 
     def generate(self):
         tc = CMakeToolchain(self)
+        # The docs and Release trees would both add a "conan-release" preset.
+        tc.user_presets_path = False
         tc.cache_variables["MCAP_BUILD_TESTS"] = bool(self.options.build_tests)
         tc.cache_variables["MCAP_BUILD_EXAMPLES"] = bool(self.options.build_examples)
         tc.cache_variables["MCAP_BUILD_BENCH"] = bool(self.options.build_bench)

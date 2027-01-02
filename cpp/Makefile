@@ -22,7 +22,7 @@ clean:
 	docker rm -f hdoc
 	docker rmi -f mcap_cpp_dev
 	docker rmi -f mcap_cpp_ci
-	rm -rf build
+	rm -rf build test_package/build
 
 .PHONY: format-check
 format-check: dev-image

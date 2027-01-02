@@ -1,5 +1,9 @@
 @PACKAGE_INIT@
 
+# The find modules would otherwise run with the policies of the consumer, which
+# may declare an older CMake version. find_package() restores the policies.
+cmake_policy(VERSION 3.18)
+
 include(CMakeFindDependencyMacro)
 
 # FindLZ4/FindZstd are installed next to this file. Prepend them so a
@@ -12,8 +16,8 @@ list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
 set(MCAP_COMPRESSION_NO_LZ4 @MCAP_COMPRESSION_NO_LZ4@)
 set(MCAP_COMPRESSION_NO_ZSTD @MCAP_COMPRESSION_NO_ZSTD@)
 
-# A failed find_dependency() returns before the restore, but also fails the
-# configure.
+# A failed find_dependency() returns before the restore. That fails the
+# configure, unless the consumer called find_package(mcap) without REQUIRED.
 if(NOT MCAP_COMPRESSION_NO_LZ4)
   find_dependency(LZ4 MODULE)
 endif()

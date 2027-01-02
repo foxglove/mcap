@@ -5,9 +5,9 @@ FindZstd
 Finds the Zstandard compression library and provides the imported target
 ``Zstd::Zstd``.
 
-Tries, in order: a CMake package config for ``zstd`` (Conan's CMakeDeps or
-zstd's own install), pkg-config (``libzstd``), then a plain search for
-``zstd.h`` and the library.
+Tries, in order: a target that the parent project already defines, a CMake
+package config for ``zstd`` (Conan's CMakeDeps or zstd's own install), pkg-config
+(``libzstd``), then a plain search for ``zstd.h`` and the library.
 
 Result variables: ``Zstd_FOUND`` and, when known, ``Zstd_VERSION``.
 
@@ -43,23 +43,27 @@ function(_zstd_make_global target)
   endif()
 endfunction()
 
-# 1. Package config.
+# The targets that the package config can create, in order of preference.
 set(_zstd_candidates zstd::libzstd zstd::libzstd_shared zstd::libzstd_static)
-set(_zstd_preexisting "")
+
+# 1. A target the parent project already defines. Loading the package config
+# as well would fail if only some of its targets were defined.
 foreach(_candidate ${_zstd_candidates})
-  if(TARGET ${_candidate})
-    list(APPEND _zstd_preexisting ${_candidate})
+  if(TARGET ${_candidate} AND NOT _zstd_link)
+    set(_zstd_link ${_candidate})
   endif()
 endforeach()
-find_package(zstd CONFIG QUIET)
-if(zstd_FOUND)
+
+# 2. Package config. All of its targets are promoted: if a parent directory saw
+# only some of them, its own find_package(zstd) would fail.
+if(NOT _zstd_link)
+  find_package(zstd CONFIG QUIET)
   foreach(_candidate ${_zstd_candidates})
     if(TARGET ${_candidate})
-      set(_zstd_link ${_candidate})
-      if(NOT _candidate IN_LIST _zstd_preexisting)
-        _zstd_make_global(${_candidate})
+      _zstd_make_global(${_candidate})
+      if(NOT _zstd_link)
+        set(_zstd_link ${_candidate})
       endif()
-      break()
     endif()
   endforeach()
   if(_zstd_link AND zstd_VERSION)
@@ -67,7 +71,7 @@ if(zstd_FOUND)
   endif()
 endif()
 
-# 2. pkg-config.
+# 3. pkg-config.
 if(NOT _zstd_link)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
@@ -79,7 +83,7 @@ if(NOT _zstd_link)
   endif()
 endif()
 
-# 3. Plain search.
+# 4. Plain search.
 if(NOT _zstd_link)
   find_path(Zstd_INCLUDE_DIR NAMES zstd.h)
   find_library(Zstd_LIBRARY NAMES zstd libzstd)
@@ -101,7 +105,8 @@ endif()
 
 find_package_handle_standard_args(Zstd
   REQUIRED_VARS _zstd_link
-  VERSION_VAR Zstd_VERSION)
+  VERSION_VAR Zstd_VERSION
+  REASON_FAILURE_MESSAGE "Install the zstd development package, or set MCAP_COMPRESSION_NO_ZSTD=ON when configuring mcap to build without it.")
 
 if(Zstd_FOUND)
   if(TARGET "${_zstd_link}")
@@ -117,4 +122,3 @@ endif()
 
 unset(_zstd_link)
 unset(_zstd_candidates)
-unset(_zstd_preexisting)

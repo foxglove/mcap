@@ -5,9 +5,9 @@ FindLZ4
 Finds the LZ4 compression library and provides the imported target
 ``LZ4::LZ4``.
 
-Tries, in order: a CMake package config for ``lz4`` (Conan's CMakeDeps or
-lz4's own install), pkg-config (``liblz4``), then a plain search for
-``lz4.h`` and the library.
+Tries, in order: a target that the parent project already defines, a CMake
+package config for ``lz4`` (Conan's CMakeDeps or lz4's own install), pkg-config
+(``liblz4``), then a plain search for ``lz4.h`` and the library.
 
 Result variables: ``LZ4_FOUND`` and, when known, ``LZ4_VERSION``.
 
@@ -43,23 +43,27 @@ function(_lz4_make_global target)
   endif()
 endfunction()
 
-# 1. Package config.
-set(_lz4_candidates lz4::lz4 LZ4::lz4_shared LZ4::lz4_static)
-set(_lz4_preexisting "")
+# The targets that the package config can create, in order of preference.
+set(_lz4_candidates lz4::lz4 LZ4::lz4 LZ4::lz4_shared LZ4::lz4_static)
+
+# 1. A target the parent project already defines. Loading the package config
+# as well would fail if only some of its targets were defined.
 foreach(_candidate ${_lz4_candidates})
-  if(TARGET ${_candidate})
-    list(APPEND _lz4_preexisting ${_candidate})
+  if(TARGET ${_candidate} AND NOT _lz4_link)
+    set(_lz4_link ${_candidate})
   endif()
 endforeach()
-find_package(lz4 CONFIG QUIET)
-if(lz4_FOUND)
+
+# 2. Package config. All of its targets are promoted: if a parent directory saw
+# only some of them, its own find_package(lz4) would fail.
+if(NOT _lz4_link)
+  find_package(lz4 CONFIG QUIET)
   foreach(_candidate ${_lz4_candidates})
     if(TARGET ${_candidate})
-      set(_lz4_link ${_candidate})
-      if(NOT _candidate IN_LIST _lz4_preexisting)
-        _lz4_make_global(${_candidate})
+      _lz4_make_global(${_candidate})
+      if(NOT _lz4_link)
+        set(_lz4_link ${_candidate})
       endif()
-      break()
     endif()
   endforeach()
   if(_lz4_link AND lz4_VERSION)
@@ -67,7 +71,7 @@ if(lz4_FOUND)
   endif()
 endif()
 
-# 2. pkg-config.
+# 3. pkg-config.
 if(NOT _lz4_link)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
@@ -79,7 +83,7 @@ if(NOT _lz4_link)
   endif()
 endif()
 
-# 3. Plain search.
+# 4. Plain search.
 if(NOT _lz4_link)
   find_path(LZ4_INCLUDE_DIR NAMES lz4.h)
   find_library(LZ4_LIBRARY NAMES lz4 liblz4)
@@ -101,7 +105,8 @@ endif()
 
 find_package_handle_standard_args(LZ4
   REQUIRED_VARS _lz4_link
-  VERSION_VAR LZ4_VERSION)
+  VERSION_VAR LZ4_VERSION
+  REASON_FAILURE_MESSAGE "Install the lz4 development package, or set MCAP_COMPRESSION_NO_LZ4=ON when configuring mcap to build without it.")
 
 if(LZ4_FOUND)
   if(TARGET "${_lz4_link}")
@@ -117,4 +122,3 @@ endif()
 
 unset(_lz4_link)
 unset(_lz4_candidates)
-unset(_lz4_preexisting)
