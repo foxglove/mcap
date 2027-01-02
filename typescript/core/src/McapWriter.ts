@@ -149,6 +149,10 @@ export class McapWriter {
    * and then rewrite them when the writer is closed. The existing file must be indexed, since
    * existing indexes, channel and schema IDs, etc. are reused when appending to the file.
    *
+   * The summary section must repeat all schemas and channels, otherwise new ones could be given IDs
+   * that are already used in the file. This throws without changing the file if the Statistics
+   * record counts more of them than are repeated. A file without Statistics is not checked.
+   *
    * A writer initialized with this method is already "opened" and does not require a `start()`
    * call, however it does require an eventual call to `end()` to produce a properly indexed MCAP
    * file.
@@ -161,6 +165,17 @@ export class McapWriter {
   ): Promise<McapWriter> {
     const { readOptions, ...writerOptions } = options;
     const reader = await McapIndexedReader.Initialize({ readable: readWrite, readOptions });
+    if (reader.statistics) {
+      const { schemaCount, channelCount } = reader.statistics;
+      const repeatedSchemas = reader.schemasById.size;
+      const repeatedChannels = reader.channelsById.size;
+      if (schemaCount > repeatedSchemas || channelCount > repeatedChannels) {
+        throw new Error(
+          `Cannot append: the summary section repeats only ${repeatedSchemas} of ${schemaCount} schemas and ${repeatedChannels} of ${channelCount} channels. The file was not changed.`,
+        );
+      }
+    }
+
     await readWrite.seek(reader.dataEndOffset);
     await readWrite.truncate();
 

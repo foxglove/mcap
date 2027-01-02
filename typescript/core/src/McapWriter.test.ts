@@ -1016,4 +1016,29 @@ describe("McapWriter", () => {
       );
     },
   );
+
+  it.each([
+    [{ repeatSchemas: false }, "repeats only 0 of 1 schemas and 1 of 1 channels"],
+    [{ repeatChannels: false }, "repeats only 1 of 1 schemas and 0 of 1 channels"],
+  ])("does not append to a file written with %o", async (options, expectedError) => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer, ...options });
+    await writer.start();
+    const schemaId = await writer.registerSchema({
+      name: "schema1",
+      encoding: "json",
+      data: new Uint8Array(),
+    });
+    await writer.registerChannel({
+      topic: "channel1",
+      schemaId,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    await writer.end();
+    const original = tempBuffer.get().slice();
+
+    await expect(McapWriter.InitializeForAppending(tempBuffer, {})).rejects.toThrow(expectedError);
+    expect(tempBuffer.get()).toEqual(original);
+  });
 });
