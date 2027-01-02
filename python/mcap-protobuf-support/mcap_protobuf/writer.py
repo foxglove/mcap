@@ -8,7 +8,7 @@ from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
 from . import __version__
-from .schema import build_file_descriptor_set, register_schema_with_data
+from .schema import _register_schema_with_data, build_file_descriptor_set
 
 
 def _library_identifier():
@@ -78,7 +78,7 @@ class Writer:
                     )
                 self._message_types[topic].add(msg_type)
         else:
-            schema_id, schema_data = register_schema_with_data(self._writer, msg_type)
+            schema_id, schema_data = _register_schema_with_data(self._writer, msg_type)
             self._schemas[topic] = (msg_type.DESCRIPTOR.full_name, schema_data)
             self._message_types[topic] = {msg_type}
             channel_id = self._writer.register_channel(
