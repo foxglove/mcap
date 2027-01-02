@@ -207,6 +207,8 @@ public:
 private:
   std::ostream& stream_;
   uint64_t size_ = 0;
+  // Once a write fails, stream_ is not used again. The caller may destroy it before the writer.
+  bool failed_ = false;
 };
 
 namespace internal {
@@ -389,10 +391,12 @@ public:
    *
    * If the writer was already opened, this calls `close`() first to reset the state.
    * A writer may be re-used after being reset via `close`() or `terminate`().
+   * After a failed write, call `terminate`() first, because `close`() reports the failure again.
    *
    * @param filename Filename of the MCAP file to write.
    * @param options Options for MCAP writing. `profile` is required.
    * @return A non-success status if the file could not be opened for writing.
+   * @throws std::system_error if writing to a file or std::ostream fails.
    */
   Status open(std::string_view filename, const McapWriterOptions& options);
 
@@ -401,24 +405,36 @@ public:
    *
    * If the writer was already opened, this calls `close`() first to reset the state.
    * A writer may be re-used after being reset via `close`() or `terminate`().
+   * After a failed write, call `terminate`() first, because `close`() reports the failure again.
    *
    * @param writer An implementation of the IWritable interface. Output bytes
    *   will be written to this object.
    * @param options Options for MCAP writing. `profile` is required.
+   * @throws std::system_error if writing to a file or std::ostream fails.
    */
   void open(IWritable& writer, const McapWriterOptions& options);
 
   /**
    * @brief Open a new MCAP file for writing and write the header.
    *
+   * If the writer was already opened, this calls `close`() first to reset the state.
+   * A writer may be re-used after being reset via `close`() or `terminate`().
+   * After a failed write, call `terminate`() first, because `close`() reports the failure again.
+   *
    * @param stream Output stream to write to.
    * @param options Options for MCAP writing. `profile` is required.
+   * @throws std::system_error if writing to a file or std::ostream fails.
    */
   void open(std::ostream& stream, const McapWriterOptions& options);
 
   /**
    * @brief Write the MCAP footer, flush pending writes to the output stream,
    * and reset internal state. The writer may be re-used with another call to open afterwards.
+   *
+   * Call this before destroying the writer to find out whether every write succeeded, because the
+   * destructor ignores errors.
+   *
+   * @throws std::system_error if this or an earlier write to a file or std::ostream failed.
    */
   void close();
 
@@ -465,6 +481,8 @@ public:
    *
    * @param msg Message to add.
    * @return A non-zero error code on failure.
+   * @throws std::system_error if writing to a file or std::ostream fails. All messages in
+   *   the current chunk are then lost.
    */
   Status write(const Message& message);
 
@@ -480,6 +498,8 @@ public:
    *   payload.
    * @param payloadCount Number of spans in `payload`.
    * @return A non-zero error code on failure.
+   * @throws std::system_error if writing to a file or std::ostream fails. All messages in
+   *   the current chunk are then lost.
    */
   Status write(const MessageHeader& header, const ByteSpan* payload, std::size_t payloadCount);
 
@@ -489,6 +509,7 @@ public:
    * @param attachment Attachment to add. The `attachment.crc` will be
    * calculated and set if configuration options allow CRC calculation.
    * @return A non-zero error code on failure.
+   * @throws std::system_error if writing to a file or std::ostream fails.
    */
   Status write(Attachment& attachment);
 
@@ -506,6 +527,7 @@ public:
    *   payload.
    * @param payloadCount Number of spans in `payload`.
    * @return A non-zero error code on failure.
+   * @throws std::system_error if writing to a file or std::ostream fails.
    */
   Status write(const AttachmentHeader& header, const ByteSpan* payload, std::size_t payloadCount);
 
@@ -514,6 +536,7 @@ public:
    *
    * @param metadata Named group of key/value string pairs to add.
    * @return A non-zero error code on failure.
+   * @throws std::system_error if writing to a file or std::ostream fails.
    */
   Status write(const Metadata& metadata);
 
@@ -532,6 +555,8 @@ public:
   /**
    * @brief finishes the current chunk in progress and writes it to the file, if a chunk
    * is in progress.
+   * @throws std::system_error if writing to a file or std::ostream fails. All messages in
+   *   the current chunk are then lost.
    */
   void closeLastChunk();
 
@@ -599,6 +624,9 @@ private:
 
   bool compressChunk();
   void writeChunk(IWritable& output);
+  void writeChunkRecords(IWritable& output);
+  void writeEndOfFile();
+  void resetChunk();
   Status writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
                          std::size_t payloadCount, uint32_t& crc);
 };

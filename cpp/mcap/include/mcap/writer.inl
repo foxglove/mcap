@@ -46,8 +46,21 @@ void IWritable::resetCrc() {
 
 // FileWriter //////////////////////////////////////////////////////////////////
 
+namespace internal {
+
+[[noreturn]] void ThrowWriteError(int error, const std::string& message) {
+  throw std::system_error(error == 0 ? std::make_error_code(std::errc::io_error)
+                                     : std::error_code(error, std::generic_category()),
+                          message);
+}
+
+}  // namespace internal
+
 FileWriter::~FileWriter() {
-  end();
+  // Destructors must not throw. Call end() to find out whether closing the file failed.
+  if (file_) {
+    std::fclose(file_);
+  }
 }
 
 Status FileWriter::open(std::string_view filename) {
@@ -73,27 +86,35 @@ void FileWriter::handleWrite(const std::byte* data, uint64_t size) {
   const size_t written = std::fwrite(data, 1, size, file_);
 #endif
   if (written != size) {
-    const auto error = errno == 0 ? std::make_error_code(std::errc::io_error)
-                                  : std::error_code(errno, std::generic_category());
-    const auto message =
-      internal::StrCat("failed to write ", size, " bytes (", written, " bytes written)");
-    throw std::system_error(error, message);
+    const int error = errno;
+    internal::ThrowWriteError(
+      error, internal::StrCat("failed to write ", size, " bytes (", written, " bytes written)"));
   }
   size_ += size;
 }
 
 void FileWriter::flush() {
-  if (file_) {
-    std::fflush(file_);
+  errno = 0;
+  if (file_ && std::fflush(file_) != 0) {
+    internal::ThrowWriteError(errno, "failed to flush file");
   }
 }
 
 void FileWriter::end() {
-  if (file_) {
-    std::fclose(file_);
-    file_ = nullptr;
-  }
   size_ = 0;
+  if (!file_) {
+    return;
+  }
+  const bool writeFailed = std::ferror(file_) != 0;
+  errno = 0;
+  const bool closeFailed = std::fclose(std::exchange(file_, nullptr)) != 0;
+  const int error = errno;
+  if (closeFailed) {
+    internal::ThrowWriteError(error, "failed to close file");
+  }
+  if (writeFailed) {
+    internal::ThrowWriteError(0, "an earlier write to the file failed");
+  }
 }
 
 uint64_t FileWriter::size() const {
@@ -107,12 +128,23 @@ StreamWriter::StreamWriter(std::ostream& stream)
     , size_(0) {}
 
 void StreamWriter::handleWrite(const std::byte* data, uint64_t size) {
-  stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size));
+  errno = 0;
+  if (std::exchange(failed_, true) ||
+      !stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size)).good()) {
+    const int error = errno;
+    internal::ThrowWriteError(error,
+                              internal::StrCat("failed to write ", size, " bytes to stream"));
+  }
+  failed_ = false;
   size_ += size;
 }
 
 void StreamWriter::flush() {
-  stream_.flush();
+  errno = 0;
+  if (std::exchange(failed_, true) || !stream_.flush().good()) {
+    internal::ThrowWriteError(errno, "failed to flush stream");
+  }
+  failed_ = false;
 }
 
 void StreamWriter::end() {
@@ -527,7 +559,11 @@ inline uint64_t AppendMessage(ByteBuffer& buffer, const MessageHeader& header,
 // McapWriter //////////////////////////////////////////////////////////////////
 
 McapWriter::~McapWriter() {
-  close();
+  try {
+    close();
+  } catch (...) {
+    // Destructors must not throw. Call close() to find out whether the last writes failed.
+  }
 }
 
 void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
@@ -546,8 +582,13 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
 #endif
   writer.crcEnabled = options.enableDataCRC;
   output_ = &writer;
-  writeMagic(writer);
-  write(writer, Header{options.profile, options.library});
+  try {
+    writeMagic(writer);
+    write(writer, Header{options.profile, options.library});
+  } catch (...) {
+    terminate();
+    throw;
+  }
 }
 
 Status McapWriter::open(const std::string_view filename, const McapWriterOptions& options) {
@@ -584,6 +625,17 @@ void McapWriter::close() {
   if (!opened_ || !output_) {
     return;
   }
+  // Reset the writer even if writing the end of the file throws.
+  try {
+    writeEndOfFile();
+  } catch (...) {
+    terminate();
+    throw;
+  }
+  terminate();
+}
+
+void McapWriter::writeEndOfFile() {
   closeLastChunk();
 
   auto& fileOutput = *output_;
@@ -686,8 +738,6 @@ void McapWriter::close() {
 
   // Flush output
   fileOutput.end();
-
-  terminate();
 }
 
 void McapWriter::terminate() {
@@ -953,6 +1003,41 @@ bool McapWriter::compressChunk() {
 }
 
 void McapWriter::writeChunk(IWritable& output) {
+  // Start a new chunk even if writing this one throws. Otherwise it would keep growing if the
+  // caller goes on writing messages. Don't do this in a destructor. GCC 13 and 14 drop assignments
+  // there when they optimize, if they come before a loop and the destructor runs because of an
+  // exception.
+  try {
+    writeChunkRecords(output);
+  } catch (...) {
+    resetChunk();
+    // Later messages still need the schemas and channels that may have been in the lost chunk.
+    internal::ChunkBufferWriter chunkOutput(uncompressedChunk_);
+    for (const SchemaId schemaId : writtenSchemas_) {
+      uncompressedSize_ += write(chunkOutput, schemas_[schemaId - 1]);
+    }
+    for (const auto& [channelId, messageCount] : statistics_.channelMessageCounts) {
+      (void)messageCount;
+      uncompressedSize_ += write(chunkOutput, channels_[channelId - 1]);
+    }
+    throw;
+  }
+  resetChunk();
+}
+
+void McapWriter::resetChunk() {
+  uncompressedSize_ = 0;
+  currentChunkStart_ = MaxTime;
+  currentChunkEnd_ = 0;
+  uncompressedChunk_.clear();
+  compressedChunk_.clear();
+  // Clear the records instead of the message indexes, to re-use their allocations.
+  for (auto& messageIndex : currentMessageIndex_) {
+    messageIndex.records.clear();
+  }
+}
+
+void McapWriter::writeChunkRecords(IWritable& output) {
   // Both LZ4 and ZSTD recommend ~1KB as the minimum size for compressed data
   constexpr uint64_t MIN_COMPRESSION_SIZE = 1024;
   // Throw away any compression results that save less than 2% of the original size
@@ -984,16 +1069,19 @@ void McapWriter::writeChunk(IWritable& output) {
 
   const auto compressionStr = internal::CompressionString(compression);
 
+  // The start time is still after the end time if this chunk does not contain any messages.
+  const Timestamp messageStartTime = currentChunkStart_ > currentChunkEnd_ ? 0 : currentChunkStart_;
+
   // Write the chunk
   const uint64_t chunkStartOffset = output.size();
-  write(output, Chunk{currentChunkStart_, currentChunkEnd_, uncompressedSize, uncompressedCrc,
+  write(output, Chunk{messageStartTime, currentChunkEnd_, uncompressedSize, uncompressedCrc,
                       compressionStr, compressedSize, compressedData});
 
   const uint64_t chunkLength = output.size() - chunkStartOffset;
 
   if (!options_.noChunkIndex) {
     // Create a chunk index record
-    auto& chunkIndexRecord = chunkIndex_.emplace_back();
+    ChunkIndex chunkIndexRecord;
 
     const uint64_t messageIndexOffset = output.size();
     if (!options_.noMessageIndex) {
@@ -1004,20 +1092,14 @@ void McapWriter::writeChunk(IWritable& output) {
         if (messageIndex.records.size() > 0) {
           chunkIndexRecord.messageIndexOffsets.emplace(messageIndex.channelId, output.size());
           write(output, messageIndex);
-          // reset this message index for the next chunk. This allows us to re-use
-          // allocations vs. the alternative strategy of allocating a fresh set of MessageIndex
-          // objects per chunk.
-          messageIndex.records.clear();
         }
       }
     }
     const uint64_t messageIndexLength = output.size() - messageIndexOffset;
 
     // Fill in the newly created chunk index record. This will be written into
-    // the summary section when close() is called. Note that currentChunkStart_
-    // may still be initialized to MaxTime if this chunk does not contain any
-    // messages.
-    chunkIndexRecord.messageStartTime = currentChunkStart_ == MaxTime ? 0 : currentChunkStart_;
+    // the summary section when close() is called.
+    chunkIndexRecord.messageStartTime = messageStartTime;
     chunkIndexRecord.messageEndTime = currentChunkEnd_;
     chunkIndexRecord.chunkStartOffset = chunkStartOffset;
     chunkIndexRecord.chunkLength = chunkLength;
@@ -1025,6 +1107,7 @@ void McapWriter::writeChunk(IWritable& output) {
     chunkIndexRecord.compression = compressionStr;
     chunkIndexRecord.compressedSize = compressedSize;
     chunkIndexRecord.uncompressedSize = uncompressedSize;
+    chunkIndex_.push_back(std::move(chunkIndexRecord));
   } else if (!options_.noMessageIndex) {
     // Write the message index records
     for (auto& messageIndex : currentMessageIndex_) {
@@ -1032,25 +1115,12 @@ void McapWriter::writeChunk(IWritable& output) {
       // chunk. Only write message index records for channels with messages in this chunk.
       if (messageIndex.records.size() > 0) {
         write(output, messageIndex);
-        // reset this message index for the next chunk. This allows us to re-use
-        // allocations vs. the alternative strategy of allocating a fresh set of MessageIndex
-        // objects per chunk.
-        messageIndex.records.clear();
       }
     }
   }
 
-  // Reset uncompressedSize and start/end times for the next chunk
-  uncompressedSize_ = 0;
-  currentChunkStart_ = MaxTime;
-  currentChunkEnd_ = 0;
-
   // Update statistics
   ++statistics_.chunkCount;
-
-  // Reset the chunk buffers
-  uncompressedChunk_.clear();
-  compressedChunk_.clear();
 }
 
 void McapWriter::writeMagic(IWritable& output) {
