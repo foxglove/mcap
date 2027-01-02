@@ -958,6 +958,37 @@ describe("McapWriter", () => {
     );
   });
 
+  it("when appending, writes a schema that is only in the summary section for a new channel", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer });
+    await writer.start();
+    const schemaId = await writer.registerSchema({
+      name: "schema1",
+      encoding: "json",
+      data: new Uint8Array(),
+    });
+    await writer.end();
+
+    const appendWriter = await McapWriter.InitializeForAppending(tempBuffer, {});
+    const channelId = await appendWriter.registerChannel({
+      topic: "channel1",
+      schemaId,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    await appendWriter.addMessage({
+      channelId,
+      sequence: 0,
+      logTime: 0n,
+      publishTime: 0n,
+      data: new Uint8Array(),
+    });
+    await appendWriter.end();
+
+    const types = readAsMcapStream(tempBuffer.get()).map(({ type }) => type);
+    expect(types.slice(0, 4)).toEqual(["Header", "Schema", "Channel", "Message"]);
+  });
+
   it.each([true, false])(
     "respects data_section_crc present=%s when appending",
     async (useDataSectionCrc) => {
