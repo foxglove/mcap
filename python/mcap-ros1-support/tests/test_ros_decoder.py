@@ -193,11 +193,11 @@ def test_ros_decoder_ignores_locale_encoding(monkeypatch: pytest.MonkeyPatch):
         vendored_dynamic.tempfile, "NamedTemporaryFile", ascii_by_default
     )
     reader = make_reader(
-        _single_message_mcap("test_msgs/Good", "int32 caf\u00e9=7\nint32 value"),
+        _single_message_mcap("test_msgs/Good", "int32 gr\u00fc\u00dfe=7\nint32 value"),
         decoder_factories=[DecoderFactory()],
     )
     ((_, _, _, msg),) = reader.iter_decoded_messages()
-    assert getattr(msg, "caf\u00e9") == 7
+    assert getattr(msg, "gr\u00fc\u00dfe") == 7
 
 
 def test_ros_decoder_returns_installed_genpy_messages():

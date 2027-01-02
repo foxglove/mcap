@@ -6,8 +6,8 @@ from mcap.exceptions import McapError
 from mcap.records import Message, Schema
 from mcap.well_known import MessageEncoding, SchemaEncoding
 
-# Classes are generated the same way in every environment. They still extend an installed
-# genpy's Message, see _genpy.py.
+# Always use the vendored generator, even when genpy is installed, because it escapes schema
+# text. Generated classes still extend an installed genpy's Message, see _genpy.py.
 from ._vendor.genpy import dynamic  # type: ignore
 
 
