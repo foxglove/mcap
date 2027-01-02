@@ -53,10 +53,11 @@ def read_ros2_messages(
         Message records in your MCAP, and decode the ROS2 messages with
         the :py:class:`mcap_ros2.decoder.Decoder` class.
     """
-    if start_time is not None and isinstance(start_time, datetime):
-        start_time = int(start_time.timestamp() * 1e9)
-    if end_time is not None and isinstance(end_time, datetime):
-        end_time = int(end_time.timestamp() * 1e9)
+    # datetime has microsecond resolution, so rounding undoes the float error.
+    if isinstance(start_time, datetime):
+        start_time = round(start_time.timestamp() * 1e6) * 1000
+    if isinstance(end_time, datetime):
+        end_time = round(end_time.timestamp() * 1e6) * 1000
 
     fd = None
     if (
