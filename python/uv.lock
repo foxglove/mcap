@@ -383,7 +383,7 @@ ulog2mcap-example = [
 
 [[package]]
 name = "mcap-ros1-support"
-version = "0.9.1"
+version = "0.9.2"
 source = { editable = "mcap-ros1-support" }
 dependencies = [
     { name = "mcap" },
