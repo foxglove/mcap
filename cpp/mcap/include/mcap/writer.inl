@@ -45,8 +45,21 @@ void IWritable::resetCrc() {
 
 // FileWriter //////////////////////////////////////////////////////////////////
 
+namespace internal {
+
+[[noreturn]] void ThrowWriteError(int error, const std::string& message) {
+  throw std::system_error(error == 0 ? std::make_error_code(std::errc::io_error)
+                                     : std::error_code(error, std::generic_category()),
+                          message);
+}
+
+}  // namespace internal
+
 FileWriter::~FileWriter() {
-  end();
+  // Destructors must not throw. Call end() to find out whether closing the file failed.
+  if (file_) {
+    std::fclose(file_);
+  }
 }
 
 Status FileWriter::open(std::string_view filename) {
@@ -72,27 +85,35 @@ void FileWriter::handleWrite(const std::byte* data, uint64_t size) {
   const size_t written = std::fwrite(data, 1, size, file_);
 #endif
   if (written != size) {
-    const auto error = errno == 0 ? std::make_error_code(std::errc::io_error)
-                                  : std::error_code(errno, std::generic_category());
-    const auto message =
-      internal::StrCat("failed to write ", size, " bytes (", written, " bytes written)");
-    throw std::system_error(error, message);
+    const int error = errno;
+    internal::ThrowWriteError(
+      error, internal::StrCat("failed to write ", size, " bytes (", written, " bytes written)"));
   }
   size_ += size;
 }
 
 void FileWriter::flush() {
-  if (file_) {
-    std::fflush(file_);
+  errno = 0;
+  if (file_ && std::fflush(file_) != 0) {
+    internal::ThrowWriteError(errno, "failed to flush file");
   }
 }
 
 void FileWriter::end() {
-  if (file_) {
-    std::fclose(file_);
-    file_ = nullptr;
-  }
   size_ = 0;
+  if (!file_) {
+    return;
+  }
+  const bool writeFailed = std::ferror(file_) != 0;
+  errno = 0;
+  const bool closeFailed = std::fclose(std::exchange(file_, nullptr)) != 0;
+  const int error = errno;
+  if (closeFailed) {
+    internal::ThrowWriteError(error, "failed to close file");
+  }
+  if (writeFailed) {
+    internal::ThrowWriteError(0, "an earlier write to the file failed");
+  }
 }
 
 uint64_t FileWriter::size() const {
@@ -106,12 +127,23 @@ StreamWriter::StreamWriter(std::ostream& stream)
     , size_(0) {}
 
 void StreamWriter::handleWrite(const std::byte* data, uint64_t size) {
-  stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size));
+  errno = 0;
+  if (std::exchange(failed_, true) ||
+      !stream_.write(reinterpret_cast<const char*>(data), std::streamsize(size)).good()) {
+    const int error = errno;
+    internal::ThrowWriteError(error,
+                              internal::StrCat("failed to write ", size, " bytes to stream"));
+  }
+  failed_ = false;
   size_ += size;
 }
 
 void StreamWriter::flush() {
-  stream_.flush();
+  errno = 0;
+  if (std::exchange(failed_, true) || !stream_.flush().good()) {
+    internal::ThrowWriteError(errno, "failed to flush stream");
+  }
+  failed_ = false;
 }
 
 void StreamWriter::end() {
@@ -395,7 +427,11 @@ const std::byte* ZStdWriter::compressedData() const {
 // McapWriter //////////////////////////////////////////////////////////////////
 
 McapWriter::~McapWriter() {
-  close();
+  try {
+    close();
+  } catch (...) {
+    // Destructors must not throw. Call close() to find out whether the last writes failed.
+  }
 }
 
 void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
@@ -430,8 +466,13 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
   }
   writer.crcEnabled = options.enableDataCRC;
   output_ = &writer;
-  writeMagic(writer);
-  write(writer, Header{options.profile, options.library});
+  try {
+    writeMagic(writer);
+    write(writer, Header{options.profile, options.library});
+  } catch (...) {
+    terminate();
+    throw;
+  }
 }
 
 Status McapWriter::open(const std::string_view filename, const McapWriterOptions& options) {
@@ -469,6 +510,14 @@ void McapWriter::close() {
   if (!opened_ || !output_) {
     return;
   }
+  // Reset the writer even if one of the writes below throws.
+  struct Terminate {
+    McapWriter& writer;
+    ~Terminate() {
+      writer.terminate();
+    }
+  } terminateOnExit{*this};
+
   closeLastChunk();
 
   auto& fileOutput = *output_;
@@ -571,8 +620,6 @@ void McapWriter::close() {
 
   // Flush output
   fileOutput.end();
-
-  terminate();
 }
 
 void McapWriter::terminate() {

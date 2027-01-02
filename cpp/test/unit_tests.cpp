@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -259,6 +260,48 @@ TEST_CASE("internal::ByteBuffer", "[writer]") {
 }
 
 #if defined(__linux__)
+TEST_CASE("Failed writes to a full disk are reported", "[writer]") {
+  // /dev/full accepts data into the FILE* buffer, then fails when the buffer is flushed.
+  if (!std::filesystem::exists("/dev/full")) {
+    return;
+  }
+
+  SECTION("FileWriter::flush()") {
+    mcap::FileWriter file;
+    requireOk(file.open("/dev/full"));
+    file.write(std::array<std::byte, 1>{}.data(), 1);
+    REQUIRE_THROWS_AS(file.flush(), std::system_error);
+  }
+  SECTION("FileWriter::end()") {
+    mcap::FileWriter file;
+    requireOk(file.open("/dev/full"));
+    file.write(std::array<std::byte, 1>{}.data(), 1);
+    REQUIRE_THROWS_AS(file.end(), std::system_error);
+  }
+  SECTION("McapWriter::close()") {
+    mcap::McapWriter writer;
+    requireOk(writer.open("/dev/full", mcap::McapWriterOptions("")));
+    REQUIRE_THROWS_AS(writer.close(), std::system_error);
+    // The writer can be used again.
+    Buffer buffer;
+    writer.open(buffer, mcap::McapWriterOptions(""));
+    writer.close();
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+  }
+  SECTION("~McapWriter() does not throw") {
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions options("");
+    options.compression = mcap::Compression::None;
+    options.chunkSize = 2 * 1024 * 1024;
+    requireOk(writer.open("/dev/full", options));
+    mcap::Channel channel("topic", "encoding", 0);
+    writer.addChannel(channel);
+    // This stays in the open chunk until the destructor writes it.
+    WriteMsg(writer, channel.id, 0, 0, 0, std::vector<std::byte>(1024 * 1024));
+  }
+}
+
 TEST_CASE("FileWriter reports filesystem write errors", "[writer]") {
   mcap::FileWriter writer;
   requireOk(writer.open("/dev/full"));
@@ -271,8 +314,42 @@ TEST_CASE("FileWriter reports filesystem write errors", "[writer]") {
   } catch (const std::system_error& error) {
     REQUIRE(error.code() == std::errc::no_space_on_device);
   }
+  // The file is incomplete, so closing it fails too.
+  REQUIRE_THROWS_AS(writer.end(), std::system_error);
 }
 #endif
+
+TEST_CASE("Failed writes to a std::ostream are reported", "[writer]") {
+  std::ostringstream stream;
+  mcap::McapWriter writer;
+  writer.open(stream, mcap::McapWriterOptions(""));
+  stream.setstate(std::ios::badbit);
+  REQUIRE_THROWS_AS(writer.close(), std::system_error);
+}
+
+TEST_CASE("A std::ostream is not used again after a failed write", "[writer]") {
+  auto stream = std::make_unique<std::stringstream>();
+  mcap::McapWriter writer;
+  writer.open(*stream, mcap::McapWriterOptions(""));
+  // With only eofbit set, write() stores nothing and does not set failbit.
+  stream->setstate(std::ios::eofbit);
+  REQUIRE_THROWS_AS(writer.write(mcap::Metadata{}), std::system_error);
+  stream.reset();
+  REQUIRE_THROWS_AS(writer.close(), std::system_error);
+}
+
+TEST_CASE("McapWriter can be opened again after open() fails", "[writer]") {
+  std::ostringstream stream;
+  stream.setstate(std::ios::badbit);
+  mcap::McapWriter writer;
+  REQUIRE_THROWS_AS(writer.open(stream, mcap::McapWriterOptions("")), std::system_error);
+
+  Buffer buffer;
+  writer.open(buffer, mcap::McapWriterOptions(""));
+  writer.close();
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+}
 
 TEST_CASE("internal::Parse*()", "[reader]") {
   SECTION("uint64_t") {
