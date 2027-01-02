@@ -1338,6 +1338,7 @@ mod tests {
         let err = merge_bytes(&[("left", input.as_slice())], CoalesceChannels::Auto, false)
             .expect_err("a corrupt chunk must fail the merge");
         assert!(format!("{err:#}").contains("'left'"), "{err:?}");
+        assert!(format!("{err:#}").contains("mcap recover"), "{err:?}");
         assert!(
             err.chain().any(|cause| matches!(
                 cause.downcast_ref::<mcap::McapError>(),

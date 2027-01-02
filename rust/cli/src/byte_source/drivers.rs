@@ -181,8 +181,16 @@ pub fn service_indexed_chunk(
     let data = source.read_exact_at(offset, length)?;
     reader
         .insert_chunk_record_data(offset, &data)
-        .context("failed to insert chunk data into indexed reader")?;
-    Ok(())
+        .map_err(|err| {
+            let context = match err {
+                mcap::McapError::BadChunkCrc { .. } => {
+                    "a chunk is damaged; run `mcap doctor` for details, or `mcap recover` to write \
+                     a copy that keeps the damaged payloads"
+                }
+                _ => "failed to insert chunk data into indexed reader",
+            };
+            anyhow::Error::new(err).context(context)
+        })
 }
 
 /// Walk every top-level record in file order via [`LinearReader`].
