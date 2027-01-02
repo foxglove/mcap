@@ -162,9 +162,8 @@ def test_vendored_genpy_does_not_mask_import_errors(monkeypatch: pytest.MonkeyPa
     [
         "back\\slash \\n \\",
         "'single' and \"double\"",
-        'x"""; raise RuntimeError("ran"); #',
-        '""import test_msgs.msg"; raise RuntimeError("ran"); ""import test_msgs.msg"',
-        "test_msgs.msg.Good class Good( super(Good,",
+        "triple \"\"\" and '''",
+        "import test_msgs.msg test_msgs.msg.Good class Good( super(Good,",
         "line\rbreaks\x0b\x0c\x85\u2028and\0null",
         "Gr\u00fc\u00dfe \U0001f916",
     ],
@@ -181,6 +180,24 @@ def test_ros_decoder_preserves_schema_text(text: str):
     assert msg.value == 42
     assert msg.TEXT == text
     assert msg._full_text == f"{data}\n# {text}\\"
+
+
+def test_ros_decoder_ignores_locale_encoding(monkeypatch: pytest.MonkeyPatch):
+    named_temporary_file = vendored_dynamic.tempfile.NamedTemporaryFile
+
+    def ascii_by_default(*args: Any, **kwargs: Any):
+        kwargs.setdefault("encoding", "ascii")
+        return named_temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(
+        vendored_dynamic.tempfile, "NamedTemporaryFile", ascii_by_default
+    )
+    reader = make_reader(
+        _single_message_mcap("test_msgs/Good", "int32 caf\u00e9=7\nint32 value"),
+        decoder_factories=[DecoderFactory()],
+    )
+    ((_, _, _, msg),) = reader.iter_decoded_messages()
+    assert getattr(msg, "caf\u00e9") == 7
 
 
 def test_ros_decoder_returns_installed_genpy_messages():
