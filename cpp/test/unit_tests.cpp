@@ -765,7 +765,7 @@ TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", 
   mcap::McapReader reader;
   requireOk(reader.open(buffer));
   requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
-  const auto read = [&](bool includeUnknownChannels) {
+  const auto read = [&](auto... unknownChannels) {
     std::vector<mcap::ChannelId> channelIds;
     mcap::ReadMessageOptions options;
     options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
@@ -774,14 +774,15 @@ TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", 
       [&](const mcap::Message& message, mcap::RecordOffset) {
         channelIds.push_back(message.channelId);
       },
-      includeUnknownChannels);
+      unknownChannels...);
     while (indexedReader.next()) {
     }
     requireOk(indexedReader.status());
     return channelIds;
   };
-  REQUIRE(read(false) == std::vector<mcap::ChannelId>{channel.id});
-  REQUIRE(read(true) == std::vector<mcap::ChannelId>{channel.id, 99});
+  REQUIRE(read() == std::vector<mcap::ChannelId>{channel.id});
+  REQUIRE(read(mcap::internal::UnknownChannels::Include) ==
+          std::vector<mcap::ChannelId>{channel.id, 99});
 }
 
 TEST_CASE("Channels from an earlier read do not make a summary complete", "[reader]") {
@@ -3548,15 +3549,15 @@ TEST_CASE("Linear reads check the trailing magic", "[reader]") {
   }
 }
 
-TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
+TEST_CASE("TypedRecordReader::expectedEnd", "[reader]") {
   Buffer flat;
   WriteFlatFile(flat);
 
   // Reads every record in `source`, counting messages, and returns the final status.
-  const auto readAll = [](Buffer& source, mcap::TypedRecordReader::EndOfInput endOfInput,
+  const auto readAll = [](Buffer& source, mcap::TypedRecordReader::ExpectedEnd expectedEnd,
                           size_t& messages) {
     mcap::TypedRecordReader reader{source, 0};
-    reader.endOfInput = endOfInput;
+    reader.expectedEnd = expectedEnd;
     reader.onMessage = [&](const mcap::Message&, mcap::ByteOffset,
                            std::optional<mcap::ByteOffset>) {
       ++messages;
@@ -3578,7 +3579,8 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
 
     SECTION("is reported by default") {
       size_t messages = 0;
-      const auto status = readAll(fragment, mcap::TypedRecordReader::EndOfInput::Default, messages);
+      const auto status =
+        readAll(fragment, mcap::TypedRecordReader::ExpectedEnd::Default, messages);
       REQUIRE(messages == 1);
       REQUIRE(status.code == mcap::StatusCode::InvalidFile);
       REQUIRE(status.message.find("without a Footer record") != std::string::npos);
@@ -3587,7 +3589,7 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
     SECTION("is accepted with AnyRecordBoundary") {
       size_t messages = 0;
       const auto status =
-        readAll(fragment, mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary, messages);
+        readAll(fragment, mcap::TypedRecordReader::ExpectedEnd::AnyRecordBoundary, messages);
       REQUIRE(messages == 1);
       REQUIRE(status.ok());
     }
@@ -3597,7 +3599,7 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
     // Reads [8, end) with FooterAndMagic and returns the final status.
     const auto readRange = [&](uint64_t end) {
       mcap::TypedRecordReader reader{flat, sizeof(mcap::Magic), end};
-      reader.endOfInput = mcap::TypedRecordReader::EndOfInput::FooterAndMagic;
+      reader.expectedEnd = mcap::TypedRecordReader::ExpectedEnd::FooterAndMagic;
       while (reader.next() && reader.status().ok()) {
       }
       return reader.status();
@@ -3625,9 +3627,9 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
   SECTION("a whole file with wrong trailing magic") {
     flat.buffer.back() = std::byte(0);
     // Reading from offset 8 skips the leading magic, as callers of this reader do.
-    const auto readFile = [&](mcap::TypedRecordReader::EndOfInput endOfInput) {
+    const auto readFile = [&](mcap::TypedRecordReader::ExpectedEnd expectedEnd) {
       mcap::TypedRecordReader reader{flat, sizeof(mcap::Magic)};
-      reader.endOfInput = endOfInput;
+      reader.expectedEnd = expectedEnd;
       while (reader.next()) {
         if (!reader.status().ok()) {
           break;
@@ -3637,12 +3639,12 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
     };
 
     SECTION("is reported by default") {
-      REQUIRE(readFile(mcap::TypedRecordReader::EndOfInput::Default).code ==
+      REQUIRE(readFile(mcap::TypedRecordReader::ExpectedEnd::Default).code ==
               mcap::StatusCode::MagicMismatch);
     }
 
     SECTION("is accepted with AnyRecordBoundary") {
-      REQUIRE(readFile(mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary).ok());
+      REQUIRE(readFile(mcap::TypedRecordReader::ExpectedEnd::AnyRecordBoundary).ok());
     }
   }
 }

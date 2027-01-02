@@ -1874,12 +1874,12 @@ bool TypedRecordReader::next() {
 }
 
 bool TypedRecordReader::expectsFooterAndMagic() const {
-  switch (endOfInput) {
-    case EndOfInput::FooterAndMagic:
+  switch (expectedEnd) {
+    case ExpectedEnd::FooterAndMagic:
       return true;
-    case EndOfInput::AnyRecordBoundary:
+    case ExpectedEnd::AnyRecordBoundary:
       return false;
-    case EndOfInput::Default:
+    case ExpectedEnd::Default:
     default:
       return readsToEndOfInput_;
   }
@@ -1989,8 +1989,8 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
     indexedMessageReader_.emplace(view_.mcapReader_, readMessageOptions,
                                   std::bind(&LinearMessageView::Iterator::Impl::onMessage, this,
                                             std::placeholders::_1, std::placeholders::_2),
-                                 // onMessage reports messages on unknown channels
-                                 true);
+                                  // onMessage reports messages on unknown channels
+                                  internal::UnknownChannels::Include);
   }
 
   increment();
@@ -2160,11 +2160,17 @@ Status ReadMessageOptions::validate() const {
 // IndexedMessageReader ///////////////////////////////////////////////////////////
 IndexedMessageReader::IndexedMessageReader(
   McapReader& reader, const ReadMessageOptions& options,
-  const std::function<void(const Message&, RecordOffset)> onMessage, bool includeUnknownChannels)
+  const std::function<void(const Message&, RecordOffset)> onMessage)
+    : IndexedMessageReader(reader, options, onMessage, internal::UnknownChannels::Skip) {}
+
+IndexedMessageReader::IndexedMessageReader(
+  McapReader& reader, const ReadMessageOptions& options,
+  const std::function<void(const Message&, RecordOffset)> onMessage,
+  internal::UnknownChannels unknownChannels)
     : mcapReader_(reader)
     , recordReader_(*mcapReader_.dataSource(), 0, 0)
     , options_(options)
-    , includeUnknownChannels_(includeUnknownChannels)
+    , includeUnknownChannels_(unknownChannels == internal::UnknownChannels::Include)
     , onMessage_(onMessage)
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
   const auto& chunkIndexes = mcapReader_.chunkIndexes();
