@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal as _, Seek, Write};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 
 use mcap::records::{Channel, Record};
@@ -31,9 +31,10 @@ enum CompressionSelection {
 // - info!: non-lossy recovery decisions or metadata fallback. These may explain output differences
 //   (for example, a corrupt leading header means the output gets a default profile) but do not
 //   imply message/attachment/metadata loss by themselves.
-// - warn!: corrupt or malformed input records that are skipped, messages dropped because their
-//   channel could not be recovered, or an early stop caused by truncation/corrupt chunk payloads.
-//   Every warning corresponds to data loss and therefore to exit code 3.
+// - warn!: corrupt or malformed input records and chunks that are skipped, messages dropped because
+//   their channel could not be recovered (reported once per channel), or an early stop caused by
+//   truncation/corrupt top-level framing. Every warning corresponds to data loss and therefore to
+//   exit code 3.
 // - Err: output/write/setup failures, invalid CLI options, or inputs too broken to recover at all.
 //   These are handled by `main` as hard failures and exit 1.
 //
@@ -63,7 +64,7 @@ struct RecoverStats {
     attachments: RecordRecoveryStats,
     metadata: RecordRecoveryStats,
     other_records: RecordRecoveryStats,
-    /// Recovery stopped before a clean end (truncated mid-record, or a mid-stream decode error
+    /// Recovery stopped before a clean end (truncated mid-record, or corrupt top-level framing
     /// halted the scan), so trailing data was lost.
     truncated: bool,
 }
@@ -88,7 +89,6 @@ impl RecoverStats {
             (self.headers.discarded, "header"),
             (self.schemas.discarded, "schema"),
             (self.channels.discarded, "channel"),
-            (self.chunks.discarded, "chunk"),
             (self.messages.discarded, "message"),
             (self.attachments.discarded, "attachment"),
             (self.metadata.discarded, "metadata record"),
@@ -183,6 +183,9 @@ struct RecoveryState {
     stats: RecoverStats,
     // Messages are written only after their channel is registered with the writer.
     known_channels: BTreeSet<u16>,
+    // Unknown channels already warned about. Losing the chunk that defines a channel can orphan
+    // every later message on it, so warn once per channel rather than once per message.
+    warned_channels: BTreeSet<u16>,
     pending_channels: PendingChannels,
 }
 
@@ -240,6 +243,13 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
             .map(|(n, noun)| count(n, noun))
             .collect();
         let mut parts = Vec::new();
+        // A damaged chunk may have been partly or fully recovered, so don't call it discarded.
+        if stats.chunks.discarded > 0 {
+            parts.push(format!(
+                "{} damaged",
+                count(stats.chunks.discarded, "chunk")
+            ));
+        }
         if !discarded.is_empty() {
             parts.push(format!("discarded {}", discarded.join(" and ")));
         }
@@ -388,10 +398,12 @@ fn recover_records<W: Write + Seek>(
     let mut state = RecoveryState {
         stats: RecoverStats::default(),
         known_channels: BTreeSet::new(),
+        warned_channels: BTreeSet::new(),
         pending_channels,
     };
     let mut saw_any_record = false;
     let mut pos = 0u64;
+    let mut next_record_offset = mcap::MAGIC.len() as u64;
 
     while let Some(event) = reader.next_event() {
         match event {
@@ -414,10 +426,14 @@ fn recover_records<W: Write + Seek>(
             }
             Ok(LinearReadEvent::Record { opcode, data }) => {
                 saw_any_record = true;
+                let record_offset = next_record_offset;
+                next_record_offset += 9 + data.len() as u64;
                 let record = match mcap::parse_record(opcode, data) {
                     Ok(record) => record,
                     Err(err) => {
-                        warn!("failed to parse record opcode 0x{opcode:02x}: {err:#}; skipping");
+                        warn!(
+                            "failed to parse record opcode 0x{opcode:02x} at offset {record_offset}: {err:#}; skipping"
+                        );
                         state.stats.record_kind_mut(opcode).discarded += 1;
                         continue;
                     }
@@ -443,13 +459,14 @@ fn recover_records<W: Write + Seek>(
                             chunk_size,
                             disable_seeking,
                         )?;
-                        if !flush_pending_records(writer, &mut state, &mut pending_records)? {
-                            break;
-                        }
-                        if !recover_chunk_records(writer, &mut state, chunk_header, data.as_ref())?
-                        {
-                            break;
-                        }
+                        flush_pending_records(writer, &mut state, &mut pending_records)?;
+                        recover_chunk_records(
+                            writer,
+                            &mut state,
+                            chunk_header,
+                            data.as_ref(),
+                            record_offset,
+                        )?;
                     }
                     Record::DataEnd(_) | Record::Footer(_) => {
                         let writer = ensure_writer(
@@ -461,7 +478,7 @@ fn recover_records<W: Write + Seek>(
                             chunk_size,
                             disable_seeking,
                         )?;
-                        let _ = flush_pending_records(writer, &mut state, &mut pending_records)?;
+                        flush_pending_records(writer, &mut state, &mut pending_records)?;
                         break;
                     }
                     record => {
@@ -484,12 +501,8 @@ fn recover_records<W: Write + Seek>(
                             chunk_size,
                             disable_seeking,
                         )?;
-                        if !flush_pending_records(writer, &mut state, &mut pending_records)? {
-                            break;
-                        }
-                        if !recover_record(writer, &mut state, record)? {
-                            break;
-                        }
+                        flush_pending_records(writer, &mut state, &mut pending_records)?;
+                        recover_record(writer, &mut state, record)?;
                     }
                 }
             }
@@ -518,7 +531,7 @@ fn recover_records<W: Write + Seek>(
         )?,
     };
     let mut writer = writer;
-    let _ = flush_pending_records(&mut writer, &mut state, &mut pending_records)?;
+    flush_pending_records(&mut writer, &mut state, &mut pending_records)?;
 
     let unresolved = state.pending_channels.len as u64;
     if unresolved > 0 {
@@ -560,62 +573,74 @@ fn flush_pending_records<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     state: &mut RecoveryState,
     pending_records: &mut Vec<Record<'static>>,
-) -> Result<bool> {
+) -> Result<()> {
     for record in std::mem::take(pending_records) {
-        if !recover_record(writer, state, record)? {
-            return Ok(false);
-        }
+        recover_record(writer, state, record)?;
     }
-    Ok(true)
+    Ok(())
 }
 
+/// Recovers the records in one chunk, skipping what can't be read. A malformed record loses only
+/// itself; a decompression or framing error loses the rest of the chunk. The chunk record's own
+/// length says where the next record starts, so the scan can carry on after it.
 fn recover_chunk_records<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     state: &mut RecoveryState,
     chunk_header: mcap::records::ChunkHeader,
     chunk_data: &[u8],
-) -> Result<bool> {
+    chunk_offset: u64,
+) -> Result<()> {
     let mut chunk_reader = match mcap::read::ChunkReader::new(chunk_header, chunk_data) {
         Ok(reader) => reader,
         Err(err) => {
-            warn!("failed to decode chunk: {err:#}; stopping recovery scan");
+            warn!("failed to decode chunk at offset {chunk_offset}: {err:#}; skipping it");
             state.stats.chunks.discarded += 1;
-            state.stats.truncated = true;
-            return Ok(false);
+            return Ok(());
         }
     };
 
+    let mut damaged = false;
     loop {
-        match chunk_reader.next() {
+        let err = match chunk_reader.next() {
+            Some(Ok(Record::DataEnd(_) | Record::Footer(_))) => {
+                anyhow!("unexpected data end or footer record")
+            }
             Some(Ok(record)) => {
-                if !recover_record(writer, state, record)? {
-                    return Ok(false);
-                }
+                recover_record(writer, state, record)?;
+                continue;
             }
             // Terminal value for a chunk whose stored CRC doesn't match its (decodable) bytes.
             // `ChunkReader` post-validates, yielding every record before reporting this, so all
-            // records were already recovered -- not lossy. The bad input CRC is ignored: the writer
-            // recomputes a correct CRC on re-encode. (A payload that fails to decode instead raises
-            // a different mid-stream error, handled as loss below.)
+            // readable records were already recovered -- not lossy. The bad input CRC is ignored:
+            // the writer recomputes a correct CRC on re-encode. (A payload that fails to decode
+            // instead raises a different mid-stream error, handled as loss below.)
             Some(Err(mcap::McapError::BadChunkCrc { saved, calculated })) => {
-                info!(
-                    "chunk CRC mismatch (expected {saved:08X}, got {calculated:08X}); records were decoded and CRC will be recomputed"
-                );
-                state.stats.chunks.recovered += 1;
-                return Ok(true);
+                if !damaged {
+                    info!(
+                        "chunk at offset {chunk_offset} has a CRC mismatch (expected {saved:08X}, got {calculated:08X}); records were decoded and CRC will be recomputed"
+                    );
+                }
+                break;
             }
-            Some(Err(err)) => {
-                warn!("{err:#} -- stopping recovery scan");
-                state.stats.chunks.discarded += 1;
-                state.stats.truncated = true;
-                return Ok(false);
-            }
-            None => {
-                state.stats.chunks.recovered += 1;
-                return Ok(true);
-            }
+            // The reader continues after a malformed record, and returns `None` after an error it
+            // can't continue from.
+            Some(Err(err)) => err.into(),
+            None => break,
+        };
+        // Warn once per chunk, because every record in it may be malformed.
+        // `{err:#}` would append a multi-line backtrace to a record parse error.
+        if !damaged {
+            warn!("damaged chunk at offset {chunk_offset}: {err}; skipping what can't be read");
+            damaged = true;
         }
     }
+
+    if damaged {
+        state.stats.chunks.discarded += 1;
+    } else {
+        state.stats.chunks.recovered += 1;
+    }
+    Ok(())
 }
 
 fn recover_channel<W: Write + Seek>(
@@ -661,7 +686,7 @@ fn recover_record<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     state: &mut RecoveryState,
     record: Record<'_>,
-) -> Result<bool> {
+) -> Result<()> {
     match record {
         Record::Header(_) => {
             state.stats.headers.recovered += 1;
@@ -694,12 +719,14 @@ fn recover_record<W: Write + Seek>(
         Record::Channel(channel) => recover_channel(writer, state, channel)?,
         Record::Message { header, data } => {
             if !state.known_channels.contains(&header.channel_id) {
-                warn!(
-                    "skipping message for unknown channel id {}",
-                    header.channel_id
-                );
+                if state.warned_channels.insert(header.channel_id) {
+                    warn!(
+                        "skipping messages for unknown channel id {}",
+                        header.channel_id
+                    );
+                }
                 state.stats.messages.discarded += 1;
-                return Ok(true);
+                return Ok(());
             }
             writer
                 .write_to_known_channel(&header, data.as_ref())
@@ -724,13 +751,11 @@ fn recover_record<W: Write + Seek>(
                 .context("failed to write recovered metadata")?;
             state.stats.metadata.recovered += 1;
         }
-        // The data section is over; the summary section (if any) is not recovered.
-        Record::DataEnd(_) | Record::Footer(_) => return Ok(false),
         // Indexes/statistics are regenerated.
         _ => {}
     }
 
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1492,5 +1517,157 @@ mod tests {
         assert_eq!(metadata, 1);
         assert_eq!(stats.messages.recovered, 300);
         assert!(!stats.is_lossy());
+    }
+
+    /// Byte ranges of each chunk's stored payload, in file order.
+    fn chunk_payloads(input: &[u8]) -> Vec<std::ops::Range<usize>> {
+        let summary = mcap::Summary::read(input).unwrap().unwrap();
+        summary
+            .chunk_indexes
+            .iter()
+            .map(|index| {
+                let end = (index.chunk_start_offset + index.chunk_length) as usize;
+                end - index.compressed_size as usize..end
+            })
+            .collect()
+    }
+
+    fn output_sequences(output: &[u8]) -> Vec<u32> {
+        mcap::MessageStream::new(output)
+            .unwrap()
+            .map(|message| message.unwrap().sequence)
+            .collect()
+    }
+
+    /// One schemaless channel defined before the chunks, then three chunks of ten messages each.
+    fn three_chunk_input(compression: Option<mcap::Compression>) -> Vec<u8> {
+        let mut writer = mcap::WriteOptions::new()
+            .compression(compression)
+            .create(Cursor::new(Vec::new()))
+            .unwrap();
+        for sequence in 0..30 {
+            if sequence % 10 == 0 {
+                writer.flush().unwrap();
+            }
+            let channel = writer
+                .add_channel(0, "/test", "json", &BTreeMap::new())
+                .unwrap();
+            writer
+                .write_to_known_channel(
+                    &MessageHeader {
+                        channel_id: channel,
+                        sequence,
+                        log_time: u64::from(sequence),
+                        publish_time: u64::from(sequence),
+                    },
+                    b"{}",
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        writer.into_inner().into_inner()
+    }
+
+    #[test]
+    fn continues_after_chunk_that_fails_to_decompress() {
+        for compression in [mcap::Compression::Zstd, mcap::Compression::Lz4] {
+            let mut input = three_chunk_input(Some(compression));
+            let payloads = chunk_payloads(&input);
+            assert_eq!(payloads.len(), 3);
+            input[payloads[1].clone()].fill(0xFF);
+
+            let (output, stats) = recover_to_vec(&input, "preserve");
+            let expected: Vec<u32> = (0..10).chain(20..30).collect();
+            assert_eq!(output_sequences(&output), expected);
+            assert_eq!(stats.chunks.recovered, 2);
+            assert_eq!(stats.chunks.discarded, 1);
+            assert!(!stats.truncated);
+            assert!(stats.is_lossy());
+        }
+    }
+
+    #[test]
+    fn continues_after_chunk_with_unsupported_compression() {
+        let mut input = three_chunk_input(Some(mcap::Compression::Zstd));
+        // The compression name comes just before the payload's u64 length.
+        let name_end = chunk_payloads(&input)[1].start - 8;
+        assert_eq!(&input[name_end - 4..name_end], b"zstd");
+        input[name_end - 4..name_end].copy_from_slice(b"oops");
+
+        let (output, stats) = recover_to_vec(&input, "preserve");
+        let expected: Vec<u32> = (0..10).chain(20..30).collect();
+        assert_eq!(output_sequences(&output), expected);
+        assert_eq!(stats.chunks.discarded, 1);
+        assert!(!stats.truncated);
+    }
+
+    // Uncompressed messages in `three_chunk_input` take 9 + 22 + 2 bytes each.
+    const TEST_MESSAGE_SIZE: usize = 33;
+
+    #[test]
+    fn keeps_records_before_damage_within_a_chunk() {
+        let mut input = three_chunk_input(None);
+        let end = chunk_payloads(&input)[1].end;
+        // Overwrite the length of the chunk's eighth message, so the last three are lost.
+        let message = end - 3 * TEST_MESSAGE_SIZE;
+        assert_eq!(input[message], op::MESSAGE);
+        input[message + 1..message + OPCODE_LEN_SIZE].fill(0xFF);
+
+        let (output, stats) = recover_to_vec(&input, "preserve");
+        let expected: Vec<u32> = (0..17).chain(20..30).collect();
+        assert_eq!(output_sequences(&output), expected);
+        assert_eq!(stats.chunks.discarded, 1);
+        assert!(!stats.truncated);
+    }
+
+    #[test]
+    fn data_end_or_footer_inside_a_chunk_does_not_end_recovery() {
+        for opcode in [op::DATA_END, op::FOOTER] {
+            let mut input = three_chunk_input(None);
+            let message = chunk_payloads(&input)[1].end - 3 * TEST_MESSAGE_SIZE;
+            assert_eq!(input[message], op::MESSAGE);
+            input[message] = opcode;
+
+            let (output, stats) = recover_to_vec(&input, "preserve");
+            let expected: Vec<u32> = (0..30).filter(|sequence| *sequence != 17).collect();
+            assert_eq!(output_sequences(&output), expected);
+            assert_eq!(stats.chunks.discarded, 1);
+            assert!(stats.is_lossy());
+        }
+    }
+
+    #[test]
+    fn malformed_record_inside_a_chunk_loses_only_itself() {
+        let mut records = Vec::new();
+        for sequence in 0..3 {
+            append_fixture_message(&mut records, 7, sequence);
+            // Too short to hold a message header.
+            records.push(op::MESSAGE);
+            records.extend_from_slice(&2u64.to_le_bytes());
+            records.extend_from_slice(&[0; 2]);
+        }
+        let size = records.len() as u64;
+        let mut input = Vec::new();
+        append_fixture_record(&mut input, op::CHANNEL, &fixture_channel(7, 0), &[]);
+        append_fixture_record(
+            &mut input,
+            op::CHUNK,
+            &mcap::records::ChunkHeader {
+                message_start_time: 0,
+                message_end_time: 2,
+                uncompressed_size: size,
+                // Recovery must still count the chunk as damaged when its CRC is wrong too.
+                uncompressed_crc: !crc32fast::hash(&records),
+                compression: String::new(),
+                compressed_size: size,
+            },
+            &records,
+        );
+
+        let (output, stats) = recover_to_vec(&out_of_order_input(&input, true), "preserve");
+        assert_eq!(output_sequences(&output), [0, 1, 2]);
+        assert_eq!(stats.chunks.recovered, 0);
+        assert_eq!(stats.chunks.discarded, 1);
+        assert!(!stats.truncated);
     }
 }

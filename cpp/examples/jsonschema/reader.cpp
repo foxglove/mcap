@@ -54,6 +54,12 @@ int main(int argc, char** argv) {
     }
     std::cout << "}" << std::endl;
   }
+  // A problem, such as a damaged chunk, ends the loop early.
+  if (!messageView.status().ok()) {
+    std::cerr << "Failed to read all messages: " << messageView.status().message << std::endl;
+    reader.close();
+    return 1;
+  }
   reader.close();
   return 0;
 }

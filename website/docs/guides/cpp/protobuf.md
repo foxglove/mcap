@@ -71,6 +71,16 @@ for (auto it = messageView.begin(); it != messageView.end(); it++) {
 }
 ```
 
+The first problem, such as a damaged chunk, ends the loop early. Check the status to find out whether all messages were read:
+
+```cpp
+if (!messageView.status().ok()) {
+  std::cerr << "Failed to read all messages: " << messageView.status().message << std::endl;
+  reader.close();
+  return 1;
+}
+```
+
 Finally, we close the reader:
 
 ```cpp
@@ -171,6 +181,16 @@ if (!message->ParseFromArray(static_cast<const void*>(it->message.data),
   return 1;
 }
 std::cout << message->ShortDebugString() << std::endl;
+```
+
+The first problem, such as a damaged chunk, ends the loop early. Check the status to find out whether all messages were read:
+
+```cpp
+if (!messageView.status().ok()) {
+  std::cerr << "Failed to read all messages: " << messageView.status().message << std::endl;
+  reader.close();
+  return 1;
+}
 ```
 
 Finally, we close the reader:

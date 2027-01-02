@@ -938,7 +938,7 @@ TEST_CASE("Chunk CRCs are checked when asked for", "[reader]") {
   }
   SECTION("a damaged chunk is reported") {
     crc[0] ^= std::byte(1);
-    REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1, 3}, invalidCRC));
+    REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1}, invalidCRC));
     REQUIRE(read(ReadOrder::LogTimeOrder, true) == std::make_pair(Sequences{1}, invalidCRC));
     REQUIRE(read(ReadOrder::ReverseLogTimeOrder, true) == std::make_pair(Sequences{3}, invalidCRC));
     REQUIRE(read(ReadOrder::FileOrder, false) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
@@ -949,6 +949,114 @@ TEST_CASE("Chunk CRCs are checked when asked for", "[reader]") {
     REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
     REQUIRE(read(ReadOrder::LogTimeOrder, true) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
   }
+}
+
+TEST_CASE("The first problem stops readMessages() in every read order", "[reader]") {
+  using ReadOrder = mcap::ReadMessageOptions::ReadOrder;
+  // Three chunks with one message each.
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.chunkSize = 1;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  for (uint32_t i = 1; i <= 3; i++) {
+    WriteMsg(writer, channel.id, i, i, i, std::vector<std::byte>(100, std::byte(i)));
+  }
+  writer.close();
+
+  const uint64_t secondChunk = [&] {
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    REQUIRE(reader.chunkIndexes().size() == 3);
+    return reader.chunkIndexes()[1].chunkStartOffset;
+  }();
+  // The records follow the opcode, length, two times, uncompressed size, CRC, empty compression
+  // and compressed size. The only one is a Message.
+  std::byte* chunkData = &buffer.buffer[secondChunk];
+  std::byte* message = chunkData + 1 + 8 + 8 + 8 + 8 + 4 + 4 + 8;
+  REQUIRE(mcap::OpCode(message[0]) == mcap::OpCode::Message);
+
+  auto expected = mcap::StatusCode::InvalidRecord;
+  SECTION("chunk that cannot be decompressed") {
+    // The uncompressed size no longer matches.
+    chunkData[1 + 8 + 8 + 8] ^= std::byte(1);
+    expected = mcap::StatusCode::DecompressionSizeMismatch;
+  }
+  SECTION("record that runs past the end of its chunk") {
+    message[1] ^= std::byte(0x80);
+  }
+  SECTION("message on a missing channel") {
+    message[1 + 8] = std::byte(99);
+    expected = mcap::StatusCode::InvalidChannelId;
+  }
+
+  const auto read = [&](ReadOrder order) {
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    mcap::ReadMessageOptions options;
+    options.readOrder = order;
+    std::vector<mcap::StatusCode> problems;
+    const auto onProblem = [&](const mcap::Status& status) {
+      problems.push_back(status.code);
+    };
+    auto view = reader.readMessages(onProblem, options);
+    std::vector<uint32_t> sequences;
+    for (const auto& messageView : view) {
+      sequences.push_back(messageView.message.sequence);
+    }
+    REQUIRE(problems == std::vector{expected});
+    REQUIRE(view.status().code == expected);
+    return sequences;
+  };
+  REQUIRE(read(ReadOrder::FileOrder) == std::vector<uint32_t>{1});
+  REQUIRE(read(ReadOrder::LogTimeOrder) == std::vector<uint32_t>{1});
+  REQUIRE(read(ReadOrder::ReverseLogTimeOrder) == std::vector<uint32_t>{3});
+}
+
+TEST_CASE("A missing schema stops readMessages()", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  writer.open(buffer, opts);
+  mcap::Schema schema("SchemaName", "encoding", "");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "encoding", schema.id);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  WriteMsg(writer, channel.id, 1, 2, 2, std::vector<std::byte>(10));
+  writer.close();
+  // Change the ID of every Schema record. The ID and the length of the name come before the name.
+  const std::string name = schema.name;
+  const auto matches = [](std::byte a, char b) {
+    return a == std::byte(b);
+  };
+  auto& bytes = buffer.buffer;
+  size_t changed = 0;
+  for (auto it = bytes.begin();
+       (it = std::search(it, bytes.end(), name.begin(), name.end(), matches)) != bytes.end();
+       ++it) {
+    *(it - 4 - 2) = std::byte(99);
+    ++changed;
+  }
+  REQUIRE(changed == 2);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  mcap::ReadMessageOptions options;
+  options.readOrder = GENERATE(mcap::ReadMessageOptions::ReadOrder::FileOrder,
+                               mcap::ReadMessageOptions::ReadOrder::LogTimeOrder);
+  std::vector<mcap::StatusCode> problems;
+  const auto onProblem = [&](const mcap::Status& status) {
+    problems.push_back(status.code);
+  };
+  auto view = reader.readMessages(onProblem, options);
+  REQUIRE(view.begin() == view.end());
+  REQUIRE(problems == std::vector{mcap::StatusCode::InvalidSchemaId});
 }
 
 TEST_CASE("A scan for channels checks chunk CRCs when asked to", "[reader]") {
@@ -1941,7 +2049,30 @@ TEST_CASE("LinearMessageView::status()", "[reader]") {
     REQUIRE(view.status().message == reported[0].message);
   }
 
-  SECTION("Missing channel, view keeps the first problem") {
+  SECTION("Malformed message outside a chunk stops the read") {
+    Buffer buffer;
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions opts("test");
+    opts.noChunking = true;
+    writer.open(buffer, opts);
+    mcap::Channel channel("topic", "encoding", 0);
+    writer.addChannel(channel);
+    WriteMsg(writer, channel.id, 1, 1, 1, std::vector<std::byte>(8));
+    // Too short to hold the fields of a Message.
+    const std::array<std::byte, 1 + 8 + 2> malformed{std::byte(mcap::OpCode::Message),
+                                                     std::byte(2)};
+    buffer.handleWrite(malformed.data(), malformed.size());
+    WriteMsg(writer, channel.id, 2, 2, 2, std::vector<std::byte>(8));
+    writer.close();
+
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    auto view = reader.readMessages();
+    REQUIRE(countMessages(view) == 1);
+    REQUIRE(view.status().code == mcap::StatusCode::InvalidRecord);
+  }
+
+  SECTION("Missing channel stops the read") {
     Buffer buffer;
     writeFile(buffer, 2, true);
     mcap::McapReader reader;
@@ -1968,10 +2099,8 @@ TEST_CASE("LinearMessageView::status()", "[reader]") {
     };
     auto view = reader.readMessages(onProblem);
     REQUIRE(countMessages(view) == 0);
-    REQUIRE(reported.size() == 2);
+    REQUIRE(reported.size() == 1);
     REQUIRE(reported[0].code == mcap::StatusCode::InvalidChannelId);
-    REQUIRE(reported[1].code == mcap::StatusCode::InvalidChannelId);
-    REQUIRE(reported[0].message != reported[1].message);
     REQUIRE(view.status().code == mcap::StatusCode::InvalidChannelId);
     REQUIRE(view.status().message == reported[0].message);
   }

@@ -22,7 +22,8 @@ enum struct ReadSummaryMethod {
    * @brief Parse the Summary section to produce seeking indexes and summary
    * statistics. If the Summary section is not present or corrupt, a failure
    * Status is returned and the seeking indexes and summary statistics are not
-   * populated.
+   * populated. If the Summary section omits channels or schemas, later reads can
+   * stop at a message that needs them. ForceScan finds them.
    */
   NoFallbackScan,
   /**
@@ -352,9 +353,8 @@ public:
   ReadOrder readOrder = ReadOrder::FileOrder;
   /**
    * @brief Check the CRC of each chunk before returning its messages. A chunk that does not match
-   * is reported as a problem with `StatusCode::InvalidCRC`, and none of its messages are returned.
-   * After that, FileOrder continues with the next chunk, and the log time orders stop. Chunks
-   * without a CRC are not checked.
+   * stops the iteration with `StatusCode::InvalidCRC`, and none of its messages are returned.
+   * Chunks without a CRC are not checked.
    *
    * If the Summary section is missing or incomplete, the log time orders first scan the file, and
    * that scan checks CRCs too. If one does not match, no messages are returned. Channels and
@@ -468,9 +468,9 @@ public:
    * If the reader has not been opened, the returned view is empty and its
    * `status()` reports `NotOpen`. Problems encountered while iterating are
    * also recorded on the view, so `status()` can be checked after iteration
-   * to find out whether the read completed without problems. A record that
-   * cannot be read stops the iteration, in either read order; messages after
-   * it are not returned.
+   * to find out whether the read completed without problems. The first problem
+   * stops the iteration, in every read order; messages after it are not
+   * returned. To recover messages from a damaged file, use `mcap recover`.
    */
   LinearMessageView readMessages();
   /**
@@ -480,22 +480,22 @@ public:
    * `status()` reports `NotOpen`. Problems encountered while iterating are
    * delivered to `onProblem` and also recorded on the view, so `status()` can
    * be checked after iteration to find out whether the read completed without
-   * problems. A record that cannot be read stops the iteration, in either read
-   * order; messages after it are not returned.
+   * problems. The first problem stops the iteration, in every read order;
+   * messages after it are not returned. To recover messages from a damaged
+   * file, use `mcap recover`.
    *
-   * @param onProblem A callback that will be called when a parsing error
-   *   occurs. Problems can either be recoverable, indicating some data could
-   *   not be read, or non-recoverable, stopping the iteration. See
-   *   `LinearMessageView` for what is reported at the end of the input.
+   * @param onProblem A callback that will be called with the problem that
+   *   stopped the iteration, if there was one. See `LinearMessageView` for
+   *   what is reported at the end of the input.
    */
   LinearMessageView readMessages(const ProblemCallback& onProblem);
   /**
    * @brief Returns an iterable view with `begin()` and `end()` methods for
    * iterating Messages in the MCAP file.
    * Uses the options from `options` to select the messages that are yielded.
-   * Problems are ignored, including invalid `options` (see
-   * ReadMessageOptions::validate()), which yield an empty view; use
-   * readMessages(onProblem, options) to be notified of them.
+   * The first problem stops the iteration. Check `status()` on the view to find
+   * out about it, or use readMessages(onProblem, options) to be notified.
+   * Invalid `options` (see ReadMessageOptions::validate()) yield an empty view.
    *
    * @param options Options controlling which messages are yielded and in what
    *   order.
@@ -526,9 +526,8 @@ public:
    * `readSummary()`) if allowed by the configuration options and it has not
    * been parsed yet.
    *
-   * @param onProblem A callback that will be called when a parsing error
-   *   occurs. Problems can either be recoverable, indicating some data could
-   *   not be read, or non-recoverable, stopping the iteration.
+   * @param onProblem A callback that will be called with the problem that
+   *   stopped the iteration, if there was one.
    * @param startingAt Start time in nanoseconds (inclusive). Messages before
    *   this time will not be returned.
    * @param endingBefore Optional end time in nanoseconds (exclusive). Messages
@@ -555,12 +554,12 @@ public:
    * same status. Problems encountered while iterating are delivered to
    * `onProblem` and also recorded on the view, so `status()` can be checked
    * after iteration to find out whether the read completed without problems.
-   * A record that cannot be read stops the iteration, in either read order;
-   * messages after it are not returned.
+   * The first problem stops the iteration, in every read order; messages after
+   * it are not returned. To recover messages from a damaged file, use
+   * `mcap recover`.
    *
-   * @param onProblem A callback that will be called when a parsing error
-   *   occurs. Problems can either be recoverable, indicating some data could
-   *   not be read, or non-recoverable, stopping the iteration.
+   * @param onProblem A callback that will be called with the problem that
+   *   stopped the iteration, if there was one.
    * @param options Options controlling which messages are yielded and in what
    *   order.
    */
@@ -1011,6 +1010,9 @@ struct MCAP_PUBLIC LinearMessageView {
       std::optional<MessageView> curMessageView_;
 
     private:
+      // Set when a problem ends the iteration.
+      bool stopped_ = false;
+
       void onMessage(const Message& message, RecordOffset offset);
     };
 

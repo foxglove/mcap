@@ -2049,6 +2049,7 @@ void LinearMessageView::Iterator::Impl::onMessage(const Message& message, Record
       Status{StatusCode::InvalidChannelId,
              internal::StrCat("message at log_time ", message.logTime, " (seq ", message.sequence,
                               ") references missing channel id ", message.channelId)});
+    stopped_ = true;
     return;
   }
 
@@ -2068,6 +2069,7 @@ void LinearMessageView::Iterator::Impl::onMessage(const Message& message, Record
         Status{StatusCode::InvalidSchemaId,
                internal::StrCat("channel ", channel.id, " (", channel.topic,
                                 ") references missing schema id ", channel.schemaId)});
+      stopped_ = true;
       return;
     }
     schema = &schemaIt->second;
@@ -2085,16 +2087,16 @@ void LinearMessageView::Iterator::Impl::increment() {
       // Iterate through records until curMessageView_ gets filled with a value.
       const bool found = recordReader_->next();
 
-      // Surface any problem that may have occurred while reading
-      auto& status = recordReader_->status();
+      // Stop at the first problem, although TypedRecordReader can often continue after it.
+      const auto& status = recordReader_->status();
       if (!status.ok()) {
         view_.reportProblem(status);
+        stopped_ = true;
+      } else if (!found) {
+        view_.reportScanProblem();
       }
 
-      if (!found) {
-        if (status.ok()) {
-          view_.reportScanProblem();
-        }
+      if (!found || stopped_) {
         recordReader_ = std::nullopt;
         return;
       }
@@ -2109,6 +2111,10 @@ void LinearMessageView::Iterator::Impl::increment() {
         if (!status.ok()) {
           view_.reportProblem(status);
         }
+        indexedMessageReader_ = std::nullopt;
+        return;
+      }
+      if (stopped_) {
         indexedMessageReader_ = std::nullopt;
         return;
       }
