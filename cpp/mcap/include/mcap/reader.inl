@@ -691,7 +691,7 @@ std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOption
     // Footer record and the trailing magic bytes, as a streamed read does.
     return {dataStart_, input_->size()};
   }
-  if (chunkIndexes_.empty()) {
+  if (chunkIndexes_.empty() || hasUnchunkedMessages_) {
     return {dataStart_, dataEnd_};
   }
 
@@ -716,7 +716,7 @@ std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
     // Footer record and the trailing magic bytes, as a streamed read does.
     return {dataStart_, input_->size()};
   }
-  if (chunkRanges_.empty()) {
+  if (chunkRanges_.empty() || hasUnchunkedMessages_) {
     return {dataStart_, dataEnd_};
   }
 

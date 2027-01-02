@@ -540,8 +540,9 @@ public:
    * iterate all messages in the given time range. If `readSummary()` has been
    * successfully called and the recording contains Chunk records, this range
    * will be narrowed to Chunk records that contain messages in the given time
-   * range. Otherwise, this range will be the entire Data section if the Data
-   * End record has been found or the entire file otherwise.
+   * range, unless a scan of the file found messages outside of chunks. Otherwise,
+   * this range will be the entire Data section if the Data End record has been
+   * found or the entire file otherwise.
    *
    * This method is automatically used by `readMessages()`, and only needs to be
    * called directly if the caller is manually constructing an iterator.
@@ -681,7 +682,7 @@ private:
 
   void reset_();
   // The span of the indexed chunks overlapping `options`' time range, or the whole data
-  // section without a summary.
+  // section without a summary or when a scan found messages outside of chunks.
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
   Status readSummarySection_(IReadable& reader);
   Status readSummaryFromScan_(IReadable& reader);
