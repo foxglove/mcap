@@ -27,7 +27,7 @@ class RecordReader {
   }
 
   func readMagic() throws -> Bool {
-    if offset + 8 < buffer.count {
+    if offset + 8 <= buffer.count {
       let prefix = buffer[offset ..< offset + 8]
       if !mcapMagic.elementsEqual(prefix) {
         throw MCAPReadError.invalidMagic(actual: Array(prefix))
