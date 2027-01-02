@@ -100,7 +100,7 @@ pub enum McapError {
     BadDataCrc { saved: u32, calculated: u32 },
     #[error("Summary section CRC failed (expected {saved:08X}, got {calculated:08X})")]
     BadSummaryCrc { saved: u32, calculated: u32 },
-    #[error("Index offset and length didn't point to the expected record type")]
+    #[error("Index does not match the record it points to")]
     BadIndex,
     #[error("end time cannot come before start time")]
     EndBeforeStart,
