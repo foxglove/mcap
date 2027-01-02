@@ -360,6 +360,23 @@ ZSTD_CCtx_s* ZStdCreateContext(CompressionLevel level) {
   return context;
 }
 
+void ZStdSetThreads(ZSTD_CCtx_s* context, uint32_t threads, uint64_t chunkSize) {
+  if (threads == 0) {
+    return;
+  }
+  // zstd raises smaller jobs to this size (ZSTDMT_JOBSIZE_MIN). It also starts every worker up
+  // front, so ask for no more workers than a chunk can have jobs.
+  constexpr uint64_t minJobSize = 512 * 1024;
+  constexpr uint64_t maxParam = std::numeric_limits<int>::max();
+  const uint64_t workers = std::min<uint64_t>({threads, chunkSize / minJobSize + 1, maxParam});
+  ZSTD_CCtx_setParameter(context, ZSTD_c_nbWorkers, static_cast<int>(workers));
+  // zstd's default job size is at least 1 MiB, which would compress a default-sized chunk as a
+  // single job on one thread. Split the chunk into one job per worker instead. A job size of 0
+  // would mean "use the default".
+  const uint64_t jobSize = std::clamp<uint64_t>(chunkSize / workers, 1, maxParam);
+  ZSTD_CCtx_setParameter(context, ZSTD_c_jobSize, static_cast<int>(jobSize));
+}
+
 void ZStdCompress(ZSTD_CCtx_s* context, const std::byte* data, size_t size,
                   std::vector<std::byte>& compressed) {
   const auto dstCapacity = ZSTD_compressBound(size);
@@ -524,6 +541,7 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
 #ifndef MCAP_COMPRESSION_NO_ZSTD
   if (compression_ == Compression::Zstd) {
     zstdContext_.reset(internal::ZStdCreateContext(options.compressionLevel));
+    internal::ZStdSetThreads(zstdContext_.get(), options.compressionThreads, chunkSize_);
   }
 #endif
   writer.crcEnabled = options.enableDataCRC;
