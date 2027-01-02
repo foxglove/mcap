@@ -43,7 +43,7 @@ function generateFile(
   const channelMessageCounts = new Map<number, bigint>();
 
   function finishChunk() {
-    if (!chunk || chunk.numMessages === 0) {
+    if (!chunk || chunk.buffer.byteLength === 0) {
       return;
     }
     const chunkStartOffset = BigInt(builder.length);

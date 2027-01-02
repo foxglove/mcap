@@ -170,7 +170,15 @@ async function runMalformedFileTest(
         continue;
       }
       const expected = expectedMessages.join(", ");
-      const actual = messagesBeforeError(error).join(", ");
+      let actual: string;
+      try {
+        actual = messagesBeforeError(error).join(", ");
+      } catch {
+        // The program stopped without writing what it had read.
+        console.error(`Error: unexpected failure on ${filePath}:`, error);
+        hadError = true;
+        continue;
+      }
       if (actual !== expected) {
         console.error(
           `Error: expected messages [${expected}] before the error in ${filePath}, got [${actual}]`,
