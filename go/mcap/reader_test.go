@@ -1943,7 +1943,11 @@ func TestValidatingChunkOfOneGiB(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, writer.WriteHeader(&Header{}))
 	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
-	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	// Random data does not compress, so that a declared size of 1 GiB is possible for this chunk.
+	data := make([]byte, 64*1024)
+	_, err = rand.Read(data)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: data}))
 	require.NoError(t, writer.Close())
 	// Only the declared size is 1 GiB. Reaching the mismatch means that the buffer was allocated.
 	sizeField := buf.Bytes()[writer.ChunkIndexes[0].ChunkStartOffset+9+8+8:]
