@@ -202,10 +202,11 @@ def test_ros_decoder_ignores_locale_encoding(monkeypatch: pytest.MonkeyPatch):
 
 def test_ros_decoder_returns_installed_genpy_messages():
     genpy = pytest.importorskip("genpy")
-    decoder = DecoderFactory().decoder_for(
-        "ros1", Schema(id=1, data=b"time value", encoding="ros1msg", name="test_msgs/T")
-    )
-    assert decoder is not None
-    msg = decoder(bytes(8))
-    assert isinstance(msg, genpy.Message)
+    for data in (b"int32 value", b"time value"):
+        decoder = DecoderFactory().decoder_for(
+            "ros1", Schema(id=1, data=data, encoding="ros1msg", name="test_msgs/Good")
+        )
+        assert decoder is not None
+        msg = decoder(bytes(8))
+        assert isinstance(msg, genpy.Message)
     assert isinstance(msg.value, genpy.Time)
