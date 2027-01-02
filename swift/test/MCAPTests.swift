@@ -32,6 +32,31 @@ struct MCAPTests {
   }
 
   @Test
+  func footerOffsetsAreZeroWithoutSummaryRecords() async throws {
+    let buffer = Buffer()
+    let options = MCAPWriter.Options(
+      useStatistics: false,
+      useChunks: false,
+      repeatSchemas: false,
+      repeatChannels: false
+    )
+    let writer = MCAPWriter(buffer, options)
+    await writer.start()
+    let channel = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    await writer.addMessage(Message(channelID: channel, sequence: 0, logTime: 1, publishTime: 1, data: Data()))
+    await writer.end()
+
+    let reader = MCAPStreamedReader()
+    reader.append(buffer.data)
+    var footer: Footer?
+    while let record = try reader.nextRecord() {
+      footer = record as? Footer
+    }
+    #expect(footer?.summaryStart == 0)
+    #expect(footer?.summaryOffsetStart == 0)
+  }
+
+  @Test
   func validatesChunkCRC() async throws {
     var buffer = Data()
     buffer.append(mcapMagic)
