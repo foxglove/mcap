@@ -235,7 +235,8 @@ class StreamReader:
                 yield record
             if isinstance(record, Footer):
                 self._footer = record
-                read_magic(self._stream)
+                if not self._skip_magic:
+                    read_magic(self._stream)
 
     def _read_record(self, opcode: int, length: int) -> Optional[McapRecord]:
         # Messages first: in an unchunked file they are almost every record.
