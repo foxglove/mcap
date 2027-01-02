@@ -35,6 +35,8 @@ There are several python packages; updating any follows a similar process.
 2. Tag a release matching `releases/python/PACKAGE/vX.Y.Z`
    - For example, `releases/python/mcap/v1.2.3`
 
+The tag version must match the package's `__version__`; CI fails the release if they differ.
+
 ## TypeScript
 
 There are several TS packages; updating any follows a similar process.
