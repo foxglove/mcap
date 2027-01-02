@@ -2,6 +2,7 @@ import { crc32 } from "@foxglove/crc";
 
 import McapByteReader from "./McapByteReader.ts";
 import { MCAP_MAGIC } from "./constants.ts";
+import { isPossibleChunkSize } from "./isPossibleChunkSize.ts";
 import { parseMagic, parseRecord } from "./parse.ts";
 import type {
   Channel,
@@ -303,6 +304,11 @@ export default class McapStreamReader {
             const decompress = this.#decompressHandlers[record.compression];
             if (!decompress) {
               throw this.#errorWithLibrary(`Unsupported compression ${record.compression}`);
+            }
+            if (!isPossibleChunkSize(record)) {
+              throw this.#errorWithLibrary(
+                `${buffer.byteLength} bytes of ${record.compression} data cannot decompress to ${record.uncompressedSize} bytes`,
+              );
             }
             buffer = decompress(buffer, record.uncompressedSize);
           }
