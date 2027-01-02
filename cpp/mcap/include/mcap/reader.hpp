@@ -3,8 +3,10 @@
 #include "read_job_queue.hpp"
 #include "types.hpp"
 #include "visibility.hpp"
+#include <cassert>
 #include <cstdio>
 #include <fstream>
+#include <iostream>  // Not used here, but programs rely on this header to include it.
 #include <map>
 #include <memory>
 #include <optional>
