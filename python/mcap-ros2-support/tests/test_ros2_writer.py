@@ -4,6 +4,7 @@ from io import BytesIO
 
 import numpy as np
 import pytest
+from mcap_ros2._dynamic import serialize_dynamic
 from mcap_ros2.decoder import DecoderFactory
 from mcap_ros2.writer import Writer as Ros2Writer
 
@@ -569,3 +570,61 @@ def test_register_same_msgdef_again():
     messages = list(read_ros2_messages(output))
     assert [m.decoded_message.data for m in messages] == [0, 1, 2]
     assert len({(m.schema.id, m.channel.id) for m in messages}) == 1
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    ["int8", "int16", "int32", "int64", "uint16", "uint32", "uint64"]
+    + ["float32", "float64"],
+)
+@pytest.mark.parametrize("shape", ["[]", "[3]", "[6]", "[<=3]"])
+def test_write_numeric_arrays_match_list(field_type: str, shape: str):
+    # The fields before and after the array check its alignment and length
+    msgdef = f"uint8 before\n{field_type}{shape} data\nuint8 after"
+    encode = serialize_dynamic("test_msgs/Values", msgdef)["test_msgs/Values"]
+    for count in (0, 4):
+        values = np.arange(1, count + 1, dtype=field_type)
+        # Arrays must encode like a list, whether they are copied or converted
+        expected = encode({"before": 1, "data": values.tolist(), "after": 2})
+        for data in (
+            values,
+            np.repeat(values, 2)[::2],
+            values.astype(values.dtype.str.replace("<", ">")),
+            array(values.dtype.char, values.tolist()),
+        ):
+            assert encode({"before": 1, "data": data, "after": 2}) == expected
+
+
+def test_write_empty_array_is_not_aligned():
+    msgdef = "float64[] data\nuint8 after"
+    encode = serialize_dynamic("test_msgs/Values", msgdef)["test_msgs/Values"]
+    for data in ([], np.array([], dtype=np.float64)):
+        assert encode({"data": data, "after": 2})[4:] == struct.pack("<IB", 0, 2)
+
+
+def test_write_short_fixed_size_list():
+    decoded = _write_one("int32[3] values", {"values": [1, None]})
+    assert decoded.values == [1, 0, 0]
+
+
+def test_write_numpy_array_of_other_type():
+    encode = serialize_dynamic("test_msgs/Values", "int32[] data")["test_msgs/Values"]
+    for dtype in (np.float32, np.float64):
+        data = np.array([1.9, -2.0], dtype=dtype)
+        assert encode({"data": data}) == encode({"data": [1, -2]})
+    with pytest.raises(struct.error):
+        encode({"data": np.array([2**31], dtype=np.int64)})
+
+
+def test_write_numpy_subclass_converts_each_element():
+    class Scaled(np.ndarray):
+        def __iter__(self):
+            return (10 * value for value in super().__iter__())
+
+    encode = serialize_dynamic("test_msgs/Values", "int32[] data")["test_msgs/Values"]
+    scaled = np.array([1, 2], dtype=np.int32).view(Scaled)
+    assert encode({"data": scaled}) == encode({"data": [10, 20]})
+
+    masked = np.ma.masked_array(np.array([1, 2], dtype=np.int32), mask=[False, True])
+    with pytest.raises(np.ma.MaskError):
+        encode({"data": masked})
