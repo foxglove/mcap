@@ -594,11 +594,13 @@ impl IndexedReaderOptions {
     /// By default, all topics will be yielded.
     ///
     /// Topics are matched against the channels in the [`Summary`](crate::Summary) given to the
-    /// reader. Messages on a channel that it does not contain are not yielded. To detect such a
-    /// channel, look for a key in
-    /// [`ChunkIndex::message_index_offsets`](crate::records::ChunkIndex::message_index_offsets)
-    /// that is not in [`Summary::channels`](crate::Summary::channels). To read such a file, leave
-    /// this option unset and filter the messages by topic instead.
+    /// reader. Messages on a channel that it does not contain are not yielded. The summary may lack
+    /// a channel if a chunk index has no
+    /// [`message_index_offsets`](crate::records::ChunkIndex::message_index_offsets), or has a key
+    /// there that is not in [`Summary::channels`](crate::Summary::channels). The topic of such a
+    /// channel is recorded only in the data section, so read the file with
+    /// [`MessageReader`](super::MessageReader), which yields each message with its channel, and
+    /// filter by topic there.
     pub fn include_topics<T: IntoIterator<Item = impl Into<String>>>(mut self, topics: T) -> Self {
         self.include_topics = Some(topics.into_iter().map(|p| p.into()).collect());
         self
