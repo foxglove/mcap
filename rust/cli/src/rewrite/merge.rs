@@ -373,7 +373,8 @@ impl IndexedInputMessageReader {
         while let Some(event) = self.reader.next_event() {
             match event.with_context(|| format!("failed to read indexed '{}'", self.name))? {
                 mcap::sans_io::IndexedReadEvent::ReadChunkRequest { offset, length } => {
-                    byte_source::service_indexed_chunk(&mut self.reader, source, offset, length)?;
+                    byte_source::service_indexed_chunk(&mut self.reader, source, offset, length)
+                        .with_context(|| format!("failed to read indexed '{}'", self.name))?;
                 }
                 mcap::sans_io::IndexedReadEvent::Message { header, data } => {
                     let channel = self
@@ -1336,6 +1337,7 @@ mod tests {
 
         let err = merge_bytes(&[("left", input.as_slice())], CoalesceChannels::Auto, false)
             .expect_err("a corrupt chunk must fail the merge");
+        assert!(format!("{err:#}").contains("'left'"), "{err:?}");
         assert!(
             err.chain().any(|cause| matches!(
                 cause.downcast_ref::<mcap::McapError>(),
