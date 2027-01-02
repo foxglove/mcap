@@ -1,7 +1,7 @@
 import { crc32 } from "@foxglove/crc";
 
 import McapByteReader from "./McapByteReader.ts";
-import { isKnownOpcode, MCAP_MAGIC, Opcode } from "./constants.ts";
+import { MCAP_MAGIC, Opcode } from "./constants.ts";
 import type { McapMagic, TypedMcapRecord } from "./types.ts";
 
 /**
@@ -38,7 +38,8 @@ export function parseRecord(
     return undefined;
   }
   const start = reader.offset;
-  const opcode = reader.uint8();
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- raw byte from the file; unknown opcodes reach the default case
+  const opcode: Opcode = reader.uint8();
   const recordLength = reader.uint64();
 
   if (recordLength > Number.MAX_SAFE_INTEGER) {
@@ -52,62 +53,73 @@ export function parseRecord(
     return undefined;
   }
 
-  // Message and unknown records already read strictly within recordLengthNum bytes;
-  // keep Message off the bounded-view path since it is the hot path.
-  if (!isKnownOpcode(opcode)) {
-    return parseUnknown(reader, recordLengthNum, opcode);
-  }
-  if (opcode === Opcode.MESSAGE) {
-    return parseMessage(reader, recordLengthNum);
-  }
-
-  // Slice a zero-copy view of this record's content so individual parsers cannot read past
-  // recordLengthNum into subsequent bytes in the buffer.
-  const recordBytes = reader.u8ArrayBorrow(recordLengthNum);
-  const recordReader = new McapByteReader(
-    new DataView(recordBytes.buffer, recordBytes.byteOffset, recordBytes.byteLength),
-  );
-
+  // Most field parsers only check the bounds of the buffer, so a damaged record can make them read
+  // into the next record or off the end of the buffer.
+  const end = reader.offset + recordLengthNum;
+  let result: TypedMcapRecord | undefined;
   try {
-    switch (opcode) {
-      case Opcode.HEADER:
-        return parseHeader(recordReader);
-      case Opcode.FOOTER:
-        return parseFooter(recordReader);
-      case Opcode.SCHEMA:
-        return parseSchema(recordReader);
-      case Opcode.CHANNEL:
-        return parseChannel(recordReader);
-      case Opcode.CHUNK:
-        return parseChunk(recordReader);
-      case Opcode.MESSAGE_INDEX:
-        return parseMessageIndex(recordReader);
-      case Opcode.CHUNK_INDEX:
-        return parseChunkIndex(recordReader);
-      case Opcode.ATTACHMENT:
-        return parseAttachment(recordReader, validateCrcs);
-      case Opcode.ATTACHMENT_INDEX:
-        return parseAttachmentIndex(recordReader);
-      case Opcode.STATISTICS:
-        return parseStatistics(recordReader);
-      case Opcode.METADATA:
-        return parseMetadata(recordReader);
-      case Opcode.METADATA_INDEX:
-        return parseMetadataIndex(recordReader);
-      case Opcode.SUMMARY_OFFSET:
-        return parseSummaryOffset(recordReader);
-      case Opcode.DATA_END:
-        return parseDataEnd(recordReader);
-    }
+    result = parseRecordContent(reader, opcode, recordLengthNum, validateCrcs);
   } catch (err) {
-    if (err instanceof RangeError) {
-      throw new Error(
-        `Record (opcode 0x${opcode
-          .toString(16)
-          .padStart(2, "0")}) content length ${recordLengthNum} is too short`,
-      );
+    // Fixed-size fields are at most 8 bytes. A RangeError with at least that many left is not
+    // from reading off the end, e.g. it can be a failed allocation.
+    if (!(err instanceof RangeError) || reader.bytesRemaining() >= 8) {
+      throw err;
     }
-    throw err;
+  }
+  if (!result || reader.offset > end) {
+    throw new Error(
+      `Fields of record with opcode 0x${opcode.toString(
+        16,
+      )} exceed the record length ${recordLengthNum}`,
+    );
+  }
+  // Skip any extra content after the known fields
+  reader.offset = end;
+
+  return result;
+}
+
+function parseRecordContent(
+  reader: McapByteReader,
+  opcode: Opcode,
+  recordLength: number,
+  // NOTE: internal function in the hot path, (de)structuring  args would be wasteful, acceptable perf/clarity tradeoff
+  // eslint-disable-next-line @foxglove/no-boolean-parameters
+  validateCrcs: boolean,
+): TypedMcapRecord {
+  switch (opcode) {
+    case Opcode.HEADER:
+      return parseHeader(reader);
+    case Opcode.FOOTER:
+      return parseFooter(reader);
+    case Opcode.SCHEMA:
+      return parseSchema(reader, recordLength);
+    case Opcode.CHANNEL:
+      return parseChannel(reader);
+    case Opcode.MESSAGE:
+      return parseMessage(reader, recordLength);
+    case Opcode.CHUNK:
+      return parseChunk(reader, recordLength);
+    case Opcode.MESSAGE_INDEX:
+      return parseMessageIndex(reader);
+    case Opcode.CHUNK_INDEX:
+      return parseChunkIndex(reader);
+    case Opcode.ATTACHMENT:
+      return parseAttachment(reader, recordLength, validateCrcs);
+    case Opcode.ATTACHMENT_INDEX:
+      return parseAttachmentIndex(reader);
+    case Opcode.STATISTICS:
+      return parseStatistics(reader);
+    case Opcode.METADATA:
+      return parseMetadata(reader);
+    case Opcode.METADATA_INDEX:
+      return parseMetadataIndex(reader);
+    case Opcode.SUMMARY_OFFSET:
+      return parseSummaryOffset(reader);
+    case Opcode.DATA_END:
+      return parseDataEnd(reader);
+    default:
+      return parseUnknown(reader, recordLength, opcode);
   }
 }
 
@@ -142,12 +154,14 @@ function parseFooter(reader: McapByteReader): TypedMcapRecord {
   };
 }
 
-function parseSchema(reader: McapByteReader): TypedMcapRecord {
+function parseSchema(reader: McapByteReader, recordLength: number): TypedMcapRecord {
+  const start = reader.offset;
   const id = reader.uint16();
   const name = reader.string();
   const encoding = reader.string();
   const dataLen = reader.uint32();
-  if (reader.bytesRemaining() < dataLen) {
+  const end = reader.offset;
+  if (recordLength - (end - start) < dataLen) {
     throw new Error(`Schema data length ${dataLen} exceeds bounds of record`);
   }
   const data = reader.u8ArrayCopy(dataLen);
@@ -203,17 +217,20 @@ function parseMessage(reader: McapByteReader, recordLength: number): TypedMcapRe
   };
 }
 
-function parseChunk(reader: McapByteReader): TypedMcapRecord {
+function parseChunk(reader: McapByteReader, recordLength: number): TypedMcapRecord {
+  const start = reader.offset;
   const startTime = reader.uint64();
   const endTime = reader.uint64();
   const uncompressedSize = reader.uint64();
   const uncompressedCrc = reader.uint32();
   const compression = reader.string();
-  const recordsByteLength = reader.uint64();
-  if (recordsByteLength > BigInt(reader.bytesRemaining())) {
+  const recordsByteLength = Number(reader.uint64());
+  const end = reader.offset;
+  const prefixSize = end - start;
+  if (recordsByteLength + prefixSize > recordLength) {
     throw new Error("Chunk records length exceeds remaining record size");
   }
-  const records = reader.u8ArrayCopy(Number(recordsByteLength));
+  const records = reader.u8ArrayCopy(recordsByteLength);
   return {
     type: "Chunk",
     messageStartTime: startTime,
@@ -267,10 +284,12 @@ function parseChunkIndex(reader: McapByteReader): TypedMcapRecord {
 
 function parseAttachment(
   reader: McapByteReader,
+  recordLength: number,
   // NOTE: internal function in the hot path, (de)structuring  args would be wasteful, acceptable perf/clarity tradeoff
   // eslint-disable-next-line @foxglove/no-boolean-parameters
   validateCrcs: boolean,
 ): TypedMcapRecord {
+  const startOffset = reader.offset;
   const logTime = reader.uint64();
   const createTime = reader.uint64();
   const name = reader.string();
@@ -280,16 +299,17 @@ function parseAttachment(
   if (BigInt(reader.offset) + dataLen > Number.MAX_SAFE_INTEGER) {
     throw new Error(`Attachment too large: ${dataLen}`);
   }
-  if (Number(dataLen) + 4 /*crc*/ > reader.bytesRemaining()) {
+  if (reader.offset + Number(dataLen) + 4 /*crc*/ > startOffset + recordLength) {
     throw new Error(`Attachment data length ${dataLen} exceeds bounds of record`);
   }
   const data = reader.u8ArrayCopy(Number(dataLen));
-  const crcLength = reader.offset;
+  const crcLength = reader.offset - startOffset;
   const expectedCrc = reader.uint32();
   if (validateCrcs && expectedCrc !== 0) {
-    reader.offset = 0;
+    reader.offset = startOffset;
     const fullData = reader.u8ArrayBorrow(crcLength);
     const actualCrc = crc32(fullData);
+    reader.offset = startOffset + crcLength + 4;
     if (actualCrc !== expectedCrc) {
       throw new Error(`Attachment CRC32 mismatch: expected ${expectedCrc}, actual ${actualCrc}`);
     }
