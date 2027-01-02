@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
 #  include <array>
 #  include <condition_variable>
 #  include <deque>
@@ -154,7 +154,7 @@ uint64_t FileReader::read(std::byte** output, uint64_t offset, uint64_t size) {
 }
 
 bool FileReader::supportsConcurrentRead() const {
-#if defined MCAP_ENABLE_THREADS && !defined _WIN32
+#if !defined MCAP_NO_THREADS && !defined _WIN32
   return sizeof(off_t) >= sizeof(offset_type) && fileno(file_) >= 0;
 #else
   return false;
@@ -162,7 +162,7 @@ bool FileReader::supportsConcurrentRead() const {
 }
 
 uint64_t FileReader::readInto(std::byte* output, uint64_t offset, uint64_t size) {
-#if defined MCAP_ENABLE_THREADS && !defined _WIN32
+#if !defined MCAP_NO_THREADS && !defined _WIN32
   if (supportsConcurrentRead()) {
     uint64_t bytesRead = 0;
     size = offset < size_ ? std::min(size, size_ - offset) : 0;
@@ -2214,12 +2214,6 @@ bool operator!=(const LinearMessageView::Iterator& a, const LinearMessageView::I
 }
 
 Status ReadMessageOptions::validate() const {
-#ifndef MCAP_ENABLE_THREADS
-  if (decompressionThreads > 0) {
-    return Status(StatusCode::InvalidMessageReadOptions,
-                  "decompressionThreads requires MCAP_ENABLE_THREADS");
-  }
-#endif
   // Only a strictly crossed range is an error; an empty range is valid. Compare the first log
   // time the lower bound admits with the first one the upper bound rejects, as if one more
   // timestamp existed past MaxTime: a lower bound that admits nothing sits there, and so does
@@ -2456,7 +2450,7 @@ Status IndexedMessageReader::scanChunkForMessages(ChunkSlot& chunkSlot) const {
   return status;
 }
 
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
 // Loads the next chunks of an IndexedMessageReader on other threads. The public methods are called
 // on the thread that uses the reader.
 struct internal::ChunkPrefetcher {
@@ -2512,7 +2506,7 @@ struct internal::ChunkPrefetcher {
       load(item, reader_.decompressor_);
       lock.lock();
     }
-    itemsSize_ -= item.size;
+    itemsSize_ -= countedSize(item);
     spares_.back() = std::move(items_.front());
     items_.pop_front();
     if (item.loaded) {
@@ -2548,6 +2542,12 @@ private:
   static constexpr size_t MaxTaskItems = 32;
   static constexpr uint64_t RecordHeaderSize = 1 + 8;
 
+  // A chunk of TaskSize or more fills a task. The size comes from the file, so adding it up as it is
+  // could overflow.
+  static uint64_t countedSize(const Item& item) {
+    return std::min(item.size, TaskSize);
+  }
+
   void addItems() {
     const size_t threadCount = reader_.options_.decompressionThreads;
     std::vector<std::unique_ptr<Item>> added;
@@ -2576,13 +2576,13 @@ private:
         spares_.pop_back();
       }
       prepare(*item, *job);
-      addedSize += item->size;
+      addedSize += countedSize(*item);
       added.push_back(std::move(item));
     }
     {
       const std::lock_guard<std::mutex> lock(mutex_);
       for (auto& item : added) {
-        const uint64_t size = item->size;
+        const uint64_t size = countedSize(*item);
         items_.push_back(std::move(item));
         itemsSize_ += size;
         ++unstartedItems_;
@@ -2645,7 +2645,7 @@ private:
       uint64_t taskSize = 0;
       while (unstartedItems_ > 0 && taskSize < TaskSize && count < task.size()) {
         task[count] = items_[items_.size() - unstartedItems_].get();
-        taskSize += task[count]->size;
+        taskSize += countedSize(*task[count]);
         ++count;
         --unstartedItems_;
       }
@@ -2729,7 +2729,7 @@ private:
 #endif
 
 void McapReader::stopPrefetchers_() {
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
   for (const auto& weak : prefetchers_) {
     if (const auto prefetcher = weak.lock()) {
       prefetcher->stop();
@@ -2788,7 +2788,7 @@ bool IndexedMessageReader::next() {
     const size_t chunkReaderIndex = findFreeChunkSlot();
     auto& chunkSlot = chunkSlots_[chunkReaderIndex];
     bool loaded = false;
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
     // There is no data source after McapReader::close().
     if (options_.decompressionThreads > 0 && mcapReader_.dataSource()) {
       if (!prefetcher_) {
@@ -2808,7 +2808,7 @@ bool IndexedMessageReader::next() {
     }
 #endif
     const auto decompressChunkJob = queue_.popChunk();
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
     if (prefetcher_) {
       prefetcher_->start();
     }

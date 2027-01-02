@@ -7,13 +7,14 @@
 #include <cassert>
 #include <cstdio>
 #include <fstream>
-#include <iostream>  // Not used here, but programs rely on this header to include it.
+#include <iostream>  // Not used here, but programs may rely on this header to include it.
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>  // Not used here either.
 #include <vector>
 
 namespace mcap {
@@ -116,8 +117,8 @@ public:
   uint64_t size() const override;
   uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override;
   /**
-   * @brief True if the library was compiled with `MCAP_ENABLE_THREADS` and the FILE* supports
-   * positional reads. Always false on Windows.
+   * @brief True if the FILE* supports positional reads. Always false on Windows and if the library
+   * was compiled with `MCAP_NO_THREADS`.
    */
   bool supportsConcurrentRead() const override;
   uint64_t readInto(std::byte* output, uint64_t offset, uint64_t size) override;
@@ -406,12 +407,11 @@ public:
    * another file. Until then, the data source passed to `McapReader::open()` has to stay valid,
    * also between messages.
    *
-   * This helps most with zstd and with chunks of 100 KB or more. With smaller chunks, it can be
-   * slower than 0.
+   * This helps most with zstd and with chunks of 100 KB or more, and can also help with large
+   * uncompressed chunks. With smaller chunks, it can be slower than 0.
    *
-   * Requires `MCAP_ENABLE_THREADS` to be defined where `MCAP_IMPLEMENTATION` is, and linking with
-   * the platform's thread library. Without it, `readMessages()` reports an error for any value
-   * other than 0.
+   * This has no effect if the library is compiled with `MCAP_NO_THREADS`. Otherwise, link with the
+   * platform's thread library.
    */
   uint32_t decompressionThreads = 0;
   /**

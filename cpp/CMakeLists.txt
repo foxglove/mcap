@@ -35,13 +35,14 @@ option(MCAP_BUILD_DOCS "Build the translation unit used to generate the API docs
 option(MCAP_INSTALL "Generate install rules for mcap" ${MCAP_IS_TOP_LEVEL})
 option(MCAP_COMPRESSION_NO_LZ4 "Build mcap without LZ4 support" OFF)
 option(MCAP_COMPRESSION_NO_ZSTD "Build mcap without zstd support" OFF)
+option(MCAP_NO_THREADS "Build mcap without thread support" OFF)
 
 # Prepend so a parent project's FindLZ4/FindZstd cannot shadow ours.
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 # ---------------------------------------------------------------------------
 # The library: header-only, so an INTERFACE target carrying the include
-# directory, the language standard, and the compression dependencies.
+# directory, the language standard, and the dependencies.
 # ---------------------------------------------------------------------------
 add_library(mcap INTERFACE)
 add_library(mcap::mcap ALIAS mcap)
@@ -63,6 +64,13 @@ if(MCAP_COMPRESSION_NO_ZSTD)
 else()
   find_package(Zstd MODULE REQUIRED)
   target_link_libraries(mcap INTERFACE Zstd::Zstd)
+endif()
+
+if(MCAP_NO_THREADS)
+  target_compile_definitions(mcap INTERFACE MCAP_NO_THREADS)
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(mcap INTERFACE Threads::Threads)
 endif()
 
 # ---------------------------------------------------------------------------

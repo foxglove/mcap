@@ -1323,7 +1323,7 @@ TEST_CASE("IndexedMessageReader can go on after a damaged chunk", "[reader]") {
   REQUIRE(reader.chunkIndexes().size() == 3);
   mcap::ReadMessageOptions options;
   options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
   options.decompressionThreads = GENERATE(0, 2);
 #endif
   std::vector<uint32_t> sequences;
@@ -3482,7 +3482,7 @@ TEST_CASE("FileReader reads into a buffer", "[reader]") {
   const std::string data = "0123456789";
   REQUIRE(std::fwrite(data.data(), 1, data.size(), file) == data.size());
   mcap::FileReader reader(file);
-#if defined MCAP_ENABLE_THREADS && !defined _WIN32
+#if !defined MCAP_NO_THREADS && !defined _WIN32
   REQUIRE(reader.supportsConcurrentRead());
 #else
   REQUIRE(!reader.supportsConcurrentRead());
@@ -3504,7 +3504,7 @@ TEST_CASE("FileReader reads into a buffer", "[reader]") {
   std::fclose(file);
 }
 
-#ifdef MCAP_ENABLE_THREADS
+#ifndef MCAP_NO_THREADS
 // Overwrites the previous read's bytes on every read, as IReadable allows, and checks that calls to
 // read() stay on the thread that created it.
 struct StrictReadable : mcap::IReadable {
@@ -3514,6 +3514,7 @@ struct StrictReadable : mcap::IReadable {
   std::optional<mcap::ByteOffset> throwAt;
   bool concurrentRead;
   std::atomic<size_t> concurrentReads = 0;
+  size_t reads = 0;
 
   StrictReadable(const std::vector<std::byte>& file_, bool concurrentRead_)
       : file(file_)
@@ -3542,6 +3543,7 @@ struct StrictReadable : mcap::IReadable {
     if (throwAt && offset <= *throwAt && *throwAt < offset + size) {
       throw std::runtime_error("read failed");
     }
+    ++reads;
     std::fill(buffer.begin(), buffer.end(), std::byte(0xff));
     if (offset + size > file.size()) {
       return 0;
@@ -3681,6 +3683,55 @@ TEST_CASE("decompressionThreads does not change the result of a read", "[reader]
   }
 }
 
+TEST_CASE("decompressionThreads load few chunks ahead if the chunk indexes are wrong", "[reader]") {
+  Buffer file;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions writerOptions("");
+  writerOptions.compression = mcap::Compression::None;
+  writerOptions.chunkSize = 1;
+  writer.open(file, writerOptions);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(100000);
+  for (uint32_t i = 0; i < 50; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, data);
+  }
+  writer.close();
+
+  const auto countReads = [&] {
+    StrictReadable source(file.buffer, false);
+    mcap::McapReader reader;
+    requireOk(reader.open(source));
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    mcap::ReadMessageOptions options;
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+    options.decompressionThreads = 2;
+    auto view = reader.readMessages(requireOk, options);
+    REQUIRE(view.begin()->message.sequence == 0);
+    return source.reads;
+  };
+  const size_t expected = countReads();
+
+  // Set the last field, the uncompressed size, of all chunk indexes but the first to its maximum.
+  mcap::McapReader reader;
+  requireOk(reader.open(file));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  size_t chunkIndexes = 0;
+  for (auto offset = reader.footer()->summaryStart; offset + 9 < file.buffer.size();) {
+    const auto size = mcap::internal::ParseUint64(&file.buffer[offset + 1]);
+    if (mcap::OpCode(file.buffer[offset]) == mcap::OpCode::Footer) {
+      break;
+    }
+    offset += 9 + size;
+    if (mcap::OpCode(file.buffer[offset - size - 9]) == mcap::OpCode::ChunkIndex &&
+        ++chunkIndexes > 1) {
+      std::fill_n(file.buffer.begin() + std::ptrdiff_t(offset) - 8, 8, std::byte(0xff));
+    }
+  }
+  REQUIRE(chunkIndexes == 50);
+  REQUIRE(countReads() == expected);
+}
+
 TEST_CASE("decompressionThreads do not use the data source after close()", "[reader]") {
   // A file opened by name is closed by close().
   const bool byName = GENERATE(false, true);
@@ -3734,10 +3785,30 @@ TEST_CASE("decompressionThreads do not use the data source after close()", "[rea
 }
 
 #else
-TEST_CASE("decompressionThreads is rejected without thread support", "[reader]") {
+TEST_CASE("decompressionThreads has no effect without thread support", "[reader]") {
+  Buffer file;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions writerOptions("");
+  writerOptions.compression = mcap::Compression::None;
+  writerOptions.chunkSize = 1;
+  writer.open(file, writerOptions);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  for (uint32_t i = 0; i < 10; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, {});
+  }
+  writer.close();
+
+  mcap::McapReader reader;
+  requireOk(reader.open(file));
   mcap::ReadMessageOptions options;
-  options.decompressionThreads = 1;
-  REQUIRE(options.validate().code == mcap::StatusCode::InvalidMessageReadOptions);
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.decompressionThreads = 2;
+  uint32_t count = 0;
+  for (const auto& view : reader.readMessages(requireOk, options)) {
+    REQUIRE(view.message.sequence == count++);
+  }
+  REQUIRE(count == 10);
 }
 #endif
 
