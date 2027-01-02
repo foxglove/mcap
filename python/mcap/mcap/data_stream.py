@@ -69,7 +69,7 @@ class ReadDataStream:
         else:
             raise RuntimeError("requested checksum where calculate_crc == false")
 
-    def reset_crc(self) -> None:
+    def reset_checksum(self):
         self._crc = 0
 
     def read1(self) -> int:

@@ -13,9 +13,6 @@ MESSAGE_RECORD = struct.Struct("<BQHIQQ")  # cspell:disable-line
 # The fields that follow the opcode and length inside a record.
 MESSAGE_FIELDS = struct.Struct("<HIQQ")  # cspell:disable-line
 MESSAGE_FIELDS_SIZE = MESSAGE_FIELDS.size
-_U32 = struct.Struct("<I")
-_U64 = struct.Struct("<Q")
-_U64_PAIR = struct.Struct("<QQ")
 
 
 @dataclass
@@ -48,43 +45,27 @@ class Attachment(McapRecord):
         stream.write4(zlib.crc32(data[9:-4]))
 
     @staticmethod
-    def _read_with_crc(
-        stream: ReadDataStream, calculate_crc: bool = False
-    ) -> Tuple["Attachment", int, int]:
-        header = stream.read(16)
-        log_time, create_time = _U64_PAIR.unpack(header)
-        name_len_bytes = stream.read(4)
-        (name_len,) = _U32.unpack(name_len_bytes)
-        name_bytes = stream.read(name_len)
-        media_type_len_bytes = stream.read(4)
-        (media_type_len,) = _U32.unpack(media_type_len_bytes)
-        media_type_bytes = stream.read(media_type_len)
-        data_len_bytes = stream.read(8)
-        (data_len,) = _U64.unpack(data_len_bytes)
-        data = stream.read(data_len)
-        crc = stream.read4()
-        calculated_crc = 0
-        if calculate_crc and crc != 0:
-            calculated_crc = zlib.crc32(header)
-            calculated_crc = zlib.crc32(name_len_bytes, calculated_crc)
-            calculated_crc = zlib.crc32(name_bytes, calculated_crc)
-            calculated_crc = zlib.crc32(media_type_len_bytes, calculated_crc)
-            calculated_crc = zlib.crc32(media_type_bytes, calculated_crc)
-            calculated_crc = zlib.crc32(data_len_bytes, calculated_crc)
-            calculated_crc = zlib.crc32(data, calculated_crc)
-        attachment = Attachment(
-            create_time=create_time,
-            log_time=log_time,
-            name=str(name_bytes, "utf-8"),
-            media_type=str(media_type_bytes, "utf-8"),
-            data=data,
-        )
-        return attachment, crc, calculated_crc
+    def read(stream: ReadDataStream):
+        attachment = Attachment._read_without_crc(stream)
+        stream.read4()  # skip crc
+        return attachment
 
     @staticmethod
-    def read(stream: ReadDataStream):
-        attachment, _, _ = Attachment._read_with_crc(stream)
-        return attachment
+    def _read_without_crc(stream: ReadDataStream):
+        """Reads every field up to the CRC, which covers exactly these bytes."""
+        log_time = stream.read8()
+        create_time = stream.read8()
+        name = stream.read_prefixed_string()
+        media_type = stream.read_prefixed_string()
+        data_length = stream.read8()
+        data = stream.read(data_length)
+        return Attachment(
+            create_time=create_time,
+            log_time=log_time,
+            name=name,
+            media_type=media_type,
+            data=data,
+        )
 
 
 @dataclass
