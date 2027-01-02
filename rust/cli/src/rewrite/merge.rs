@@ -353,7 +353,9 @@ impl IndexedInputMessageReader {
     fn new(input_idx: usize, input: &InputRef, summary: mcap::Summary) -> Result<Self> {
         let reader = mcap::sans_io::IndexedReader::new_with_options(
             &summary,
+            // Reject a damaged chunk instead of copying it out with a fresh, valid CRC.
             mcap::sans_io::IndexedReaderOptions::new()
+                .with_validate_chunk_crcs(true)
                 .with_order(mcap::sans_io::indexed_reader::ReadOrder::LogTime),
         )
         .with_context(|| format!("failed to create indexed reader for '{}'", input.name))?;
@@ -1297,6 +1299,39 @@ mod tests {
             ],
             true,
         );
+        common::corrupt_first_chunk_message(&mut input);
+
+        let err = merge_bytes(&[("left", input.as_slice())], CoalesceChannels::Auto, false)
+            .expect_err("a corrupt chunk must fail the merge");
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<mcap::McapError>(),
+                Some(mcap::McapError::BadChunkCrc { .. })
+            )),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn merge_rejects_a_corrupt_chunk_in_an_indexed_input() {
+        let mut writer = mcap::WriteOptions::new()
+            .compression(None)
+            .create(Cursor::new(Vec::new()))
+            .expect("writer");
+        let channel_id = writer
+            .add_channel(0, "/left", "json", &BTreeMap::new())
+            .expect("channel");
+        let header = MessageHeader {
+            channel_id,
+            sequence: 0,
+            log_time: 1,
+            publish_time: 1,
+        };
+        writer
+            .write_to_known_channel(&header, &[1])
+            .expect("message");
+        writer.finish().expect("finish");
+        let mut input = writer.into_inner().into_inner();
         common::corrupt_first_chunk_message(&mut input);
 
         let err = merge_bytes(&[("left", input.as_slice())], CoalesceChannels::Auto, false)
