@@ -190,7 +190,7 @@ impl Doctor {
                 }
             }
         }
-        if reader.failed() {
+        if reader.ended_with_error() {
             // The reader ended on an error it could not resume from, before the end of the
             // file.
             self.scan_stopped_early = true;
