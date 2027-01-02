@@ -78,7 +78,7 @@ class Writer:
     :param repeat_schemas: Repeat schemas at the end of the file.
     :param use_chunking: Group data in chunks.
     :param use_statistics: Write statistics record.
-    :param use_summary_offsets: Write summary offset records.
+    :param use_summary_offsets: Write summary offset records if there are summary records.
     """
 
     def __init__(
@@ -351,10 +351,11 @@ class Writer:
 
         summary_offset_start = (
             summary_start + summary_builder.count
-            if self.__use_summary_offsets and self.__summary_offsets
+            if self.__use_summary_offsets and summary_builder.count
             else 0
         )
-        if self.__use_summary_offsets:
+        # With no summary records, every group is empty and needs no offset.
+        if summary_offset_start:
             for offset in self.__summary_offsets:
                 offset.write(summary_builder)
 
