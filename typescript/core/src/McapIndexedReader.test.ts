@@ -1,9 +1,10 @@
 import { crc32 } from "@foxglove/crc";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ChunkBuilder } from "./ChunkBuilder.ts";
 import { McapIndexedReader } from "./McapIndexedReader.ts";
 import { McapRecordBuilder } from "./McapRecordBuilder.ts";
+import McapStreamReader from "./McapStreamReader.ts";
 import { McapWriter } from "./McapWriter.ts";
 import { TempBuffer } from "./TempBuffer.ts";
 import { MCAP_MAGIC, Opcode } from "./constants.ts";
@@ -1865,6 +1866,50 @@ describe("McapIndexedReader", () => {
       /Incorrect chunk uncompressed size/,
     );
   });
+
+  it.each([
+    { compression: "zstd", uncompressedSize: 1n << 30n },
+    { compression: "zstd", uncompressedSize: (1n << 64n) - 1n },
+    { compression: "lz4", uncompressedSize: 1n << 30n },
+    { compression: "lz4", uncompressedSize: (1n << 64n) - 1n },
+  ])(
+    "rejects impossible uncompressedSize $uncompressedSize before calling the $compression handler",
+    async ({ compression, uncompressedSize }) => {
+      const records = new Uint8Array(100);
+      const builder = new McapRecordBuilder();
+      builder.writeMagic();
+      builder.writeHeader({ profile: "", library: "" });
+      const chunkStartOffset = BigInt(builder.length);
+      const chunk = { messageStartTime: 0n, messageEndTime: 0n, uncompressedSize, compression };
+      const chunkLength = builder.writeChunk({ ...chunk, uncompressedCrc: 0, records });
+      builder.writeDataEnd({ dataSectionCrc: 0 });
+      const summaryStart = BigInt(builder.length);
+      builder.writeChunkIndex({
+        ...chunk,
+        chunkStartOffset,
+        chunkLength,
+        messageIndexOffsets: new Map(),
+        messageIndexLength: 0n,
+        compressedSize: BigInt(records.byteLength),
+      });
+      builder.writeFooter({ summaryStart, summaryOffsetStart: 0n, summaryCrc: 0 });
+      builder.writeMagic();
+
+      const handler = vi.fn(() => new Uint8Array());
+      const decompressHandlers = { [compression]: handler };
+      const indexedReader = await McapIndexedReader.Initialize({
+        readable: makeReadable(builder.buffer),
+        decompressHandlers,
+      });
+      await expect(collect(indexedReader.readMessages())).rejects.toThrow(/cannot decompress to/);
+
+      const streamReader = new McapStreamReader({ decompressHandlers });
+      streamReader.append(builder.buffer);
+      expect(streamReader.nextRecord()?.type).toBe("Header");
+      expect(() => streamReader.nextRecord()).toThrow(/cannot decompress to/);
+      expect(handler).not.toHaveBeenCalled();
+    },
+  );
 
   it("throws when reading messages from a file without chunks", async () => {
     const tempBuffer = new TempBuffer();
