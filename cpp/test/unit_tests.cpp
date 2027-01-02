@@ -455,6 +455,46 @@ TEST_CASE("McapWriter::write()", "[writer]") {
   }
 }
 
+#if !defined(MCAP_COMPRESSION_NO_LZ4) && !defined(MCAP_COMPRESSION_NO_ZSTD)
+TEST_CASE("An impossible uncompressed size is rejected before it is allocated", "[reader]") {
+  const std::vector<std::byte> compressed(100);
+  const uint64_t size = GENERATE(uint64_t(1) << 40, std::numeric_limits<uint64_t>::max());
+  mcap::ByteArray output;
+  mcap::LZ4Reader lz4;
+  REQUIRE(lz4.decompressAll(compressed.data(), compressed.size(), size, &output).code ==
+          mcap::StatusCode::DecompressionSizeMismatch);
+  REQUIRE(
+    mcap::ZStdReader::DecompressAll(compressed.data(), compressed.size(), size, &output).code ==
+    mcap::StatusCode::DecompressionSizeMismatch);
+}
+
+TEST_CASE("The most compressible chunks still decompress", "[reader]") {
+  // Zeros come close to the highest ratio that each format allows.
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = GENERATE(mcap::Compression::Lz4, mcap::Compression::Zstd);
+  opts.compressionLevel = mcap::CompressionLevel::Slowest;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(32 * 1024 * 1024);
+  WriteMsg(writer, channel.id, 0, 1, 1, data);
+  writer.close();
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  auto view = reader.readMessages();
+  int messages = 0;
+  for (const auto& message : view) {
+    REQUIRE(message.message.dataSize == data.size());
+    ++messages;
+  }
+  requireOk(view.status());
+  REQUIRE(messages == 1);
+}
+#endif
+
 TEST_CASE("A truncated file is reported after its messages", "[reader]") {
   Buffer buffer;
   mcap::McapWriter writer;

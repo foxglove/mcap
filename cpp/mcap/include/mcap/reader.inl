@@ -15,6 +15,23 @@ bool CompareChunkIndexes(const ChunkIndex& a, const ChunkIndex& b) {
   return a.chunkStartOffset < b.chunkStartOffset;
 }
 
+namespace internal {
+
+// A chunk's uncompressed size comes from the file, so this checks that the format could produce it
+// from `compressedSize` bytes before a buffer of that size is allocated. `maxRatio` is the most
+// bytes that one compressed byte can decompress to.
+inline Status CheckUncompressedSize(const std::string_view compression, uint64_t compressedSize,
+                                    uint64_t uncompressedSize, uint64_t maxRatio) {
+  if (uncompressedSize / maxRatio > compressedSize) {
+    return Status{StatusCode::DecompressionSizeMismatch,
+                  StrCat(compressedSize, " bytes of ", compression, " data cannot decompress to ",
+                         uncompressedSize, " bytes")};
+  }
+  return Status();
+}
+
+}  // namespace internal
+
 // BufferReader ////////////////////////////////////////////////////////////////
 
 void BufferReader::reset(const std::byte* data, uint64_t size, uint64_t uncompressedSize) {
@@ -201,7 +218,12 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
   if (!decompressionContext_) {
     return status_;
   }
-  auto result = Status();
+  // Each byte of a match length adds at most 255 bytes.
+  auto result = internal::CheckUncompressedSize("lz4", compressedSize, uncompressedSize, 255);
+  if (!result.ok()) {
+    output->clear();
+    return result;
+  }
   // Allocate space for the uncompressed data
   output->resize(uncompressedSize);
 
@@ -268,7 +290,13 @@ Status ZStdReader::status() const {
 
 Status ZStdReader::DecompressAll(const std::byte* data, uint64_t compressedSize,
                                  uint64_t uncompressedSize, ByteArray* output) {
-  auto result = Status();
+  // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
+  auto result =
+    internal::CheckUncompressedSize("zstd", compressedSize, uncompressedSize, 128 * 1024 / 4);
+  if (!result.ok()) {
+    output->clear();
+    return result;
+  }
 
   // Allocate space for the decompressed data
   output->resize(uncompressedSize);
