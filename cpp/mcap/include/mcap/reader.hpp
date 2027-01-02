@@ -400,7 +400,7 @@ public:
    * calling thread. The threads also read the chunks if the data source supports it, see
    * `IReadable::supportsConcurrentRead()`. Otherwise, all reads stay on the calling thread.
    *
-   * Up to this many chunks are held in memory, both as they are in the file and decompressed, in
+   * About this many chunks are held in memory, both as they are in the file and decompressed, in
    * addition to those being read. If chunks are small, it is as many as hold 64 KiB per thread.
    *
    * The threads stop when the iterator is destroyed and when the McapReader is closed or opens

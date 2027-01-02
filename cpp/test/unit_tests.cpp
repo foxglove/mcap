@@ -3515,6 +3515,7 @@ struct StrictReadable : mcap::IReadable {
   bool concurrentRead;
   std::atomic<size_t> concurrentReads = 0;
   size_t reads = 0;
+  std::atomic<bool> readOnOtherThread = false;
 
   StrictReadable(const std::vector<std::byte>& file_, bool concurrentRead_)
       : file(file_)
@@ -3538,7 +3539,8 @@ struct StrictReadable : mcap::IReadable {
   }
   uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
     if (std::this_thread::get_id() != thread) {
-      throw std::logic_error("read on another thread");
+      readOnOtherThread = true;
+      return 0;
     }
     if (throwAt && offset <= *throwAt && *throwAt < offset + size) {
       throw std::runtime_error("read failed");
@@ -3597,12 +3599,15 @@ TEST_CASE("decompressionThreads does not change the result of a read", "[reader]
   std::optional<mcap::ByteOffset> throwAt;
   bool validateChunkCRCs = false;
   size_t stopAfter = std::numeric_limits<size_t>::max();
+  size_t readsWithoutThreads = 0;
+  bool validFile = false;
   const auto read = [&](uint32_t threads, bool filter) {
     StrictReadable source(file.buffer, concurrentRead);
     mcap::McapReader reader;
     requireOk(reader.open(source));
     requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
     source.throwAt = throwAt;
+    source.reads = 0;
     mcap::ReadMessageOptions options;
     options.readOrder = order;
     options.decompressionThreads = threads;
@@ -3631,7 +3636,14 @@ TEST_CASE("decompressionThreads does not change the result of a read", "[reader]
     } catch (const std::exception& e) {
       result.exception = e.what();
     }
+    REQUIRE(!source.readOnOtherThread);
     REQUIRE((source.concurrentReads > 0) == (concurrentRead && threads > 0));
+    if (threads == 0) {
+      readsWithoutThreads = source.reads;
+    } else if (validFile) {
+      // A chunk that the threads could not load would be read again.
+      REQUIRE(source.reads == (concurrentRead ? 0 : readsWithoutThreads));
+    }
     return result;
   };
   const auto requireSameResult = [&](bool filter) {
@@ -3643,6 +3655,7 @@ TEST_CASE("decompressionThreads does not change the result of a read", "[reader]
   };
 
   SECTION("valid file") {
+    validFile = true;
     REQUIRE(requireSameResult(false).sequences.size() == 2000);
     REQUIRE(requireSameResult(true).sequences.size() > 100);
   }
