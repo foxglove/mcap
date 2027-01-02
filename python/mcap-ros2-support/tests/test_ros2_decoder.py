@@ -68,6 +68,27 @@ def test_ros2_decoder_char_is_unsigned():
     assert decoder(b"\x00\x01\x00\x00\xc8").data == 200
 
 
+def test_ros2_decoder_builtin_time_and_duration_fallback():
+    # Neither builtin_interfaces type has a nested definition, so both use the
+    # built-in fallback.
+    schema = Schema(
+        id=1,
+        name="test_msgs/msg/Timing",
+        encoding="ros2msg",
+        data=b"builtin_interfaces/Time stamp\nbuiltin_interfaces/Duration elapsed",
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    msg = decoder(b"\x00\x01\x00\x00" + struct.pack("<iIiI", 1, 2, -3, 4))
+    assert (msg.stamp.sec, msg.stamp.nanosec) == (1, 2)
+    assert (msg.elapsed.sec, msg.elapsed.nanosec) == (-3, 4)
+    assert type(msg.stamp).__name__ == "Time"
+    assert msg.stamp._type == "builtin_interfaces/Time"
+    assert type(msg.elapsed).__name__ == "Duration"
+    assert msg.elapsed._type == "builtin_interfaces/Duration"
+    assert type(msg.stamp) is not type(msg.elapsed)
+    assert repr(msg.elapsed).startswith("Duration(")
+
+
 def test_ros2_decoder_recursive_type():
     schema = Schema(
         id=1,
