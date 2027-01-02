@@ -421,6 +421,11 @@ public:
    * summarization and random access. This method will automatically be called
    * upon requesting summary data or first seek if Summary section parsing is
    * allowed by the configuration options.
+   *
+   * If the file ends before a scan reaches a DataEnd record, for example because the file is
+   * truncated, this still returns Success with what the scan found. The problem is passed to
+   * `onProblem`. Views from `readMessages()` also report it after their messages, unless another
+   * problem ended them. A scan that finds a record it cannot parse fails.
    */
   Status readSummary(
     ReadSummaryMethod method, const ProblemCallback& onProblem = [](const Status&) {});
@@ -671,6 +676,8 @@ private:
   bool parsedSummary_ = false;
   // Set when a scan for the summary finds a message outside of a chunk.
   bool hasUnchunkedMessages_ = false;
+  // Why the scan for the summary stopped before the end of the data section, if it did.
+  Status scanStatus_;
 
   void reset_();
   // The span of the indexed chunks overlapping `options`' time range, or the whole data
@@ -868,7 +875,9 @@ private:
  * order read made before the summary has been read runs to the end of the
  * input, through the Footer record and the trailing magic bytes, and reports
  * a problem to the `ProblemCallback` if the input ends before them or they
- * are wrong, so a truncated file is reported after its last message.
+ * are wrong, so a truncated file is reported after its last message. A read that
+ * uses a summary made by scanning the file also reports that the scan did not
+ * reach a DataEnd record.
  */
 struct MCAP_PUBLIC LinearMessageView {
   struct MCAP_PUBLIC Iterator {
@@ -953,6 +962,10 @@ private:
   /// Records `status` as the view status if no problem has been recorded yet, then invokes the
   /// ProblemCallback.
   void reportProblem(const Status& status);
+
+  /// Reports the problem that stopped the scan for the summary early, if there was one. The
+  /// messages after that point, if any, are missing from the view.
+  void reportScanProblem();
 
   McapReader& mcapReader_;
   ByteOffset dataStart_;
