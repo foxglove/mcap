@@ -481,7 +481,8 @@ public:
    *
    * @param msg Message to add.
    * @return A non-zero error code on failure.
-   * @throws std::system_error if writing to a file or std::ostream fails.
+   * @throws std::system_error if writing to a file or std::ostream fails. All messages in
+   *   the current chunk are then lost.
    */
   Status write(const Message& message);
 
@@ -497,7 +498,8 @@ public:
    *   payload.
    * @param payloadCount Number of spans in `payload`.
    * @return A non-zero error code on failure.
-   * @throws std::system_error if writing to a file or std::ostream fails.
+   * @throws std::system_error if writing to a file or std::ostream fails. All messages in
+   *   the current chunk are then lost.
    */
   Status write(const MessageHeader& header, const ByteSpan* payload, std::size_t payloadCount);
 
@@ -553,7 +555,8 @@ public:
   /**
    * @brief finishes the current chunk in progress and writes it to the file, if a chunk
    * is in progress.
-   * @throws std::system_error if writing to a file or std::ostream fails.
+   * @throws std::system_error if writing to a file or std::ostream fails. All messages in
+   *   the current chunk are then lost.
    */
   void closeLastChunk();
 
@@ -622,6 +625,7 @@ private:
   bool compressChunk();
   void writeChunk(IWritable& output);
   void writeChunkRecords(IWritable& output);
+  void writeEndOfFile();
   void resetChunk();
   Status writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
                          std::size_t payloadCount, uint32_t& crc);

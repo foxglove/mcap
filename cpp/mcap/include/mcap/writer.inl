@@ -625,14 +625,17 @@ void McapWriter::close() {
   if (!opened_ || !output_) {
     return;
   }
-  // Reset the writer even if one of the writes below throws.
-  struct Terminate {
-    McapWriter& writer;
-    ~Terminate() {
-      writer.terminate();
-    }
-  } terminateOnExit{*this};
+  // Reset the writer even if writing the end of the file throws.
+  try {
+    writeEndOfFile();
+  } catch (...) {
+    terminate();
+    throw;
+  }
+  terminate();
+}
 
+void McapWriter::writeEndOfFile() {
   closeLastChunk();
 
   auto& fileOutput = *output_;
@@ -1001,12 +1004,22 @@ bool McapWriter::compressChunk() {
 
 void McapWriter::writeChunk(IWritable& output) {
   // Start a new chunk even if writing this one throws. Otherwise it would keep growing if the caller
-  // goes on writing messages. This is not done in a destructor, because GCC 13 drops some of the
-  // assignments there when it optimizes.
+  // goes on writing messages.
+  // Don't do this in a destructor. GCC 13 and 14 drop assignments there when they optimize, if
+  // they come before a loop and the destructor runs because of an exception.
   try {
     writeChunkRecords(output);
   } catch (...) {
     resetChunk();
+    // Later messages still need the schemas and channels that may have been in the lost chunk.
+    internal::ChunkBufferWriter chunkOutput(uncompressedChunk_);
+    for (const SchemaId schemaId : writtenSchemas_) {
+      uncompressedSize_ += write(chunkOutput, schemas_[schemaId - 1]);
+    }
+    for (const auto& [channelId, messageCount] : statistics_.channelMessageCounts) {
+      (void)messageCount;
+      uncompressedSize_ += write(chunkOutput, channels_[channelId - 1]);
+    }
     throw;
   }
   resetChunk();
@@ -1065,7 +1078,7 @@ void McapWriter::writeChunkRecords(IWritable& output) {
 
   if (!options_.noChunkIndex) {
     // Create a chunk index record
-    auto& chunkIndexRecord = chunkIndex_.emplace_back();
+    ChunkIndex chunkIndexRecord;
 
     const uint64_t messageIndexOffset = output.size();
     if (!options_.noMessageIndex) {
@@ -1093,6 +1106,7 @@ void McapWriter::writeChunkRecords(IWritable& output) {
     chunkIndexRecord.compression = compressionStr;
     chunkIndexRecord.compressedSize = compressedSize;
     chunkIndexRecord.uncompressedSize = uncompressedSize;
+    chunkIndex_.push_back(std::move(chunkIndexRecord));
   } else if (!options_.noMessageIndex) {
     // Write the message index records
     for (auto& messageIndex : currentMessageIndex_) {

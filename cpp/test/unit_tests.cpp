@@ -425,6 +425,51 @@ TEST_CASE("A chunk that could not be written does not keep growing", "[writer]")
   REQUIRE(output.largestWrite < 2000);
 }
 
+TEST_CASE("Messages can be written after a chunk was lost", "[writer]") {
+  struct Output final : mcap::IWritable {
+    Buffer buffer;
+    bool fail = false;
+    void handleWrite(const std::byte* data, uint64_t size) override {
+      if (fail) {
+        throw std::runtime_error("disk full");
+      }
+      buffer.write(data, size);
+    }
+    void end() override {}
+    uint64_t size() const override {
+      return buffer.size();
+    }
+  } output;
+  mcap::McapWriterOptions options("");
+  options.chunkSize = 1000;
+  options.noSummary = true;
+  mcap::McapWriter writer;
+  writer.open(output, options);
+  mcap::Schema schema("schema", "encoding", "data");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "encoding", schema.id);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(1000);
+  output.fail = true;
+  REQUIRE_THROWS(WriteMsg(writer, channel.id, 0, 0, 0, data));
+  output.fail = false;
+  WriteMsg(writer, channel.id, 1, 1, 1, data);
+  writer.close();
+
+  // The schema and channel were first written in the lost chunk.
+  mcap::McapReader reader;
+  requireOk(reader.open(output.buffer));
+  size_t messageCount = 0;
+  for (const auto& view : reader.readMessages([](const mcap::Status& status) {
+         FAIL(status.message);
+       })) {
+    REQUIRE(view.message.sequence == 1);
+    REQUIRE(view.schema->name == "schema");
+    ++messageCount;
+  }
+  REQUIRE(messageCount == 1);
+}
+
 TEST_CASE("internal::Parse*()", "[reader]") {
   SECTION("uint64_t") {
     const std::array<std::byte, 8> input = {std::byte(0xef), std::byte(0xcd), std::byte(0xab),
