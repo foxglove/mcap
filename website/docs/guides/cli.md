@@ -230,13 +230,9 @@ mcap filter demo.mcap --topic /tf --topic /diagnostics -o selected.mcap
 `--last-per-channel-topic-regex` can be used with any selection and only adds
 messages from the selected channels.
 
-**Migrating from the old `cat --topic` alias.** `--topic A,B` now selects a single
-topic named `A,B`. To select two topics, use `--topic A --topic B` or the existing
-`cat --topics A,B`. For CSV, run one export per topic. When the channel definitions
-it reads confirm that the literal name is absent, `cat` prints a migration hint.
-`--topic ''` selects a topic with an empty name. Remove the flag to include all
-topics. The comma-separated `cat --topics` option retains its behavior and cannot
-be combined with `--topic`.
+`cat --topics A,B` takes a comma-separated list instead, and cannot be combined
+with `--topic`. In version 0.4, `cat --topic` was an alias for `--topics`.
+`--topic A,B` now selects a single topic named `A,B`.
 
 ### Entering timestamps
 

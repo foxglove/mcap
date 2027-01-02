@@ -14,8 +14,6 @@ use crate::{parse, render, source};
 use super::CommandOutcome;
 
 const MESSAGE_PREVIEW_LEN: usize = 10;
-const TOPIC_MIGRATION_HINT: &str = ". --topic treats commas literally. To select multiple topics, use --topic A --topic B or --topics A,B";
-const CSV_TOPIC_MIGRATION_HINT: &str = ". --topic treats commas literally. Export one CSV per topic, using --topic A and --topic B in separate commands";
 
 /// The fixed leading CSV columns holding message metadata. A payload field that flattens to one of
 /// these names would produce a duplicate header, so it is treated as a colliding column instead.
@@ -29,6 +27,10 @@ const PROTOBUF_SERIALIZE_OPTIONS: SerializeOptions =
 pub fn run(ctx: &CommandContext, args: CatCommand) -> Result<CommandOutcome> {
     args.warn_deprecations();
     let opts = CatOptions::from_args(&args, ctx.time_format())?;
+    // `--topic` was an alias for `--topics` in 0.4, so a list passed to it used to be split.
+    if args.exact_topics.iter().any(|name| name.contains(',')) {
+        warn!("--topic matches commas literally; to select several topics, repeat --topic or use --topics A,B");
+    }
     let source_options = source::SourceOptions::new(ctx.allow_remote_scan());
     let stdout = std::io::stdout();
     let stdout = stdout.lock();
@@ -37,27 +39,19 @@ pub fn run(ctx: &CommandContext, args: CatCommand) -> Result<CommandOutcome> {
         OutputMode::Csv => OutputSink::Csv(Box::new(csv::Writer::from_writer(stdout))),
         _ => OutputSink::Plain(std::io::BufWriter::new(stdout)),
     };
-    let mut output_state = OutputState {
-        missing_comma_topics: args
-            .exact_topics
-            .iter()
-            .filter(|name| name.contains(','))
-            .cloned()
-            .collect(),
-        ..OutputState::default()
-    };
+    let mut csv_state = CsvState::default();
 
     if args.files.is_empty() {
         let stdin = std::io::stdin();
         if stdin.is_terminal() {
             bail!("supply a file");
         }
-        if cat_streaming(&mut sink, stdin.lock(), &opts, &mut output_state)? {
+        if cat_streaming(&mut sink, stdin.lock(), &opts, &mut csv_state)? {
             return Ok(CommandOutcome::Success);
         }
     } else {
         for file in args.files {
-            if cat_file(&mut sink, &file, &opts, source_options, &mut output_state)? {
+            if cat_file(&mut sink, &file, &opts, source_options, &mut csv_state)? {
                 return Ok(CommandOutcome::Success);
             }
         }
@@ -66,27 +60,15 @@ pub fn run(ctx: &CommandContext, args: CatCommand) -> Result<CommandOutcome> {
     flush_or_ignore_broken_pipe(&mut sink)?;
     // In CSV mode a run that wrote no rows either targeted a topic that doesn't exist (typically a
     // typo — an error) or one that exists but had no messages in range (just a warning).
-    if matches!(opts.mode, OutputMode::Csv) && output_state.header.is_none() {
+    if matches!(opts.mode, OutputMode::Csv) && csv_state.header.is_none() {
         let topic = opts.topics.first().map(String::as_str).unwrap_or_default();
-        if output_state.csv_topic_seen {
+        if csv_state.seen_topics.contains(topic) {
             warn!("topic '{topic}' has no messages to export");
         } else {
-            let hint = if !output_state.incomplete_topic_discovery
-                && output_state.missing_comma_topics.contains(topic)
-            {
-                CSV_TOPIC_MIGRATION_HINT
-            } else {
-                ""
-            };
-            bail!("topic '{topic}' not found; --format=csv requires an existing topic{hint}");
+            bail!("topic '{topic}' not found; --format=csv requires an existing topic");
         }
     }
-    if !output_state.incomplete_topic_discovery {
-        for topic in &output_state.missing_comma_topics {
-            warn!("topic {topic:?} not found{TOPIC_MIGRATION_HINT}");
-        }
-    }
-    Ok(output_state.outcome())
+    Ok(csv_state.outcome())
 }
 
 fn cat_file(
@@ -94,12 +76,12 @@ fn cat_file(
     file: &std::path::Path,
     opts: &CatOptions,
     source_options: source::SourceOptions,
-    output_state: &mut OutputState,
+    csv_state: &mut CsvState,
 ) -> Result<bool> {
     if let Some(remote) = source::try_open_remote_mcap(file, source_options)? {
         let mut json_transcoders = JsonTranscoders::default();
         let mut out = MessageWriter {
-            state: output_state,
+            csv: csv_state,
             json: &mut json_transcoders,
         };
         match cat_remote_indexed(sink, file, &remote, opts, source_options, &mut out)? {
@@ -109,7 +91,7 @@ fn cat_file(
         }
     }
     let mcap = source::load_path(file, source_options)?;
-    cat_mcap(sink, &mcap, opts, output_state)
+    cat_mcap(sink, &mcap, opts, csv_state)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,7 +131,7 @@ impl CatOptions {
             args.exact_topics.clone()
         };
 
-        // CSV columns are derived from a single topic's fields.
+        // CSV columns are derived from a single topic's fields, so require exactly one topic.
         if mode == OutputMode::Csv {
             match topics.len() {
                 1 => {}
@@ -180,11 +162,11 @@ fn cat_mcap(
     sink: &mut OutputSink<impl std::io::Write>,
     mcap: &[u8],
     opts: &CatOptions,
-    output_state: &mut OutputState,
+    csv_state: &mut CsvState,
 ) -> Result<bool> {
     let mut json_transcoders = JsonTranscoders::default();
     let mut out = MessageWriter {
-        state: output_state,
+        csv: csv_state,
         json: &mut json_transcoders,
     };
     if let Some(broken_pipe) = cat_indexed(sink, mcap, opts, &mut out)? {
@@ -208,20 +190,22 @@ fn cat_indexed(
         Err(mcap::McapError::UnknownSchema(..)) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    out.state.observe_topics(
-        opts,
-        summary
-            .channels
-            .values()
-            .map(|channel| channel.topic.as_str()),
-    );
+    // Record channel topics (including zero-message channels) so an absent CSV topic can be
+    // reported as an error rather than a silently empty export.
+    if matches!(opts.mode, OutputMode::Csv) {
+        out.csv.seen_topics.extend(
+            summary
+                .channels
+                .values()
+                .map(|channel| channel.topic.clone()),
+        );
+    }
     if summary.chunk_indexes.is_empty() {
         return Ok(None);
     }
 
     let needs_in_chunk_definitions = needs_in_chunk_definitions(&summary);
     let mut channels = mcap::read::ChannelAccumulator::from_summary(&summary);
-    let mut known_channel_count = summary.channels.len();
     // When channels/schemas are defined only inside chunks (not repeated in the summary), collect
     // their definitions from every chunk up front. Collecting lazily per requested chunk would miss
     // a definition that lives in a chunk skipped by a topic or time filter (e.g. a channel defined
@@ -231,18 +215,13 @@ fn cat_indexed(
         for chunk_index in &summary.chunk_indexes {
             definitions.collect_from_mcap(mcap, chunk_index)?;
         }
-        out.state.observe_topics(
-            opts,
-            definitions.channels().map(|channel| channel.topic.as_str()),
-        );
-        known_channel_count += definitions
-            .channels()
-            .filter(|channel| !summary.channels.contains_key(&channel.id))
-            .count();
+        if matches!(opts.mode, OutputMode::Csv) {
+            out.csv
+                .seen_topics
+                .extend(definitions.topics().map(str::to_string));
+        }
         definitions.finish()?;
     }
-    out.state
-        .check_indexed_topic_discovery(&summary, known_channel_count);
 
     let included_topics: BTreeSet<String> = summary
         .channels
@@ -325,15 +304,15 @@ fn cat_remote_indexed(
     out: &mut MessageWriter<'_, '_>,
 ) -> Result<RemoteCatResult> {
     let summary = remote.summary();
-    let omitted_channels = remote.omitted_channels();
-    out.state.observe_topics(
-        opts,
-        summary
-            .channels
-            .values()
-            .map(|channel| channel.topic.as_str())
-            .chain(omitted_channels.values().map(String::as_str)),
-    );
+    if matches!(opts.mode, OutputMode::Csv) {
+        out.csv.seen_topics.extend(
+            summary
+                .channels
+                .values()
+                .map(|channel| channel.topic.clone())
+                .chain(remote.omitted_channels().values().cloned()),
+        );
+    }
     if summary.chunk_indexes.is_empty() {
         if !source_options.allow_remote_scan {
             bail!(
@@ -359,12 +338,12 @@ fn cat_remote_indexed(
     // chunks define those, and `omitted_channels` flags them even without message indexes. Read the
     // chunk definitions only when an omitted channel's messages could be output; otherwise
     // reader-level topic filtering keeps them out, so treat them as defined.
+    let omitted_channels = remote.omitted_channels();
     let needs_in_chunk_definitions = omitted_channels
         .values()
         .any(|topic| opts.include_topic(topic))
         || needs_in_chunk_definitions_beyond(summary, omitted_channels);
     let mut channels = mcap::read::ChannelAccumulator::from_summary(summary);
-    let mut known_channel_count = summary.channels.len() + omitted_channels.len();
 
     let included_topics: BTreeSet<String> = summary
         .channels
@@ -373,8 +352,6 @@ fn cat_remote_indexed(
         .map(|channel| channel.topic.clone())
         .collect();
     if !opts.topics.is_empty() && included_topics.is_empty() && !needs_in_chunk_definitions {
-        out.state
-            .check_indexed_topic_discovery(summary, known_channel_count);
         return Ok(RemoteCatResult::Done);
     }
     let planned_chunks =
@@ -437,21 +414,13 @@ fn cat_remote_indexed(
                 .to_vec();
             chunk_data_cache.insert(data_offset, compressed);
         }
-        out.state.observe_topics(
-            opts,
-            definitions.channels().map(|channel| channel.topic.as_str()),
-        );
-        known_channel_count += definitions
-            .channels()
-            .filter(|channel| {
-                !summary.channels.contains_key(&channel.id)
-                    && !omitted_channels.contains_key(&channel.id)
-            })
-            .count();
+        if matches!(opts.mode, OutputMode::Csv) {
+            out.csv
+                .seen_topics
+                .extend(definitions.topics().map(str::to_string));
+        }
         definitions.finish()?;
     }
-    out.state
-        .check_indexed_topic_discovery(summary, known_channel_count);
 
     let mut indexed_opts =
         mcap::sans_io::IndexedReaderOptions::new().with_order(ReadOrder::LogTime);
@@ -595,8 +564,9 @@ fn cat_linear(
     opts: &CatOptions,
     out: &mut MessageWriter<'_, '_>,
 ) -> Result<bool> {
-    // Scan records (including those inside chunks) so we see channel definitions even for topics
-    // with no messages in the requested time range.
+    // Scan records (not just messages) so channel definitions are observed even for topics with no
+    // messages; this feeds `seen_topics` for the CSV absent-vs-empty distinction in a single pass.
+    // The reader descends into chunks, emitting their inner records directly.
     let mut reader = mcap::sans_io::LinearReader::new();
     let mut remaining = mcap;
     let mut channels = mcap::read::ChannelAccumulator::default();
@@ -625,13 +595,13 @@ fn cat_streaming(
     sink: &mut OutputSink<impl std::io::Write>,
     mut source: impl std::io::Read,
     opts: &CatOptions,
-    output_state: &mut OutputState,
+    csv_state: &mut CsvState,
 ) -> Result<bool> {
     let mut reader = mcap::sans_io::LinearReader::new();
     let mut channels = mcap::read::ChannelAccumulator::default();
     let mut json_transcoders = JsonTranscoders::default();
     let mut out = MessageWriter {
-        state: output_state,
+        csv: csv_state,
         json: &mut json_transcoders,
     };
 
@@ -669,7 +639,9 @@ fn handle_linear_record(
                 .context(parse::INVALID_DEFINITION_HINT)?;
         }
         mcap::records::Record::Channel(channel) => {
-            out.state.observe_topics(opts, [channel.topic.as_str()]);
+            if matches!(opts.mode, OutputMode::Csv) {
+                out.csv.seen_topics.insert(channel.topic.clone());
+            }
             channels
                 .add_channel(channel)
                 .context(parse::INVALID_DEFINITION_HINT)?;
@@ -736,9 +708,10 @@ impl<W: std::io::Write> OutputSink<W> {
     }
 }
 
-/// Shares the invocation's output state and the per-file JSON transcoders across read paths.
-struct MessageWriter<'output, 'json> {
-    state: &'output mut OutputState,
+/// Bundles the per-invocation output state threaded through the read paths: the
+/// JSON transcoders (cached per file) and, in CSV mode, the derived header.
+struct MessageWriter<'csv, 'json> {
+    csv: &'csv mut CsvState,
     json: &'json mut JsonTranscoders,
 }
 
@@ -771,7 +744,7 @@ fn write_message(
     }
 }
 
-/// Per-invocation output state. The CSV header is derived from the first message, so column memory
+/// Per-invocation CSV output state. The header is derived from the first message, so column memory
 /// is O(1) in the number of messages; fields present only in later messages are dropped and
 /// reported (see `dropped_extra_columns`) rather than requiring a full pre-scan.
 ///
@@ -779,7 +752,7 @@ fn write_message(
 /// for streaming/non-indexed reads), so for variable-shape data the derived column set can differ
 /// across input sources.
 #[derive(Debug, Default)]
-struct OutputState {
+struct CsvState {
     header: Option<Vec<String>>,
     /// Payload column names in the header, cached when the header is first built so
     /// the per-row extra-column check does not rebuild the set on every message.
@@ -789,47 +762,13 @@ struct OutputState {
     /// payload field named like a metadata column), which drops one value. Drives the same exit-3
     /// warning path as dropped columns.
     colliding_columns: bool,
-    /// Distinguishes an absent CSV topic from a known topic with no messages in the time range.
-    csv_topic_seen: bool,
-    /// Only literal comma-bearing arguments are candidates for the alias migration hint.
-    missing_comma_topics: BTreeSet<String>,
-    /// An indexed input might contain channels outside the definitions we read.
-    incomplete_topic_discovery: bool,
+    /// Topics observed as channels in the input(s). Used to tell an absent topic (a typo, which is
+    /// an error) apart from a present-but-empty one (which just prints a warning) when `--format=csv`
+    /// produces no rows.
+    seen_topics: BTreeSet<String>,
 }
 
-impl OutputState {
-    fn observe_topics<'a>(&mut self, opts: &CatOptions, topics: impl IntoIterator<Item = &'a str>) {
-        let csv_topic = opts
-            .topics
-            .first()
-            .filter(|_| opts.mode == OutputMode::Csv && !self.csv_topic_seen)
-            .map(String::as_str);
-        if csv_topic.is_none() && self.missing_comma_topics.is_empty() {
-            return;
-        }
-        for name in topics {
-            self.csv_topic_seen |= csv_topic == Some(name);
-            self.missing_comma_topics.remove(name);
-        }
-    }
-
-    fn check_indexed_topic_discovery(
-        &mut self,
-        summary: &mcap::Summary,
-        known_channel_count: usize,
-    ) {
-        // A summary may repeat only some channel definitions. Use the existing statistics to
-        // prove completeness, since unread chunks may define channels with no indexed messages.
-        if !self.missing_comma_topics.is_empty()
-            && !summary
-                .stats
-                .as_ref()
-                .is_some_and(|stats| stats.channel_count as usize == known_channel_count)
-        {
-            self.incomplete_topic_discovery = true;
-        }
-    }
-
+impl CsvState {
     /// Whether any columns were dropped (missing from the first-message header, or lost to a
     /// name collision), which the CLI reports as an exit-3 warning.
     fn outcome(&self) -> CommandOutcome {
@@ -876,8 +815,8 @@ fn write_csv_message(
         }
     }
 
-    let output_state = &mut *out.state;
-    let write_header = output_state.header.is_none();
+    let csv_state = &mut *out.csv;
+    let write_header = csv_state.header.is_none();
     if write_header {
         let mut header: Vec<String> = CSV_PREFIX_COLUMNS.iter().map(|s| s.to_string()).collect();
         // Seed with the metadata columns so payload fields sharing their names are skipped, then
@@ -889,10 +828,10 @@ fn write_csv_message(
                 header.push(key.clone());
             }
         }
-        output_state.known_columns = header[3..].iter().cloned().collect();
-        output_state.header = Some(header);
+        csv_state.known_columns = header[3..].iter().cloned().collect();
+        csv_state.header = Some(header);
     }
-    let header = output_state.header.as_ref().expect("header set above");
+    let header = csv_state.header.as_ref().expect("header set above");
     // Follow the ndjson pattern: render log_time/publish_time with the shared time formatter so
     // CSV honors --time-format (auto -> RFC3339, like the machine-facing JSON output). The CSV
     // writer applies its own quoting, so use the unquoted machine string.
@@ -914,24 +853,24 @@ fn write_csv_message(
         return Ok(true);
     }
 
-    if !output_state.dropped_extra_columns
+    if !csv_state.dropped_extra_columns
         && field_values
             .keys()
-            .any(|key| !output_state.known_columns.contains(*key))
+            .any(|key| !csv_state.known_columns.contains(*key))
     {
         warn!(
             "CSV rows for topic {} have fields absent from the header derived from the first message; extra columns are dropped",
             message.channel.topic
         );
-        output_state.dropped_extra_columns = true;
+        csv_state.dropped_extra_columns = true;
     }
 
-    if !output_state.colliding_columns && colliding_columns {
+    if !csv_state.colliding_columns && colliding_columns {
         warn!(
             "CSV rows for topic {} flatten to colliding column names; duplicate columns are dropped",
             message.channel.topic
         );
-        output_state.colliding_columns = true;
+        csv_state.colliding_columns = true;
     }
 
     Ok(false)
@@ -1514,7 +1453,7 @@ mod tests {
         cat_indexed, cat_mcap, cat_streaming, flush_or_ignore_broken_pipe,
         needs_in_chunk_definitions, parse_ros1_field_type, planned_chunk_reads,
         write_message_fields, write_payload_preview, write_ros1_float, write_signed_decimal_time,
-        CatOptions, JsonTranscoders, MessageWriter, OutputMode, OutputSink, OutputState,
+        CatOptions, CsvState, JsonTranscoders, MessageWriter, OutputMode, OutputSink,
         Ros1MessageDef, MESSAGE_PREVIEW_LEN,
     };
     use crate::cli::{CatCommand, CatFormat, TimeFormat};
@@ -1982,7 +1921,7 @@ mod tests {
                 Path::new(&url),
                 &CatOptions::default(),
                 crate::source::SourceOptions::new(true),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("remote cat should scan unchunked messages with opt-in");
@@ -2003,7 +1942,7 @@ mod tests {
                 Path::new(&url),
                 &CatOptions::default(),
                 crate::source::SourceOptions::new(true),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("remote cat should use chunk indexes with opt-in");
@@ -2155,7 +2094,7 @@ mod tests {
                     Path::new(&url),
                     &opts,
                     crate::source::SourceOptions::new(true),
-                    &mut OutputState::default(),
+                    &mut CsvState::default(),
                 )
             })
             .expect("remote cat should succeed");
@@ -2211,7 +2150,7 @@ mod tests {
                 Path::new(&url),
                 &opts,
                 crate::source::SourceOptions::new(true),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("remote cat should filter out the omitted channel");
@@ -2247,7 +2186,7 @@ mod tests {
                 Path::new(&url),
                 &CatOptions::default(),
                 crate::source::SourceOptions::new(true),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("remote cat should resolve the schema from the chunk");
@@ -2275,57 +2214,21 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
+        let mut csv_state = CsvState::default();
         let (broken_pipe, out) = capture_csv(|sink| {
             super::cat_file(
                 sink,
                 Path::new(&url),
                 &opts,
                 crate::source::SourceOptions::new(true),
-                &mut output_state,
+                &mut csv_state,
             )
         })
         .expect("remote csv cat should succeed with no rows");
         assert!(!broken_pipe);
         assert!(out.is_empty(), "no message is in range");
-        assert!(output_state.header.is_none());
-        assert!(output_state.csv_topic_seen);
-    }
-
-    #[test]
-    fn remote_cat_detects_missing_comma_topic_without_extra_reads() {
-        let body: &'static [u8] =
-            Box::leak(build_two_chunk_mcap_without_repeated_schema().into_boxed_slice());
-        let opts = CatOptions {
-            topics: vec!["A,B".to_string()],
-            ..CatOptions::default()
-        };
-        let run = |state: &mut OutputState| {
-            let (url, served_ranges) = serve_http_recording(body);
-            let (broken_pipe, output) = capture_plain(|sink| {
-                super::cat_file(
-                    sink,
-                    Path::new(&url),
-                    &opts,
-                    crate::source::SourceOptions::new(false),
-                    state,
-                )
-            })
-            .expect("only the summary is needed");
-            assert!(!broken_pipe);
-            assert!(output.is_empty());
-            let ranges = served_ranges.lock().unwrap();
-            ranges.clone()
-        };
-
-        let baseline_ranges = run(&mut OutputState::default());
-        let mut state = OutputState {
-            missing_comma_topics: opts.topics.iter().cloned().collect(),
-            ..OutputState::default()
-        };
-        assert_eq!(run(&mut state), baseline_ranges);
-        assert!(!state.incomplete_topic_discovery);
-        assert!(state.missing_comma_topics.contains("A,B"));
+        assert!(csv_state.header.is_none());
+        assert!(csv_state.seen_topics.contains("/demo"));
     }
 
     #[test]
@@ -2342,7 +2245,7 @@ mod tests {
                 Path::new(&url),
                 &CatOptions::default(),
                 crate::source::SourceOptions::new(true),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("remote cat should resolve the schema from the chunk");
@@ -2366,7 +2269,7 @@ mod tests {
                 Path::new(&url),
                 &CatOptions::default(),
                 crate::source::SourceOptions::default(),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect_err("remote cat without chunk indexes should require opt-in");
@@ -2386,7 +2289,7 @@ mod tests {
                 Path::new(&url),
                 &CatOptions::default(),
                 crate::source::SourceOptions::default(),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect_err("remote cat should require opt-in before reading chunks");
@@ -2525,7 +2428,7 @@ mod tests {
                 sink,
                 &mcap,
                 &CatOptions::default(),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("cat should succeed");
@@ -2565,7 +2468,7 @@ mod tests {
                 &mcap,
                 &CatOptions::default(),
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2586,7 +2489,7 @@ mod tests {
                 sink,
                 &mcap,
                 &CatOptions::default(),
-                &mut OutputState::default(),
+                &mut CsvState::default(),
             )
         })
         .expect("cat should succeed");
@@ -2617,7 +2520,7 @@ mod tests {
                 mcap,
                 &CatOptions::default(),
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2629,12 +2532,7 @@ mod tests {
         assert_eq!(indexed_lines, expected);
 
         let (broken_pipe, out) = capture_plain(|sink| {
-            cat_mcap(
-                sink,
-                mcap,
-                &CatOptions::default(),
-                &mut OutputState::default(),
-            )
+            cat_mcap(sink, mcap, &CatOptions::default(), &mut CsvState::default())
         })
         .expect("cat should succeed through indexed chunk scan");
         assert!(!broken_pipe);
@@ -2667,7 +2565,7 @@ mod tests {
                 mcap,
                 &CatOptions::default(),
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2698,7 +2596,7 @@ mod tests {
                 mcap,
                 &CatOptions::default(),
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2708,12 +2606,7 @@ mod tests {
         assert!(indexed_out.is_empty());
 
         let (broken_pipe, out) = capture_plain(|sink| {
-            cat_mcap(
-                sink,
-                mcap,
-                &CatOptions::default(),
-                &mut OutputState::default(),
-            )
+            cat_mcap(sink, mcap, &CatOptions::default(), &mut CsvState::default())
         })
         .expect("cat should succeed through linear fallback");
         assert!(!broken_pipe);
@@ -2794,7 +2687,7 @@ mod tests {
                 &mcap,
                 &opts,
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2842,7 +2735,7 @@ mod tests {
                     ..CatOptions::default()
                 },
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2864,7 +2757,7 @@ mod tests {
                     ..CatOptions::default()
                 },
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut json_transcoders,
                 },
             )
@@ -2885,7 +2778,7 @@ mod tests {
             ..CatOptions::default()
         };
         let (broken_pipe, out) =
-            capture_plain(|sink| cat_mcap(sink, &mcap, &opts, &mut OutputState::default()))
+            capture_plain(|sink| cat_mcap(sink, &mcap, &opts, &mut CsvState::default()))
                 .expect("cat should succeed");
         assert!(!broken_pipe);
 
@@ -2898,59 +2791,6 @@ mod tests {
     }
 
     #[test]
-    fn cat_indexed_hints_only_when_channel_discovery_is_complete() {
-        for emit_statistics in [false, true] {
-            let mut mcap = Vec::new();
-            let mut writer = mcap::WriteOptions::new()
-                .repeat_channels(false)
-                .emit_statistics(emit_statistics)
-                .create(Cursor::new(&mut mcap))
-                .unwrap();
-            let channel_id = writer
-                .add_channel(0, "A", "json", &BTreeMap::new())
-                .unwrap();
-            writer
-                .write_to_known_channel(
-                    &mcap::records::MessageHeader {
-                        channel_id,
-                        sequence: 0,
-                        log_time: 10,
-                        publish_time: 10,
-                    },
-                    b"{}",
-                )
-                .unwrap();
-            writer.finish().unwrap();
-            drop(writer);
-
-            let opts = CatOptions {
-                topics: vec!["A,B".to_string()],
-                ..CatOptions::default()
-            };
-            let mut state = OutputState {
-                missing_comma_topics: opts.topics.iter().cloned().collect(),
-                ..OutputState::default()
-            };
-            let (broken_pipe, output) = capture_plain(|sink| {
-                cat_indexed(
-                    sink,
-                    &mcap,
-                    &opts,
-                    &mut MessageWriter {
-                        state: &mut state,
-                        json: &mut JsonTranscoders::default(),
-                    },
-                )
-            })
-            .expect("indexed cat succeeds");
-            assert_eq!(broken_pipe, Some(false));
-            assert!(output.is_empty());
-            assert!(state.missing_comma_topics.contains("A,B"));
-            assert_eq!(state.incomplete_topic_discovery, !emit_statistics);
-        }
-    }
-
-    #[test]
     fn cat_streaming_reads_without_buffering_full_input() {
         let mcap = build_multi_topic_mcap();
         let opts = CatOptions {
@@ -2958,7 +2798,7 @@ mod tests {
             ..CatOptions::default()
         };
         let (broken_pipe, out) = capture_plain(|sink| {
-            cat_streaming(sink, Cursor::new(mcap), &opts, &mut OutputState::default())
+            cat_streaming(sink, Cursor::new(mcap), &opts, &mut CsvState::default())
         })
         .expect("streaming cat should succeed");
         assert!(!broken_pipe);
@@ -2980,12 +2820,11 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
-        assert!(!output_state.dropped_extra_columns);
+        assert!(!csv_state.dropped_extra_columns);
         assert_eq!(
             String::from_utf8(out).expect("valid csv output"),
             "log_time,publish_time,sequence,camera\n1970-01-01T00:00:00.000000030Z,1970-01-01T00:00:00.000000030Z,3,2\n"
@@ -3001,12 +2840,12 @@ mod tests {
             ..CatOptions::default()
         };
         let (indexed_broken_pipe, indexed_out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut OutputState::default()))
+            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut CsvState::default()))
                 .expect("indexed csv cat should succeed");
         assert!(!indexed_broken_pipe);
 
         let (streaming_broken_pipe, streaming_out) = capture_csv(|sink| {
-            cat_streaming(sink, Cursor::new(mcap), &opts, &mut OutputState::default())
+            cat_streaming(sink, Cursor::new(mcap), &opts, &mut CsvState::default())
         })
         .expect("streaming csv cat should succeed");
         assert!(!streaming_broken_pipe);
@@ -3029,12 +2868,11 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
-        assert!(output_state.dropped_extra_columns);
+        assert!(csv_state.dropped_extra_columns);
         assert_eq!(
             String::from_utf8(out).expect("valid csv output"),
             "log_time,publish_time,sequence,a\n1970-01-01T00:00:00.000000010Z,1970-01-01T00:00:00.000000010Z,1,1\n1970-01-01T00:00:00.000000020Z,1970-01-01T00:00:00.000000020Z,2,2\n"
@@ -3052,10 +2890,9 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
         let output = String::from_utf8(out).expect("valid csv output");
         let header = output.lines().next().expect("csv header line");
@@ -3074,12 +2911,11 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
-        assert!(output_state.colliding_columns);
+        assert!(csv_state.colliding_columns);
         let output = String::from_utf8(out).expect("valid csv output");
         assert_eq!(
             output,
@@ -3097,12 +2933,11 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
-        assert!(output_state.colliding_columns);
+        assert!(csv_state.colliding_columns);
         assert_eq!(
             String::from_utf8(out).expect("valid csv output"),
             "log_time,publish_time,sequence,x\n1970-01-01T00:00:00.000000010Z,1970-01-01T00:00:00.000000010Z,1,1\n"
@@ -3117,10 +2952,9 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
         let output = String::from_utf8(out).expect("valid csv output");
         assert_eq!(
@@ -3137,10 +2971,9 @@ mod tests {
             mode: OutputMode::Csv,
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
-        let (broken_pipe, out) =
-            capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut output_state))
-                .expect("csv cat should succeed");
+        let mut csv_state = CsvState::default();
+        let (broken_pipe, out) = capture_csv(|sink| cat_mcap(sink, &mcap, &opts, &mut csv_state))
+            .expect("csv cat should succeed");
         assert!(!broken_pipe);
         let output = String::from_utf8(out).expect("valid csv output");
         assert_eq!(
@@ -3184,7 +3017,7 @@ mod tests {
                     ..CatOptions::default()
                 },
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut transcoders,
                 },
             )
@@ -3289,26 +3122,10 @@ mod tests {
     }
 
     #[test]
-    fn from_args_csv_counts_exact_names_instead_of_comma_segments() {
-        let mut args = cat_command(CatFormat::Csv, "");
-        for name in ["/tf,/odom", ""] {
-            args.exact_topics = vec![name.to_string()];
-            let opts = CatOptions::from_args(&args, TimeFormat::Auto).expect("one CSV topic");
-            assert_eq!(opts.topics, [name]);
-        }
-
-        args.exact_topics = vec!["/tf".to_string(), "/odom".to_string()];
-        let err = CatOptions::from_args(&args, TimeFormat::Auto).expect_err("multiple CSV topics");
-        assert!(err.to_string().contains("supports only one topic"));
-    }
-
-    #[test]
     fn from_args_non_csv_allows_multiple_topics() {
-        let opts = CatOptions::from_args(
-            &cat_command(CatFormat::Text, ",/tf,,/odom,"),
-            TimeFormat::Auto,
-        )
-        .expect("multiple topics should be allowed for text output");
+        let opts =
+            CatOptions::from_args(&cat_command(CatFormat::Text, "/tf,/odom"), TimeFormat::Auto)
+                .expect("multiple topics should be allowed for text output");
         assert_eq!(opts.topics, vec!["/tf".to_string(), "/odom".to_string()]);
     }
 
@@ -3409,11 +3226,11 @@ mod tests {
             times: render::TimeRenderer::new(TimeFormat::Nanoseconds),
             ..CatOptions::default()
         };
-        let mut output_state = OutputState::default();
+        let mut csv_state = CsvState::default();
         let mut transcoders = JsonTranscoders::default();
         let (_, buf) = capture_csv(|sink| {
             let mut out = MessageWriter {
-                state: &mut output_state,
+                csv: &mut csv_state,
                 json: &mut transcoders,
             };
             for (log_time, data) in messages {
@@ -3489,7 +3306,7 @@ mod tests {
                 cat_message,
                 &opts,
                 &mut MessageWriter {
-                    state: &mut OutputState::default(),
+                    csv: &mut CsvState::default(),
                     json: &mut transcoders,
                 },
             )

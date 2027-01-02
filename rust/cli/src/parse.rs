@@ -742,9 +742,11 @@ impl<'c> ChunkDefinitions<'c> {
         Ok(())
     }
 
-    /// Channel definitions collected so far, available before [`Self::finish`] links them.
-    pub(crate) fn channels(&self) -> impl Iterator<Item = &records::Channel> {
-        self.pending_channels.values()
+    /// Topics of the channels collected so far, available before [`Self::finish`] links them.
+    pub(crate) fn topics(&self) -> impl Iterator<Item = &str> {
+        self.pending_channels
+            .values()
+            .map(|channel| channel.topic.as_str())
     }
 
     /// Links every collected channel against the schemas seen in all chunks.
@@ -857,13 +859,7 @@ mod tests {
         definitions
             .collect_from_record_bytes(&repeat_chunk)
             .expect("an identical repeat is accepted");
-        assert_eq!(
-            definitions
-                .channels()
-                .map(|channel| channel.topic.as_str())
-                .collect::<Vec<_>>(),
-            ["/demo"]
-        );
+        assert_eq!(definitions.topics().collect::<Vec<_>>(), ["/demo"]);
         let err = definitions
             .collect_from_record_bytes(&renamed_chunk)
             .expect_err("a differing repeat is rejected");
