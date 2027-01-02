@@ -591,6 +591,10 @@ impl IndexedReaderOptions {
 
     /// Configure the reader to yield only messages from topics matching this set of strings.
     /// By default, all topics will be yielded.
+    ///
+    /// Topics are matched against the channels in the [`Summary`](crate::Summary) given to the
+    /// reader. Messages on a channel that it does not contain are not yielded, so the summary of a
+    /// file that does not repeat its channels there must be completed first.
     pub fn include_topics<T: IntoIterator<Item = impl Into<String>>>(mut self, topics: T) -> Self {
         self.include_topics = Some(topics.into_iter().map(|p| p.into()).collect());
         self
