@@ -2592,9 +2592,13 @@ private:
       itemAdded_.notify_one();
     }
     while (threads_.size() < std::min(threadCount, items_.size())) {
-      // If this fails, take() loads the chunks that no thread has started.
+      // If this fails, or the thread runs out of memory when it starts, take() loads the chunks that
+      // no thread has started.
       threads_.emplace_back([this] {
-        run();
+        try {
+          run();
+        } catch (...) {
+        }
       });
     }
   }
