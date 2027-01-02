@@ -2014,6 +2014,9 @@ func TestIndexedReadWithIncompleteSummary(t *testing.T) {
 					return nil
 				}))
 				assert.Equal(t, read.expected, logTimes)
+				if file.name == "complete" {
+					assert.Equal(t, uint64(len(Magic)), it.(*indexedMessageIterator).definitionOffset, "should not scan")
+				}
 			})
 		}
 	}
