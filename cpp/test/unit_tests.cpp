@@ -703,12 +703,10 @@ TEST_CASE("McapReader::readSummary()", "[reader]") {
     enum class Case { OneRequest, ShortRead, FailedRead, LargeSummary };
     const auto testCase =
       GENERATE(Case::OneRequest, Case::ShortRead, Case::FailedRead, Case::LargeSummary);
-    const bool noOffsets = GENERATE(false, true);
-    CAPTURE(int(testCase), noOffsets);
+    CAPTURE(int(testCase));
 
     mcap::McapWriter writer;
     mcap::McapWriterOptions opts("");
-    opts.noSummaryOffsets = noOffsets;
     opts.compression = mcap::Compression::None;
     writer.open(buffer, opts);
     const size_t schemaSize = testCase == Case::LargeSummary ? 32 * 1024 * 1024 : 10;
@@ -739,6 +737,55 @@ TEST_CASE("McapReader::readSummary()", "[reader]") {
     REQUIRE(reader.channels().at(channel.id)->topic == "topic");
     REQUIRE(reader.schemas().at(schema.id)->data.size() == schemaSize);
     REQUIRE(reader.statistics()->messageCount == 10);
+  }
+
+  SECTION("Stays in bounds when the summary range is wrong") {
+    struct BoundedBuffer : Buffer {
+      uint64_t reads = 0;
+
+      uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+        ++reads;
+        REQUIRE(offset + size <= buffer.size());
+        return Buffer::read(output, offset, size);
+      }
+    } buffer;
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions opts("");
+    opts.noSummaryOffsets = true;
+    opts.compression = mcap::Compression::None;
+    writer.open(buffer, opts);
+    mcap::Channel channel("topic", "raw", 0);
+    writer.addChannel(channel);
+    WriteMsg(writer, channel.id, 0, 0, 0, {std::byte{1}});
+    writer.close();
+    const size_t footerStart = buffer.buffer.size() - mcap::internal::FooterLength;
+    uint64_t expectedReads = 0;
+
+    SECTION("summary_offset_start is past the end of the file") {
+      // Follows the opcode, the record length and summary_start.
+      buffer.buffer[footerStart + 9 + 8 + 2] = std::byte{1};
+      // Footer, then two for each of Channel, Statistics, ChunkIndex and Footer, and the magic.
+      expectedReads = 1 + 2 * 4 + 1;
+    }
+    SECTION("The last record runs past the end of the summary") {
+      mcap::McapReader reader;
+      requireOk(reader.open(buffer));
+      requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+      mcap::RecordReader records(buffer, reader.footer()->summaryStart, footerStart);
+      while (records.next()) {
+      }
+      buffer.buffer[records.curRecordOffset() + 1] =
+        std::byte(uint8_t(buffer.buffer[records.curRecordOffset() + 1]) + 1);
+      expectedReads = 3;  // Footer, summary and the last record.
+    }
+
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    buffer.reads = 0;
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    REQUIRE(buffer.reads == expectedReads);
+    REQUIRE(reader.chunkIndexes().size() == 1);
+    REQUIRE(reader.statistics()->messageCount == 1);
   }
 
   SECTION("NoFallbackScan") {

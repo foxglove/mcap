@@ -461,7 +461,8 @@ public:
       : source_(source)
       , start_(start) {
     const uint64_t length = end - start;
-    // The range comes from the file, so check it before asking the source to allocate memory
+    // The range comes from the file, so check it first: a large read makes the source allocate
+    // memory, and a read past the end can make a stream fail every read after it
     if (length > 0 && length <= MaxLength && end <= source.size() &&
         source.read(&data_, start, length) == length) {
       length_ = length;
