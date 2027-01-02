@@ -196,6 +196,7 @@ static void BM_McapWriterBufferWriterChunkedNoCRC(benchmark::State& state) {
   mcap::McapWriter writer;
   auto options = mcap::McapWriterOptions("ros1");
   options.noChunkCRC = true;
+  options.enableDataCRC = false;
   options.chunkSize = uint64_t(state.range(0));
 
   // Open an output memory buffer and write the file header
@@ -386,6 +387,7 @@ static void BM_McapWriterBufferWriterZStdNoCRC(benchmark::State& state) {
   mcap::McapWriter writer;
   auto options = mcap::McapWriterOptions("ros1");
   options.noChunkCRC = true;
+  options.enableDataCRC = false;
   options.chunkSize = uint64_t(state.range(0));
   options.compression = mcap::Compression::Zstd;
   options.compressionLevel = mcap::CompressionLevel(state.range(1));
@@ -679,6 +681,7 @@ static void BM_McapWriterBufferWriterChunkedManyChannels(benchmark::State& state
   auto options = mcap::McapWriterOptions("ros1");
   options.compression = mcap::Compression::None;
   options.noChunkCRC = true;
+  options.enableDataCRC = false;
   options.chunkSize = uint64_t(state.range(0));
 
   // Open an output memory buffer and write the file header

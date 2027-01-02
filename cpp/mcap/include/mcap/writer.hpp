@@ -28,9 +28,9 @@ struct MCAP_PUBLIC McapWriterOptions {
    */
   bool noAttachmentCRC = false;
   /**
-   * @brief Enable CRC calculations for all records in the data section.
+   * @brief Enable the CRC of the whole data section. Set to false to disable it.
    */
-  bool enableDataCRC = false;
+  bool enableDataCRC = true;
   /**
    * @brief Disable CRC calculations for the summary section.
    */

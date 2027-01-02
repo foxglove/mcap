@@ -545,6 +545,8 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
   }
 #endif
   writer.crcEnabled = options.enableDataCRC;
+  // The output may have been used for an earlier file.
+  writer.resetCrc();
   output_ = &writer;
   writeMagic(writer);
   write(writer, Header{options.profile, options.library});
