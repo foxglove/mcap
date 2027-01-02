@@ -4,21 +4,21 @@ MCAP libraries are available for [C++](https://github.com/foxglove/mcap/tree/mai
 
 ## Feature Matrix
 
-|                                     | C++              | Go               | Python           | Rust            | Swift            | TypeScript       |
-| ----------------------------------- | ---------------- | ---------------- | ---------------- | --------------- | ---------------- | ---------------- |
-| Indexed unordered message reading   | Yes              | Yes              | Yes              | Yes             | No               | Yes              |
-| Timestamp-ordered message reading   | Yes              | Yes              | Yes              | No              | Yes              | Yes              |
-| Indexed metadata reading            | Yes <sup>1</sup> | Yes <sup>1</sup> | Yes              | Yes             | Yes <sup>1</sup> | Yes <sup>1</sup> |
-| Indexed attachment reading          | Yes <sup>1</sup> | Yes <sup>1</sup> | Yes              | Yes             | Yes <sup>1</sup> | Yes <sup>1</sup> |
-| Non-materialized attachment reading | Yes <sup>2</sup> | No               | No               | Yes             | No               | No               |
-| Non-indexed reading                 | Yes              | Yes              | Yes              | Yes             | Yes              | Yes              |
-| CRC validation                      | No               | Yes              | No               | Yes             | Yes              | Yes              |
-| ROS1 wrapper                        | No               | No               | Yes              | No              | No               | No               |
-| ROS2 wrapper                        | Yes <sup>3</sup> | No               | Yes <sup>3</sup> | No              | No               | No               |
-| Protobuf wrapper                    | No               | No               | Yes              | No              | No               | No               |
-| Record writing                      | Yes              | Yes              | Yes              | Yes             | Yes              | Yes              |
-| Easy chunked writing                | Yes              | Yes              | Yes              | Yes             | Yes              | Yes              |
-| Automatic summary writing           | Yes              | Yes              | Yes              | Yes             | Yes              | Yes              |
+|                                     | C++              | Go               | Python           | Rust | Swift            | TypeScript       |
+| ----------------------------------- | ---------------- | ---------------- | ---------------- | ---- | ---------------- | ---------------- |
+| Indexed unordered message reading   | Yes              | Yes              | Yes              | Yes  | No               | Yes              |
+| Timestamp-ordered message reading   | Yes              | Yes              | Yes              | No   | Yes              | Yes              |
+| Indexed metadata reading            | Yes <sup>1</sup> | Yes <sup>1</sup> | Yes              | Yes  | Yes <sup>1</sup> | Yes <sup>1</sup> |
+| Indexed attachment reading          | Yes <sup>1</sup> | Yes <sup>1</sup> | Yes              | Yes  | Yes <sup>1</sup> | Yes <sup>1</sup> |
+| Non-materialized attachment reading | Yes <sup>2</sup> | No               | No               | Yes  | No               | No               |
+| Non-indexed reading                 | Yes              | Yes              | Yes              | Yes  | Yes              | Yes              |
+| CRC validation                      | No               | Yes              | No               | Yes  | Yes              | Yes              |
+| ROS1 wrapper                        | No               | No               | Yes              | No   | No               | No               |
+| ROS2 wrapper                        | Yes <sup>3</sup> | No               | Yes <sup>3</sup> | No   | No               | No               |
+| Protobuf wrapper                    | No               | No               | Yes              | No   | No               | No               |
+| Record writing                      | Yes              | Yes              | Yes              | Yes  | Yes              | Yes              |
+| Easy chunked writing                | Yes              | Yes              | Yes              | Yes  | Yes              | Yes              |
+| Automatic summary writing           | Yes              | Yes              | Yes              | Yes  | Yes              | Yes              |
 
 &nbsp;<sup>1</sup> These readers don’t have a single call to read an attachment or metadata record by name, but do allow you to read the summary, seek to that location, read a record and parse it.<br/>
 &nbsp;<sup>2</sup> The C++ reader interface does not preclude one from backing it with a memory-mapped file. This could be used to implement message and attachment parsing without copying data into memory.<br/>

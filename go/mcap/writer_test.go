@@ -1025,6 +1025,20 @@ func TestWriterCRCs(t *testing.T) {
 		require.Zero(t, summaryCRC(file))
 		require.Zero(t, chunkCRC(t, file))
 	})
+	t.Run("summary CRC without calling Close", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		w, err := NewWriter(buf, &WriterOptions{})
+		require.NoError(t, err)
+		require.NoError(t, w.WriteHeader(&Header{}))
+		require.NoError(t, w.WriteDataEnd(&DataEnd{}))
+		summaryStart := buf.Len()
+		require.NoError(t, w.WriteStatistics(&Statistics{}))
+		require.NoError(t, w.WriteFooter(&Footer{SummaryStart: uint64(summaryStart)}))
+		footerCRC := buf.Len() - 4
+		require.Equal(t,
+			crc32.ChecksumIEEE(buf.Bytes()[summaryStart:footerCRC]),
+			binary.LittleEndian.Uint32(buf.Bytes()[footerCRC:]))
+	})
 	t.Run("no data section CRC with SkipMagic", func(t *testing.T) {
 		file, dataEnd := write(t, &WriterOptions{Chunked: true, SkipMagic: true})
 		require.Zero(t, dataEndCRC(file, dataEnd))

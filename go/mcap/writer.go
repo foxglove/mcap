@@ -79,8 +79,7 @@ func (w *Writer) Offset() uint64 {
 // information. It must be the last record in the file. Readers using the index to read the file
 // will begin with by reading the footer and trailing magic.
 //
-// Unless opts.SkipCRC is set, the CRC is expected to have been reset after the DataEnd record
-// was written.
+// Unless opts.SkipCRC is set, the footer stores the CRC of everything written since WriteDataEnd.
 func (w *Writer) WriteFooter(f *Footer) error {
 	msglen := 8 + 8 + 4
 	w.ensureSized(1 + 8 + msglen)
@@ -445,7 +444,11 @@ func (w *Writer) WriteDataEnd(e *DataEnd) error {
 	w.ensureSized(msglen)
 	offset := putUint32(w.msg, e.DataSectionCRC)
 	_, err := w.writeRecord(w.w, OpDataEnd, w.msg[:offset])
-	return err
+	if err != nil {
+		return err
+	}
+	w.w.ResetCRC() // the summary CRC starts after this record
+	return nil
 }
 
 // WriteChunkWithIndexes writes a chunk record with the associated message indexes to the output.
@@ -748,7 +751,6 @@ func (w *Writer) Close() error {
 	}
 
 	// summary section
-	w.w.ResetCRC() // reset CRC to begin computing summaryCrc
 	summarySectionStart := w.w.Size()
 	summaryOffsets, err := w.writeSummarySection()
 	if err != nil {
@@ -848,9 +850,9 @@ func (c *customCompressor) Compression() CompressionFormat {
 
 // WriterOptions are options for the MCAP Writer.
 type WriterOptions struct {
-	// IncludeCRC has no effect. CRCs are written unless SkipCRC is set.
+	// IncludeCRC has no effect.
 	//
-	// Deprecated: Use SkipCRC to turn CRCs off.
+	// Deprecated: CRCs are now written by default. Set SkipCRC to leave them out.
 	IncludeCRC bool
 	// Chunked specifies whether the file should be chunk-compressed.
 	Chunked bool
