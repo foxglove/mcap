@@ -1895,6 +1895,49 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 	require.ErrorIs(t, err, ErrBadOffset)
 }
 
+func TestValidateChunkCRCs(t *testing.T) {
+	// The CRC follows the opcode, record length, start time, end time, and uncompressed size.
+	const crcOffset = 1 + 8 + 8 + 8 + 8
+	for _, compression := range []CompressionFormat{CompressionNone, CompressionZSTD, CompressionLZ4} {
+		for _, useIndex := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%q index=%t", compression, useIndex), func(t *testing.T) {
+				buf := &bytes.Buffer{}
+				writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: compression, IncludeCRC: true})
+				require.NoError(t, err)
+				require.NoError(t, writer.WriteHeader(&Header{}))
+				require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+				require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+				require.NoError(t, writer.Close())
+				crc := buf.Bytes()[writer.ChunkIndexes[0].ChunkStartOffset+crcOffset:][:4]
+				require.NotEqual(t, make([]byte, 4), crc)
+
+				// Every read uses the same reader, so that an option must not affect later reads.
+				reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+				require.NoError(t, err)
+				defer reader.Close()
+				read := func(opts ...ReadOpt) error {
+					it, err := reader.Messages(append(opts, UsingIndex(useIndex))...)
+					require.NoError(t, err)
+					_, _, _, err = it.NextInto(nil)
+					return err
+				}
+				var invalidCRC *errInvalidChunkCrc
+
+				require.NoError(t, read(ValidateChunkCRCs(true)))
+
+				crc[0] ^= 1
+				require.ErrorAs(t, read(ValidateChunkCRCs(true)), &invalidCRC)
+				require.NoError(t, read(ValidateChunkCRCs(false)))
+				require.ErrorAs(t, read(ValidateChunkCRCs(true)), &invalidCRC)
+				require.NoError(t, read(), "the default should be not to check")
+
+				copy(crc, make([]byte, 4))
+				require.NoError(t, read(ValidateChunkCRCs(true)), "a zero CRC should not be checked")
+			})
+		}
+	}
+}
+
 func TestChunkUncompressedSizeMismatch(t *testing.T) {
 	const messageRecordLen = 9 + 22
 	for _, compression := range []CompressionFormat{CompressionZSTD, CompressionLZ4} {

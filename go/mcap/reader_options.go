@@ -24,6 +24,9 @@ type ReadOptions struct {
 
 	MetadataCallback func(*Metadata) error
 
+	// ValidateChunkCRCs is set by the ValidateChunkCRCs option.
+	ValidateChunkCRCs bool
+
 	// StartNanos is an inclusive lower bound on message log times. A bound set through
 	// StartingAtNanos or StartingAfterNanos takes precedence over it.
 	StartNanos uint64
@@ -272,6 +275,20 @@ func UsingIndex(useIndex bool) ReadOpt {
 			return fmt.Errorf("only file-order reads are supported when not using index")
 		}
 		ro.UseIndex = useIndex
+		return nil
+	}
+}
+
+// ValidateChunkCRCs sets whether the CRC of each chunk is checked before any messages are returned
+// from it. The default is false. The read fails at a chunk that does not match its CRC. Chunks
+// written without a CRC are not checked. Neither are chunks that are skipped because of the topics or
+// the time range, which only happens when reading with the index.
+//
+// When reading without the index, each chunk is decompressed in full before its first message is
+// returned. If the file is cut off inside a chunk, no messages are returned from that chunk.
+func ValidateChunkCRCs(validate bool) ReadOpt {
+	return func(ro *ReadOptions) error {
+		ro.ValidateChunkCRCs = validate
 		return nil
 	}
 }

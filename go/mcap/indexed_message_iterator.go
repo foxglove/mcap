@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/bits"
 	"slices"
@@ -47,6 +48,8 @@ type indexedMessageIterator struct {
 	topics map[string]bool
 	bounds logTimeRange
 	order  ReadOrder
+
+	validateChunkCRCs bool
 
 	channels          slicemap[Channel]
 	schemas           slicemap[Schema]
@@ -294,6 +297,12 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 		}
 	default:
 		return fmt.Errorf("unsupported compression %s", parsedChunk.Compression)
+	}
+	if it.validateChunkCRCs && parsedChunk.UncompressedCRC != 0 {
+		crc := crc32.ChecksumIEEE(chunkSlot.buf)
+		if crc != parsedChunk.UncompressedCRC {
+			return &errInvalidChunkCrc{expected: parsedChunk.UncompressedCRC, actual: crc}
+		}
 	}
 	// produce message indexes for the newly decompressed chunk data.
 	var maxLogTime uint64
