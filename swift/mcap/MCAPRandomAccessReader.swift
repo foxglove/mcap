@@ -379,6 +379,10 @@ public class MCAPRandomAccessReader {
      read with no lower time bound.
    - Parameter endTime: Upper bound on ``Message/logTime`` (inclusive). If `nil`, messages will be
      read with no upper time bound.
+
+   Only messages in indexed chunks are read. If the file's statistics count messages but there are no chunk
+   indexes, for example because the file was written without chunks, ``MessageIterator/next()`` throws
+   ``MCAPReadError/missingSummary``. Use ``MCAPStreamedReader`` to read such a file.
    */
   public func messageIterator(
     topics: [String]? = nil,
@@ -432,6 +436,9 @@ public class MCAPRandomAccessReader {
      - Throws: Any error encountered during reading, decompression, or parsing.
      */
     public func next() throws -> Message? {
+      if reader.chunkIndexes.isEmpty, let statistics = reader.statistics, statistics.messageCount > 0 {
+        throw MCAPReadError.missingSummary
+      }
       var minCursor = chunkCursors.popMin()
       while let cursor = minCursor, !cursor.hasMessageIndexes {
         try cursor.loadMessageIndexes(reader.readable) { try loadChunkData(cursor.chunkIndex) }
