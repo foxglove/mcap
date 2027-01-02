@@ -14,9 +14,9 @@ import pytest
 
 from mcap.opcode import Opcode
 from mcap.reader import NonSeekingReader, make_reader
-from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
+from mcap.records import Chunk, ChunkIndex, DataEnd, Footer, Header, Statistics
 from mcap.stream_reader import StreamReader
-from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
+from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, IndexType, Writer
 
 
 @contextlib.contextmanager
@@ -382,3 +382,23 @@ def test_chunked_schema_and_channel_after_a_full_chunk_are_in_data_section():
     assert stored == actual
     reader = make_reader(BytesIO(data))
     assert [c.topic for _, c, _ in reader.iter_messages()] == ["/a"]
+
+
+@pytest.mark.parametrize("index_types", [IndexType.NONE, IndexType.ALL])
+def test_footer_offsets_are_zero_without_summary_records(index_types: IndexType):
+    output = BytesIO()
+    writer = Writer(
+        output,
+        index_types=index_types,
+        repeat_channels=False,
+        repeat_schemas=False,
+        use_chunking=False,
+        use_statistics=False,
+    )
+    writer.start()
+    channel_id = writer.register_channel("/t", "raw", 0)
+    writer.add_message(channel_id, 1, b"", 1)
+    writer.finish()
+    *_, footer = StreamReader(BytesIO(output.getvalue())).records
+    assert isinstance(footer, Footer)
+    assert (footer.summary_start, footer.summary_offset_start) == (0, 0)

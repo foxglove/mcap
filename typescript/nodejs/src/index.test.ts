@@ -81,4 +81,37 @@ describe("FileHandleReadable & FileHandleWritable", () => {
     await new FileHandleReadable(handle).read(0n, 2n ** 30n + 1n);
     expect(lengths).toEqual([2 ** 30, 1]);
   });
+
+  it("completes writes that write fewer bytes than requested", async () => {
+    const written: number[] = [];
+    const handle = {
+      write: async (buffer: Uint8Array, offset: number, length: number) => {
+        // Write at most two bytes at a time, and nothing once the file holds five bytes.
+        const bytesWritten = Math.min(length, 2, 5 - written.length);
+        written.push(...buffer.subarray(offset, offset + bytesWritten));
+        return { bytesWritten, buffer };
+      },
+    } as unknown as FileHandle;
+
+    const writable = new FileHandleWritable(handle);
+    await writable.write(new Uint8Array([1, 2, 3]));
+    expect(writable.position()).toBe(3n);
+    await expect(writable.write(new Uint8Array([4, 5, 6]))).rejects.toThrow(
+      "Wrote only 2 of 3 bytes",
+    );
+    expect(written).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("splits writes that are too large for Node.js", async () => {
+    const lengths: number[] = [];
+    const handle = {
+      write: async (buffer: Uint8Array, _offset: number, length: number) => {
+        lengths.push(length);
+        return { bytesWritten: length, buffer };
+      },
+    } as unknown as FileHandle;
+
+    await new FileHandleWritable(handle).write(new Uint8Array(2 ** 30 + 1));
+    expect(lengths).toEqual([2 ** 30, 1]);
+  });
 });

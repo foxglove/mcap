@@ -3,7 +3,10 @@ import { getBigUint64 } from "./getBigUint64.ts";
 // For performance reasons we use a single TextDecoder instance whose internal state is merely
 // the encoding (defaults to UTF-8). This means that a TextDecoder.decode() call is not affected
 // be previous calls.
-const textDecoder = new TextDecoder();
+//
+// `ignoreBOM` keeps a leading U+FEFF in the decoded string. By default TextDecoder treats it as
+// a byte order mark and drops it, so the string would not match the bytes in the file.
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
  * Cursor over a `DataView` that reads little-endian primitives, strings, and maps.

@@ -32,6 +32,31 @@ struct MCAPTests {
   }
 
   @Test
+  func footerOffsetsAreZeroWithoutSummaryRecords() async throws {
+    let buffer = Buffer()
+    let options = MCAPWriter.Options(
+      useStatistics: false,
+      useChunks: false,
+      repeatSchemas: false,
+      repeatChannels: false
+    )
+    let writer = MCAPWriter(buffer, options)
+    await writer.start()
+    let channel = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    await writer.addMessage(Message(channelID: channel, sequence: 0, logTime: 1, publishTime: 1, data: Data()))
+    await writer.end()
+
+    let reader = MCAPStreamedReader()
+    reader.append(buffer.data)
+    var footer: Footer?
+    while let record = try reader.nextRecord() {
+      footer = record as? Footer
+    }
+    #expect(footer?.summaryStart == 0)
+    #expect(footer?.summaryOffsetStart == 0)
+  }
+
+  @Test
   func validatesChunkCRC() async throws {
     var buffer = Data()
     buffer.append(mcapMagic)
@@ -118,6 +143,70 @@ struct MCAPTests {
     records.append(contentsOf: [0x80, 5, 0])
     let error = #expect(throws: MCAPReadError.self) { try streamedOpcodes(chunkRecords: records) }
     #expect(error == MCAPReadError.extraneousDataInChunk(length: 3))
+  }
+
+  @Test
+  func reportsTruncatedInputAfterEnd() async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer)
+    await writer.start(library: "", profile: "")
+    let channel = await writer.addChannel(schemaID: 0, topic: "example", messageEncoding: "a", metadata: [:])
+    await writer.addMessage(Message(channelID: channel, sequence: 0, logTime: 1, publishTime: 1, data: Data([1])))
+    await writer.end()
+
+    /// Reads every record, one byte at a time, then returns the error that `end()` leads to, if any.
+    func errorAfterEnd(_ data: Data) throws -> MCAPReadError? {
+      let reader = MCAPStreamedReader()
+      for byte in data {
+        reader.append(Data([byte]))
+        while try reader.nextRecord() != nil {}
+      }
+      reader.end()
+      func nextError() throws -> MCAPReadError? {
+        do {
+          #expect(try reader.nextRecord() == nil)
+          return nil
+        } catch let error as MCAPReadError {
+          return error
+        }
+      }
+      let error = try nextError()
+      // Later calls give the same result.
+      #expect(try nextError() == error)
+      return error
+    }
+
+    #expect(try errorAfterEnd(buffer.data) == nil)
+    for length in 0 ..< buffer.data.count {
+      guard case .unexpectedEndOfInput = try errorAfterEnd(buffer.data.prefix(length)) else {
+        Issue.record("no error for a file cut off at \(length) bytes")
+        continue
+      }
+    }
+    // Nothing may follow the trailing magic bytes, and it is not read as a record.
+    var extraRecord = buffer.data
+    Header(profile: "", library: "").serialize(to: &extraRecord)
+    #expect(
+      try errorAfterEnd(extraRecord) ==
+        .extraneousDataAfterMagic(length: extraRecord.count - buffer.data.count)
+    )
+    // The trailing magic bytes are all that remains after the Footer.
+    #expect(try errorAfterEnd(buffer.data.dropLast(3)) == .unexpectedEndOfInput(bytesRemaining: 5))
+
+    var badMagic = buffer.data
+    badMagic[badMagic.count - 1] = 0
+    #expect(try errorAfterEnd(badMagic) == .invalidMagic(actual: Array(badMagic.suffix(8))))
+  }
+
+  @Test
+  func returnsReceivedRecordsAfterEnd() throws {
+    var data = mcapMagic
+    Header(profile: "", library: "").serialize(to: &data)
+    let reader = MCAPStreamedReader()
+    reader.append(data)
+    reader.end()
+    #expect(try reader.nextRecord() is Header)
+    #expect(throws: MCAPReadError.unexpectedEndOfInput(bytesRemaining: 0)) { try reader.nextRecord() }
   }
 
   @Test

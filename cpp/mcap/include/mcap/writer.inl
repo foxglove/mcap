@@ -533,7 +533,10 @@ void McapWriter::close() {
       }
     }
 
-    if (!options_.noSummaryOffsets) {
+    if (summaryStart == fileOutput.size()) {
+      // No summary records were written
+      summaryStart = 0;
+    } else if (!options_.noSummaryOffsets) {
       // Write summary offset records
       summaryOffsetStart = fileOutput.size();
       if (!options_.noRepeatedSchemas && !schemas_.empty()) {
@@ -559,9 +562,6 @@ void McapWriter::close() {
         write(fileOutput, SummaryOffset{OpCode::MetadataIndex, metadataIndexStart,
                                         summaryOffsetStart - metadataIndexStart});
       }
-    } else if (summaryStart == fileOutput.size()) {
-      // No summary records were written
-      summaryStart = 0;
     }
   }
 
@@ -712,7 +712,7 @@ Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
 Status McapWriter::write(const Message& message) {
   const MessageHeader header{message.channelId, message.sequence, message.logTime,
                              message.publishTime};
-  const ByteSpan payload{message.data, message.dataSize};
+  const ByteSpan payload{message.data, size_t(message.dataSize)};
   return write(header, &payload, 1);
 }
 
@@ -772,7 +772,7 @@ Status McapWriter::writeAttachment(const AttachmentHeader& header, const ByteSpa
 Status McapWriter::write(Attachment& attachment) {
   const AttachmentHeader header{attachment.logTime, attachment.createTime, attachment.name,
                                 attachment.mediaType};
-  const ByteSpan payload{attachment.data, attachment.dataSize};
+  const ByteSpan payload{attachment.data, size_t(attachment.dataSize)};
   return writeAttachment(header, &payload, 1, attachment.crc);
 }
 
@@ -1038,7 +1038,7 @@ uint64_t McapWriter::getRecordSize(const Message& message) {
 uint64_t McapWriter::write(IWritable& output, const Message& message) {
   const MessageHeader header{message.channelId, message.sequence, message.logTime,
                              message.publishTime};
-  const ByteSpan payload{message.data, message.dataSize};
+  const ByteSpan payload{message.data, size_t(message.dataSize)};
   return write(output, header, &payload, 1);
 }
 
@@ -1083,7 +1083,7 @@ uint64_t McapWriter::write(IWritable& output, const MessageHeader& header, const
 uint64_t McapWriter::write(IWritable& output, const Attachment& attachment) {
   const AttachmentHeader header{attachment.logTime, attachment.createTime, attachment.name,
                                 attachment.mediaType};
-  const ByteSpan payload{attachment.data, attachment.dataSize};
+  const ByteSpan payload{attachment.data, size_t(attachment.dataSize)};
   return write(output, header, &payload, 1, attachment.crc);
 }
 

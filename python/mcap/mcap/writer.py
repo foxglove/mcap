@@ -74,11 +74,14 @@ class Writer:
     :param chunk_size: The maximum size of individual data chunks in a chunked file.
     :param compression: Compression to apply to chunk data, if any.
     :param index_types: Indexes to write to the file. See IndexType for possibilities.
-    :param repeat_channels: Repeat channel information at the end of the file.
-    :param repeat_schemas: Repeat schemas at the end of the file.
+    :param repeat_channels: Repeat channel information at the end of the file. The spec requires
+        this when chunk indexes or statistics are written, and some readers cannot read indexed
+        files without it.
+    :param repeat_schemas: Repeat schemas at the end of the file. The spec requires this when chunk
+        indexes are written, and some readers cannot read indexed files without it.
     :param use_chunking: Group data in chunks.
     :param use_statistics: Write statistics record.
-    :param use_summary_offsets: Write summary offset records.
+    :param use_summary_offsets: Write summary offset records if there are summary records.
     """
 
     def __init__(
@@ -350,9 +353,12 @@ class Writer:
             )
 
         summary_offset_start = (
-            summary_start + summary_builder.count if self.__use_summary_offsets else 0
+            summary_start + summary_builder.count
+            if self.__use_summary_offsets and summary_builder.count
+            else 0
         )
-        if self.__use_summary_offsets:
+        # With no summary records, every group is empty and needs no offset.
+        if summary_offset_start:
             for offset in self.__summary_offsets:
                 offset.write(summary_builder)
 

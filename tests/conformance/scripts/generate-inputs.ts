@@ -8,6 +8,8 @@ import path from "node:path";
 import { collect } from "../util/collect.ts";
 import listDirRecursive from "../util/listDirRecursive.ts";
 import generateTestVariants from "../variants/generateTestVariants.ts";
+import inputs from "../variants/inputs.ts";
+import malformedFiles from "../variants/malformedFiles.ts";
 import { TestFeatures } from "../variants/types.ts";
 import type { TestDataRecord, TestFeature } from "../variants/types.ts";
 
@@ -269,6 +271,23 @@ function generateFile(features: Set<TestFeature>, records: TestDataRecord[]) {
   return builder.buffer;
 }
 
+function* generateFiles(): Generator<{ relativePath: string; data: Uint8Array }> {
+  for (const { baseName, name, records, features } of generateTestVariants()) {
+    yield {
+      relativePath: path.join(baseName, `${name}.mcap`),
+      data: generateFile(features, records),
+    };
+  }
+
+  const features = new Set(Object.values(TestFeatures));
+  features.delete(TestFeatures.AddExtraDataToRecords);
+  const { records } = inputs.find(({ baseName }) => baseName === "OneMessage")!;
+  const validFile = generateFile(features, records);
+  for (const { name, damage } of malformedFiles) {
+    yield { relativePath: path.join("Malformed", `${name}.mcap`), data: damage(validFile) };
+  }
+}
+
 async function main(options: { dataDir: string; verify: boolean }) {
   let hadError = false;
   await fs.mkdir(options.dataDir, { recursive: true });
@@ -278,10 +297,8 @@ async function main(options: { dataDir: string; verify: boolean }) {
       .map((name) => path.join(options.dataDir, name)),
   );
 
-  for (const { baseName, name: testName, records, features } of generateTestVariants()) {
-    const testDir = path.join(options.dataDir, baseName);
-    const filePath = path.join(options.dataDir, baseName, `${testName}.mcap`);
-    const data = generateFile(features, records);
+  for (const { relativePath, data } of generateFiles()) {
+    const filePath = path.join(options.dataDir, relativePath);
 
     unexpectedFilePaths.delete(filePath);
 
@@ -309,7 +326,7 @@ async function main(options: { dataDir: string; verify: boolean }) {
       }
     } else {
       console.log("generated", filePath);
-      await fs.mkdir(testDir, { recursive: true });
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
       await fs.writeFile(filePath, data);
     }
   }
