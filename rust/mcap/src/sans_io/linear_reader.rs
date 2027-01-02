@@ -1560,14 +1560,18 @@ mod tests {
     #[test]
     fn a_record_longer_than_its_chunk_is_an_error() {
         let record = |len: u64| [&[op::MESSAGE][..], &len.to_le_bytes(), b"hello"].concat();
+        let too_large = McapError::RecordTooLarge {
+            opcode: op::MESSAGE,
+            len: u64::MAX,
+        };
         let cases = [
-            ("one byte too long", record(6)),
-            ("too large to allocate", record(1 << 50)),
-            ("overflows with its prefix", record(u64::MAX)),
-            ("chunk ends inside the length", record(5)[..4].to_vec()),
+            (record(6), McapError::UnexpectedEoc),
+            (record(usize::MAX as u64 / 2), McapError::UnexpectedEoc),
+            (record(u64::MAX), too_large),
+            (record(5)[..4].to_vec(), McapError::UnexpectedEoc),
         ];
-        for (case, bad_record) in cases {
-            let records = [record(5), bad_record].concat();
+        for (bad_record, expected) in cases {
+            let records = [record(5), bad_record.clone()].concat();
             let chunks = [
                 ("", records.clone()),
                 #[cfg(feature = "zstd")]
@@ -1590,11 +1594,11 @@ mod tests {
                 })
                 .unwrap();
                 let (yielded, err) = read_to_error(reader, &input);
-                assert_eq!(yielded, 1, "{compression:?}: {case}");
-                assert_matches!(
-                    err,
-                    McapError::UnexpectedEoc | McapError::RecordTooLarge { .. },
-                    "{compression:?}: {case}"
+                assert_eq!(yielded, 1, "{compression:?}: {bad_record:?}");
+                assert_eq!(
+                    err.to_string(),
+                    expected.to_string(),
+                    "{compression:?}: {bad_record:?}"
                 );
             }
         }
