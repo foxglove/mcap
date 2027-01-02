@@ -183,7 +183,12 @@ pub fn service_indexed_chunk(
         .insert_chunk_record_data(offset, &data)
         .map_err(|err| {
             let context = match err {
-                mcap::McapError::BadChunkCrc { .. } | mcap::McapError::BadIndex => {
+                // A damaged lz4 chunk fails with `Io`.
+                mcap::McapError::BadChunkCrc { .. }
+                | mcap::McapError::BadIndex
+                | mcap::McapError::DecompressionError(_)
+                | mcap::McapError::Io(_)
+                | mcap::McapError::UnexpectedEoc => {
                     "a chunk or its index is damaged; run `mcap doctor` for details, or \
                      `mcap recover` to write a copy of what can be read, including damaged messages"
                 }
