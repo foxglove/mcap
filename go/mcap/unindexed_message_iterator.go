@@ -5,11 +5,14 @@ import (
 )
 
 type unindexedMessageIterator struct {
-	lexer    *Lexer
-	schemas  slicemap[Schema]
-	channels slicemap[Channel]
-	topics   map[string]bool
-	bounds   logTimeRange
+	lexer   *Lexer
+	schemas slicemap[Schema]
+	// channels holds the channels on selected topics, and otherChannels the rest. A message in
+	// the time range on a channel in neither is an error.
+	channels      slicemap[Channel]
+	otherChannels slicemap[Channel]
+	topics        map[string]bool
+	bounds        logTimeRange
 
 	recordBuf []byte
 
@@ -47,26 +50,28 @@ func (it *unindexedMessageIterator) NextInto(msg *Message) (*Schema, *Channel, *
 			}
 			if len(it.topics) == 0 || it.topics[channelInfo.Topic] {
 				it.channels.Set(channelInfo.ID, channelInfo)
+			} else {
+				it.otherChannels.Set(channelInfo.ID, channelInfo)
 			}
 		case TokenMessage:
 			if err := msg.PopulateFrom(record, true); err != nil {
 				return nil, nil, nil, err
 			}
-			channel := it.channels.Get(msg.ChannelID)
-			if channel == nil {
-				// skip messages on channels we don't know about. Note that if
-				// an unindexed reader encounters a message it would be
-				// interested in, but has not yet encountered the corresponding
-				// channel ID, it has no option but to skip.
+			if !it.bounds.includesLogTime(msg.LogTime) {
 				continue
 			}
-			if it.bounds.includesLogTime(msg.LogTime) {
-				schema := it.schemas.Get(channel.SchemaID)
-				if schema == nil && channel.SchemaID != 0 {
-					return nil, nil, nil, fmt.Errorf("channel %d with unrecognized schema ID %d", msg.ChannelID, channel.SchemaID)
+			channel := it.channels.Get(msg.ChannelID)
+			if channel == nil {
+				if it.otherChannels.Get(msg.ChannelID) != nil {
+					continue
 				}
-				return schema, channel, msg, nil
+				return nil, nil, nil, fmt.Errorf("no channel record found with ID %d", msg.ChannelID)
 			}
+			schema := it.schemas.Get(channel.SchemaID)
+			if schema == nil && channel.SchemaID != 0 {
+				return nil, nil, nil, fmt.Errorf("channel %d with unrecognized schema ID %d", msg.ChannelID, channel.SchemaID)
+			}
+			return schema, channel, msg, nil
 		case TokenMetadata:
 			if it.metadataCallback != nil {
 				metadata, err := ParseMetadata(record)

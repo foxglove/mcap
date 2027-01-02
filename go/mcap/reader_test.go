@@ -2116,6 +2116,62 @@ func TestIndexedReadOfUndefinedChannel(t *testing.T) {
 	}
 }
 
+func TestReadOfUndefinedChannelWithAndWithoutIndex(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/a"}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 2, Topic: "/b"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, LogTime: 0}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 2, LogTime: 1}))
+	// Channel 7 has a message but no channel record.
+	writer.AddChannel(&Channel{ID: 7, Topic: "/c"})
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 7, LogTime: 2}))
+	delete(writer.channels, 7)
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, LogTime: 3}))
+	require.NoError(t, writer.Close())
+
+	const undefined = "no channel record found with ID 7"
+	cases := []struct {
+		name     string
+		opts     []ReadOpt
+		expected []uint64
+		err      string
+	}{
+		{"all messages", nil, []uint64{0, 1}, undefined},
+		{"time range before the undefined channel", []ReadOpt{BeforeNanos(2)}, []uint64{0, 1}, ""},
+		{"time range after the undefined channel", []ReadOpt{AfterNanos(3)}, []uint64{3}, ""},
+		{"topic", []ReadOpt{WithTopics([]string{"/a"})}, []uint64{0}, undefined},
+	}
+	for _, c := range cases {
+		for _, useIndex := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/useIndex=%t", c.name, useIndex), func(t *testing.T) {
+				reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+				require.NoError(t, err)
+				defer reader.Close()
+				it, err := reader.Messages(append([]ReadOpt{UsingIndex(useIndex)}, c.opts...)...)
+				require.NoError(t, err)
+				var logTimes []uint64
+				err = Range(it, func(_ *Schema, _ *Channel, message *Message) error {
+					logTimes = append(logTimes, message.LogTime)
+					return nil
+				})
+				if c.err == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, c.err)
+					if useIndex {
+						// An indexed read checks a whole chunk before it returns any of its messages.
+						return
+					}
+				}
+				assert.Equal(t, c.expected, logTimes)
+			})
+		}
+	}
+}
+
 func TestIndexedReadWithCorruptRecordBeforeMissingChannel(t *testing.T) {
 	buf := &bytes.Buffer{}
 	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, SkipRepeatedChannelInfos: true})
