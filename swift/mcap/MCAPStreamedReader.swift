@@ -138,6 +138,7 @@ public class MCAPStreamedReader {
     if chunk.compression.isEmpty {
       decompressedData = chunk.records
     } else if let decompress = decompressHandlers[chunk.compression] {
+      try chunk.checkUncompressedSize()
       decompressedData = try decompress(chunk.records, chunk.uncompressedSize)
     } else {
       throw MCAPReadError.unsupportedCompression(chunk.compression)
