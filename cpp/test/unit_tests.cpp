@@ -397,6 +397,34 @@ TEST_CASE("McapReader::byteRange() is empty when the reader is not open", "[read
   REQUIRE(end == 0);
 }
 
+TEST_CASE("A chunk that could not be written does not keep growing", "[writer]") {
+  struct FullDisk final : mcap::IWritable {
+    uint64_t largestWrite = 0;
+    void handleWrite(const std::byte*, uint64_t size) override {
+      largestWrite = std::max(largestWrite, size);
+      if (size >= 1000) {
+        throw std::runtime_error("disk full");
+      }
+    }
+    void end() override {}
+    uint64_t size() const override {
+      return 0;
+    }
+  } output;
+  mcap::McapWriterOptions options("");
+  options.compression = mcap::Compression::None;
+  options.chunkSize = 1000;
+  mcap::McapWriter writer;
+  writer.open(output, options);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(1000);
+  for (uint32_t i = 0; i < 10; ++i) {
+    REQUIRE_THROWS(WriteMsg(writer, channel.id, i, 0, 0, data));
+  }
+  REQUIRE(output.largestWrite < 2000);
+}
+
 TEST_CASE("internal::Parse*()", "[reader]") {
   SECTION("uint64_t") {
     const std::array<std::byte, 8> input = {std::byte(0xef), std::byte(0xcd), std::byte(0xab),

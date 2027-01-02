@@ -1005,6 +1005,23 @@ void McapWriter::writeChunk(IWritable& output) {
   // Throw away any compression results that save less than 2% of the original size
   constexpr double MIN_COMPRESSION_RATIO = 1.02;
 
+  // Start a new chunk afterwards, even if writing this one throws. Otherwise this chunk would keep
+  // growing if the caller goes on writing messages.
+  struct ResetChunk {
+    McapWriter& writer;
+    ~ResetChunk() {
+      writer.uncompressedSize_ = 0;
+      writer.currentChunkStart_ = MaxTime;
+      writer.currentChunkEnd_ = 0;
+      writer.uncompressedChunk_.clear();
+      writer.compressedChunk_.clear();
+      // Clear the records instead of the message indexes, to re-use their allocations.
+      for (auto& messageIndex : writer.currentMessageIndex_) {
+        messageIndex.records.clear();
+      }
+    }
+  } resetChunkOnExit{*this};
+
   Compression compression = Compression::None;
   const uint64_t uncompressedSize = uncompressedSize_;
   uint64_t compressedSize = uncompressedSize;
@@ -1051,10 +1068,6 @@ void McapWriter::writeChunk(IWritable& output) {
         if (messageIndex.records.size() > 0) {
           chunkIndexRecord.messageIndexOffsets.emplace(messageIndex.channelId, output.size());
           write(output, messageIndex);
-          // reset this message index for the next chunk. This allows us to re-use
-          // allocations vs. the alternative strategy of allocating a fresh set of MessageIndex
-          // objects per chunk.
-          messageIndex.records.clear();
         }
       }
     }
@@ -1079,25 +1092,12 @@ void McapWriter::writeChunk(IWritable& output) {
       // chunk. Only write message index records for channels with messages in this chunk.
       if (messageIndex.records.size() > 0) {
         write(output, messageIndex);
-        // reset this message index for the next chunk. This allows us to re-use
-        // allocations vs. the alternative strategy of allocating a fresh set of MessageIndex
-        // objects per chunk.
-        messageIndex.records.clear();
       }
     }
   }
 
-  // Reset uncompressedSize and start/end times for the next chunk
-  uncompressedSize_ = 0;
-  currentChunkStart_ = MaxTime;
-  currentChunkEnd_ = 0;
-
   // Update statistics
   ++statistics_.chunkCount;
-
-  // Reset the chunk buffers
-  uncompressedChunk_.clear();
-  compressedChunk_.clear();
 }
 
 void McapWriter::writeMagic(IWritable& output) {
