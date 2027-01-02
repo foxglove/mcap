@@ -380,7 +380,7 @@ Status McapReader::open(std::string_view filename) {
   // Fully close any previous file first, so that a failed fopen() leaves the reader closed
   // rather than pointing at a FILE* that has already been closed.
   close();
-  file_ = std::fopen(filename.data(), "rb");
+  file_ = std::fopen(std::string(filename).c_str(), "rb");
   if (!file_) {
     const auto msg = internal::StrCat("failed to open \"", filename, "\"");
     return Status{StatusCode::OpenFailed, msg};
@@ -474,6 +474,52 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   return StatusCode::Success;
 }
 
+namespace internal {
+
+/**
+ * @brief Reads the range [start, end) of `source` with a single request and serves later reads
+ * from it. Passes reads through to `source` if the range is too large to hold in memory, if
+ * `source` did not return all of it, or if they go beyond it.
+ */
+class PrefetchReader final : public IReadable {
+public:
+  static constexpr uint64_t MaxLength = 32 * 1024 * 1024;
+
+  PrefetchReader(IReadable& source, ByteOffset start, ByteOffset end)
+      : source_(source)
+      , start_(start) {
+    const uint64_t length = end - start;
+    // The range comes from the file, so check it first: a large read makes the source allocate
+    // memory, and a read past the end can make a stream fail every read after it
+    if (length > 0 && length <= MaxLength && end <= source.size() &&
+        source.read(&data_, start, length) == length) {
+      length_ = length;
+    }
+  }
+
+  uint64_t size() const override {
+    return source_.size();
+  }
+
+  uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+    if (offset >= start_ && offset - start_ < length_ && size <= length_ - (offset - start_)) {
+      *output = data_ + (offset - start_);
+      return size;
+    }
+    // This read may invalidate data_
+    length_ = 0;
+    return source_.read(output, offset, size);
+  }
+
+private:
+  IReadable& source_;
+  ByteOffset start_;
+  std::byte* data_ = nullptr;
+  uint64_t length_ = 0;
+};
+
+}  // namespace internal
+
 Status McapReader::readSummarySection_(IReadable& reader) {
   const uint64_t fileSize = reader.size();
 
@@ -502,7 +548,8 @@ Status McapReader::readSummarySection_(IReadable& reader) {
 
   // Read the Summary section
   bool readStatistics = false;
-  TypedRecordReader typedReader{reader, summaryStart, summaryOffsetStart};
+  internal::PrefetchReader summaryReader{reader, summaryStart, summaryOffsetStart};
+  TypedRecordReader typedReader{summaryReader, summaryStart, summaryOffsetStart};
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
@@ -739,6 +786,9 @@ std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOption
 
 std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
                                                         Timestamp endingBefore) const {
+  if (!input_) {
+    return {0, 0};
+  }
   if (!parsedSummary_) {
     // Nothing has validated the end of the file yet, so read to the end of the input, through the
     // Footer record and the trailing magic bytes, as a streamed read does.
@@ -2068,15 +2118,14 @@ IndexedMessageReader::IndexedMessageReader(
     , options_(options)
     , onMessage_(onMessage)
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
-  auto chunkIndexes = mcapReader_.chunkIndexes();
-  if (chunkIndexes.size() == 0) {
+  const auto& chunkIndexes = mcapReader_.chunkIndexes();
+  if (chunkIndexes.empty()) {
     status_ = mcapReader_.readSummary(ReadSummaryMethod::AllowFallbackScan);
     if (!status_.ok()) {
       return;
     }
-    chunkIndexes = mcapReader_.chunkIndexes();
   }
-  if (chunkIndexes.size() == 0) {
+  if (chunkIndexes.empty()) {
     status_ = Status(StatusCode::NoMessageIndexesAvailable,
                      "cannot read MCAP in time order with no chunk indexes");
     return;
@@ -2095,7 +2144,7 @@ IndexedMessageReader::IndexedMessageReader(
     return;
   }
   // Initialize the read job queue by finding all of the chunks that need to be read from.
-  for (const auto& chunkIndex : mcapReader_.chunkIndexes()) {
+  for (const auto& chunkIndex : chunkIndexes) {
     if (!options_.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime)) {
       // chunk lies entirely outside the requested time range, skip it.
       continue;

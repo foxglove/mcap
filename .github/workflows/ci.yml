@@ -30,6 +30,16 @@ jobs:
       - run: make test-host
       - run: make test-examples-host
       - run: make run-examples-host
+      - name: Check library version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/cpp/v')
+        run: |
+          source_version="$(sed -nE 's/^#define MCAP_LIBRARY_VERSION "(.*)"$/\1/p' mcap/include/mcap/types.hpp)"
+          tag_version="${GITHUB_REF#refs/tags/releases/cpp/v}"
+          if [ "$source_version" != "$tag_version" ]; then
+            echo "::error::cpp/mcap/include/mcap/types.hpp MCAP_LIBRARY_VERSION ($source_version) does not match release tag ($tag_version)"
+            exit 1
+          fi
+          echo "cpp/mcap/include/mcap/types.hpp MCAP_LIBRARY_VERSION ($source_version) matches release tag"
 
   # Native aarch64 coverage for the hardware-specific code paths (e.g. the
   # ARM CRC32 kernel in crc32.hpp), building on the host like cpp-windows
@@ -65,8 +75,8 @@ jobs:
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
-      - run: ./test/build/Debug/bin/unit-tests
-      - run: ./test/build/Debug/bin/unit-tests-nocompress
+      - run: ./build/Debug/bin/unit-tests
+      - run: ./build/Debug/bin/unit-tests-nocompress
 
   cpp-windows:
     runs-on: windows-latest
@@ -88,7 +98,29 @@ jobs:
           python-version: "3.10"
       - run: pip install "conan>=2.0,<3"
       - run: bash build.sh --build-tests-only
-      - run: ./test/build/Debug/bin/unit-tests
+      - run: ./build/Debug/bin/unit-tests
+
+  # The CMake project without Conan: install against system lz4 and zstd,
+  # build a consumer against the installed config, and build the benchmarks,
+  # which use add_subdirectory. The consumer is built twice: once finding lz4
+  # and zstd through their CMake package configs, and once with those configs
+  # disabled so that discovery falls back to pkg-config.
+  cpp-cmake:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblz4-dev libzstd-dev pkg-config
+      - run: cmake -S cpp -B /tmp/mcap-build -DCMAKE_INSTALL_PREFIX=/tmp/mcap-prefix
+      - run: cmake --install /tmp/mcap-build
+      - run: cmake -S cpp/test_package -B /tmp/mcap-consumer -DCMAKE_PREFIX_PATH=/tmp/mcap-prefix
+      - run: cmake --build /tmp/mcap-consumer
+      - run: /tmp/mcap-consumer/test_package
+      - run: cmake -S cpp/test_package -B /tmp/mcap-consumer-pc -DCMAKE_PREFIX_PATH=/tmp/mcap-prefix -DCMAKE_DISABLE_FIND_PACKAGE_lz4=ON -DCMAKE_DISABLE_FIND_PACKAGE_zstd=ON
+      - run: cmake --build /tmp/mcap-consumer-pc
+      - run: /tmp/mcap-consumer-pc/test_package
+      - run: make -C benchmarking cpp_bench
 
   go:
     runs-on: ubuntu-26.04
@@ -128,7 +160,9 @@ jobs:
       run:
         working-directory: python
     permissions:
-      id-token: write
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,65 +172,47 @@ jobs:
       - run: make test
       - run: make examples
       - run: make build
-      - name: Publish mcap to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+      - run: uvx --exclude-newer 2026-12-25 twine@6.2.0 check */dist/*
+      - name: Check version matches tag
+        id: release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/')
+        run: |
+          tag="${GITHUB_REF#refs/tags/releases/python/}"
+          package="${tag%/v*}"
+          version="${tag##*/v}"
+          sdist="$package/dist/${package//-/_}-$version.tar.gz"
+          if [ ! -f "$sdist" ]; then
+            echo "::error::release tag ($GITHUB_REF_NAME) does not match a built package: $sdist not found"
+            exit 1
+          fi
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+      - name: Upload release package
+        id: upload
+        if: steps.release.outputs.package
+        uses: actions/upload-artifact@v7
         with:
-          packages-dir: python/mcap/dist
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
+          name: python-release
+          path: python/${{ steps.release.outputs.package }}/dist/
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Publish mcap-protobuf-support to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+  # Publish from a separate job so that Python build and test code never runs with access to a
+  # publishing token. Each PyPI publisher must also require the pypi environment, because other jobs
+  # in this workflow have id-token permission.
+  python-publish:
+    needs: python
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/')
+    runs-on: ubuntu-26.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
         with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          packages-dir: python/mcap-protobuf-support/dist
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
-
-      - name: Publish mcap-ros1-support to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          packages-dir: python/mcap-ros1-support/dist
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
-
-      - name: Publish mcap-ros2-support to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          packages-dir: python/mcap-ros2-support/dist
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
-
-      - name: Publish mcap to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap/dist
-
-      - name: Publish mcap-protobuf-support to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap-protobuf-support/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap-protobuf-support/dist
-
-      - name: Publish mcap-ros1-support to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap-ros1-support/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap-ros1-support/dist
-
-      - name: Publish mcap-ros2-support to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap-ros2-support/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap-ros2-support/dist
+          # Download by ID so that other jobs in the run cannot replace the package.
+          artifact-ids: ${{ needs.python.outputs.artifact-id }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
 
   rust:
     runs-on: ubuntu-26.04
