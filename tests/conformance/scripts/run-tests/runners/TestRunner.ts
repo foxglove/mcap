@@ -6,8 +6,24 @@ import type {
   TestCase,
 } from "../types.ts";
 
+/** Thrown by a runner whose reader runs in this process, with what was read before the error. */
+export class PartialReadError extends Error {
+  readonly result: StreamedReadTestResult | IndexedReadTestResult;
+
+  constructor(result: StreamedReadTestResult | IndexedReadTestResult, cause: unknown) {
+    super("The file could not be read completely", { cause });
+    this.result = result;
+  }
+}
+
 export abstract class StreamedReadTestRunner {
   abstract readonly name: string;
+
+  /** Which damaged files to test, in addition to those for all readers. */
+  readonly malformedFiles: "streamed" | "indexed" = "streamed";
+
+  /** False if the reader parses the whole file before it returns anything. */
+  readonly returnsRecordsBeforeError: boolean = true;
 
   /**
    * @returns true if the test variant is supported; false if it is not. If this method returns
@@ -20,6 +36,8 @@ export abstract class StreamedReadTestRunner {
    * `child_process.exec`.
    * @param filePath A path to a `.mcap` file that should be read.
    * @returns a StreamedReadTestResult object.
+   * @throws if the file cannot be read. What was read before the error must be in a
+   * `PartialReadError`, or in the standard output of the process.
    */
   abstract runReadTest(filePath: string): Promise<StreamedReadTestResult>;
 
@@ -30,6 +48,9 @@ export abstract class StreamedReadTestRunner {
 
 export abstract class IndexedReadTestRunner {
   abstract readonly name: string;
+
+  /** Which damaged files to test, in addition to those for all readers. */
+  readonly malformedFiles: "streamed" | "indexed" = "indexed";
 
   /**
    * @returns true if the test variant is supported; false if it is not. If this method returns
@@ -42,6 +63,8 @@ export abstract class IndexedReadTestRunner {
    * `child_process.exec`.
    * @param filePath A path to a `.mcap` file that should be read.
    * @returns an IndexedReadTestResult object.
+   * @throws if the file cannot be read. What was read before the error must be in a
+   * `PartialReadError`, or in the standard output of the process.
    */
   abstract runReadTest(filePath: string): Promise<IndexedReadTestResult>;
 

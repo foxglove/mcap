@@ -202,13 +202,14 @@ func readStreamed(w io.Writer, filepath string) error {
 	if err != nil {
 		return err
 	}
+	var readErr error
 	for {
 		tokenType, data, err := lexer.Next(nil)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
+			if !errors.Is(err, io.EOF) {
+				readErr = err
 			}
-			return err
+			break
 		}
 		switch tokenType {
 		case mcap.TokenHeader:
@@ -313,7 +314,7 @@ func readStreamed(w io.Writer, filepath string) error {
 	if err != nil {
 		return err
 	}
-	return nil
+	return readErr
 }
 
 func readIndexed(w io.Writer, filepath string) error {
@@ -353,13 +354,15 @@ func readIndexed(w io.Writer, filepath string) error {
 	knownSchemaIDs := make(map[uint16]bool)
 	knownChannelIDs := make(map[uint16]bool)
 
+	var readErr error
 	for {
 		schema, channel, message, err := it.NextInto(nil)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return err
+			readErr = err
+			break
 		}
 		if _, found := knownSchemaIDs[schema.ID]; !found {
 			knownSchemaIDs[schema.ID] = true
@@ -379,7 +382,7 @@ func readIndexed(w io.Writer, filepath string) error {
 	if err != nil {
 		return err
 	}
-	return nil
+	return readErr
 }
 
 func main() {
@@ -391,7 +394,7 @@ func main() {
 		err = readIndexed(os.Stdout, filepath)
 	}
 	if err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }

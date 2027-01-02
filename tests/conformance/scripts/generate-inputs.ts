@@ -13,7 +13,11 @@ import malformedFiles from "../variants/malformedFiles.ts";
 import { TestFeatures } from "../variants/types.ts";
 import type { TestDataRecord, TestFeature } from "../variants/types.ts";
 
-function generateFile(features: Set<TestFeature>, records: TestDataRecord[]) {
+function generateFile(
+  features: Set<TestFeature>,
+  records: TestDataRecord[],
+  { chunkPerMessage = false } = {},
+) {
   const builder = new McapRecordBuilder({
     padRecords: features.has(TestFeatures.AddExtraDataToRecords),
   });
@@ -23,7 +27,7 @@ function generateFile(features: Set<TestFeature>, records: TestDataRecord[]) {
   const chunk = features.has(TestFeatures.UseChunks)
     ? new McapChunkBuilder({ useMessageIndex: features.has(TestFeatures.UseMessageIndex) })
     : undefined;
-  const chunkCount = chunk ? 1 : 0;
+  let chunkCount = 0;
 
   const metadataIndexes: MetadataIndex[] = [];
   const attachmentIndexes: AttachmentIndex[] = [];
@@ -37,6 +41,42 @@ function generateFile(features: Set<TestFeature>, records: TestDataRecord[]) {
   let messageStartTime: bigint | undefined;
   let messageEndTime: bigint | undefined;
   const channelMessageCounts = new Map<number, bigint>();
+
+  function finishChunk() {
+    if (!chunk || chunk.buffer.byteLength === 0) {
+      return;
+    }
+    const chunkStartOffset = BigInt(builder.length);
+    const chunkLength = builder.writeChunk({
+      compression: "",
+      messageStartTime: chunk.messageStartTime,
+      messageEndTime: chunk.messageEndTime,
+      uncompressedCrc: crc32(chunk.buffer),
+      uncompressedSize: BigInt(chunk.buffer.byteLength),
+      records: chunk.buffer,
+    });
+    const messageIndexOffsets = new Map<number, bigint>();
+    let messageIndexLength = 0n;
+    for (const index of chunk.indices) {
+      messageIndexOffsets.set(index.channelId, BigInt(builder.length));
+      messageIndexLength += builder.writeMessageIndex(index);
+    }
+    if (features.has(TestFeatures.UseChunkIndex)) {
+      chunkIndexes.push({
+        compression: "",
+        messageStartTime: chunk.messageStartTime,
+        messageEndTime: chunk.messageEndTime,
+        uncompressedSize: BigInt(chunk.buffer.byteLength),
+        compressedSize: BigInt(chunk.buffer.byteLength),
+        chunkStartOffset,
+        chunkLength,
+        messageIndexLength,
+        messageIndexOffsets,
+      });
+    }
+    chunk.reset();
+    chunkCount++;
+  }
 
   for (const record of records) {
     switch (record.type) {
@@ -65,6 +105,9 @@ function generateFile(features: Set<TestFeature>, records: TestDataRecord[]) {
         );
         if (chunk) {
           chunk.addMessage(record);
+          if (chunkPerMessage) {
+            finishChunk();
+          }
         } else {
           builder.writeMessage(record);
         }
@@ -104,36 +147,7 @@ function generateFile(features: Set<TestFeature>, records: TestDataRecord[]) {
       }
     }
   }
-  if (chunk) {
-    const chunkStartOffset = BigInt(builder.length);
-    const chunkLength = builder.writeChunk({
-      compression: "",
-      messageStartTime: chunk.messageStartTime,
-      messageEndTime: chunk.messageEndTime,
-      uncompressedCrc: crc32(chunk.buffer),
-      uncompressedSize: BigInt(chunk.buffer.byteLength),
-      records: chunk.buffer,
-    });
-    const messageIndexOffsets = new Map<number, bigint>();
-    let messageIndexLength = 0n;
-    for (const index of chunk.indices) {
-      messageIndexOffsets.set(index.channelId, BigInt(builder.length));
-      messageIndexLength += builder.writeMessageIndex(index);
-    }
-    if (features.has(TestFeatures.UseChunkIndex)) {
-      chunkIndexes.push({
-        compression: "",
-        messageStartTime: chunk.messageStartTime,
-        messageEndTime: chunk.messageEndTime,
-        uncompressedSize: BigInt(chunk.buffer.byteLength),
-        compressedSize: BigInt(chunk.buffer.byteLength),
-        chunkStartOffset,
-        chunkLength,
-        messageIndexLength,
-        messageIndexOffsets,
-      });
-    }
-  }
+  finishChunk();
 
   builder.writeDataEnd({ dataSectionCrc: crc32(builder.buffer) });
 
@@ -282,9 +296,23 @@ function* generateFiles(): Generator<{ relativePath: string; data: Uint8Array }>
   const features = new Set(Object.values(TestFeatures));
   features.delete(TestFeatures.AddExtraDataToRecords);
   const { records } = inputs.find(({ baseName }) => baseName === "OneMessage")!;
-  const validFile = generateFile(features, records);
-  for (const { name, damage } of malformedFiles) {
-    yield { relativePath: path.join("Malformed", `${name}.mcap`), data: damage(validFile) };
+  const laterMessages = [3n, 4n].map((logTime, i) => ({
+    type: "Message" as const,
+    channelId: 1,
+    publishTime: logTime,
+    logTime,
+    data: new Uint8Array([1, 2, 3]),
+    sequence: 11 + i,
+  }));
+  const oneChunk = generateFile(features, records);
+  const threeChunks = generateFile(features, [...records, ...laterMessages], {
+    chunkPerMessage: true,
+  });
+  for (const { name, threeChunks: useThreeChunks = false, damage } of malformedFiles) {
+    yield {
+      relativePath: path.join("Malformed", `${name}.mcap`),
+      data: damage(useThreeChunks ? threeChunks : oneChunk),
+    };
   }
 }
 

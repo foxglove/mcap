@@ -225,21 +225,15 @@ int main(int argc, char** argv) {
     }));
   };
 
-  while (reader.next()) {
-    if (!reader.status().ok()) {
-      json output = {{"error", reader.status().message}};
-      std::cout << output.dump() << "\n";
-      return 1;
-    }
-  }
-
   // next() also returns false for a record that cannot be read
-  if (!reader.status().ok()) {
-    std::cerr << "failed to read: " << reader.status().message << std::endl;
-    return 1;
+  while (reader.next() && reader.status().ok()) {
   }
 
   json output = {{"records", recordsJson}};
   std::cout << output.dump() << "\n";
+  if (!reader.status().ok()) {
+    std::cerr << "failed to read: " << reader.status().message << std::endl;
+    return 1;
+  }
   return 0;
 }

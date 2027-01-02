@@ -5,7 +5,14 @@ export type MalformedFile = {
   name: string;
   /** The kinds of readers that read the damaged part of the file. */
   readers: "all" | "streamed" | "indexed";
-  /** Returns a damaged version of `data`, a valid file whose only chunk is not compressed. */
+  /** Damage a file with three chunks of one message each, rather than one with a single chunk. */
+  threeChunks?: boolean;
+  /**
+   * The sequence numbers of the messages that readers must return before the error. They must not
+   * return messages after the damage.
+   */
+  messagesBeforeError?: number[];
+  /** Returns a damaged version of `data`, a valid file whose chunks are not compressed. */
   damage: (data: Uint8Array) => Uint8Array;
 };
 
@@ -27,6 +34,14 @@ function findRecord(view: DataView, opcode: Opcode, startOffset: number): number
 
 function findChunk(view: DataView): number {
   return findRecord(view, Opcode.CHUNK, MCAP_MAGIC_LENGTH);
+}
+
+/** Makes the first message in a chunk claim to be longer than the chunk. */
+function damageMessage(view: DataView, chunk: number): void {
+  const message = findRecord(view, Opcode.MESSAGE, chunk + CHUNK_RECORDS_OFFSET);
+  view.setBigUint64(message + 1, HUGE_LENGTH, true);
+  // Readers that check CRCs should not stop before the message.
+  view.setUint32(chunk + CHUNK_CRC_OFFSET, 0);
 }
 
 function edit(data: Uint8Array, change: (view: DataView) => void): Uint8Array {
@@ -55,11 +70,18 @@ const malformedFiles: MalformedFile[] = [
     readers: "all",
     damage: (data) =>
       edit(data, (view) => {
-        const chunk = findChunk(view);
-        const message = findRecord(view, Opcode.MESSAGE, chunk + CHUNK_RECORDS_OFFSET);
-        view.setBigUint64(message + 1, HUGE_LENGTH, true);
-        // Readers that check CRCs should not stop before the message.
-        view.setUint32(chunk + CHUNK_CRC_OFFSET, 0);
+        damageMessage(view, findChunk(view));
+      }),
+  },
+  {
+    name: "RecordLengthInSecondChunk",
+    readers: "all",
+    threeChunks: true,
+    messagesBeforeError: [10],
+    damage: (data) =>
+      edit(data, (view) => {
+        const firstMessageIndex = findRecord(view, Opcode.MESSAGE_INDEX, findChunk(view));
+        damageMessage(view, findRecord(view, Opcode.CHUNK, firstMessageIndex));
       }),
   },
   {

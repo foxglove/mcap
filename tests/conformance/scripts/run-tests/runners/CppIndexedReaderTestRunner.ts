@@ -8,12 +8,14 @@ import type { TestVariant } from "../../../variants/types.ts";
 import type { IndexedReadTestResult } from "../types.ts";
 
 export default class CppIndexedReaderTestRunner extends IndexedReadTestRunner {
-  readonly name = "cpp-indexed-reader";
+  readonly name: string = "cpp-indexed-reader";
+  protected readonly readOrder: string = "log-time-order";
 
   async runReadTest(filePath: string): Promise<IndexedReadTestResult> {
-    const { stdout } = await promisify(exec)(`./indexed-reader-conformance ${filePath}`, {
-      cwd: join(import.meta.dirname, "../../../../../cpp/build/Debug/bin"),
-    });
+    const { stdout } = await promisify(exec)(
+      `./indexed-reader-conformance ${filePath} ${this.readOrder}`,
+      { cwd: join(import.meta.dirname, "../../../../../cpp/build/Debug/bin") },
+    );
     return JSON.parse(stdout) as IndexedReadTestResult;
   }
 

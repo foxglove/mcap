@@ -15,13 +15,18 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let file = std::fs::read(&args[1])?;
     let mut json_records: Vec<Value> = vec![];
+    let mut result = Ok(());
     for rec in mcap::read::ChunkFlattener::new(&file)? {
-        let r = rec?;
-        if !matches!(r, Record::MessageIndex(_)) {
-            json_records.push(serialization::as_json(&r));
+        match rec {
+            Ok(Record::MessageIndex(_)) => {}
+            Ok(r) => json_records.push(serialization::as_json(&r)),
+            Err(err) => {
+                result = Err(err.into());
+                break;
+            }
         }
     }
     let out = json!({ "records": json_records });
     print!("{}", serde_json::to_string_pretty(&out).unwrap());
-    Ok(())
+    result
 }

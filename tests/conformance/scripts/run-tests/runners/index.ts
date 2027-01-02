@@ -1,3 +1,4 @@
+import CppFileOrderReaderTestRunner from "./CppFileOrderReaderTestRunner.ts";
 import CppIndexedReaderTestRunner from "./CppIndexedReaderTestRunner.ts";
 import CppStreamedReaderTestRunner from "./CppStreamedReaderTestRunner.ts";
 import CppStreamedWriterTestRunner from "./CppStreamedWriterTestRunner.ts";
@@ -21,6 +22,7 @@ import TypescriptStreamedReaderTestRunner from "./TypescriptStreamedReaderTestRu
 import TypescriptWriterTestRunner from "./TypescriptWriterTestRunner.ts";
 
 const runners: readonly (IndexedReadTestRunner | StreamedReadTestRunner | WriteTestRunner)[] = [
+  new CppFileOrderReaderTestRunner(),
   new CppIndexedReaderTestRunner(),
   new CppStreamedReaderTestRunner(),
   new CppStreamedWriterTestRunner(),

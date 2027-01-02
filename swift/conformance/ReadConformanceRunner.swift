@@ -62,31 +62,43 @@ private func toJson(_ record: Record) -> [String: Any] {
   ]
 }
 
-private func readStreamed(file: FileHandle) throws -> Data {
+/// Returns the output, and the error that stopped the read, if any. The output has what was read before it.
+private func readStreamed(file: FileHandle) throws -> (Data, Error?) {
   let reader = MCAPStreamedReader()
   var records: [Record] = []
-  while case let data = file.readData(ofLength: 4 * 1024), data.count != 0 {
-    reader.append(data)
-    while let record = try reader.nextRecord() {
-      if !(record is MessageIndex) {
-        records.append(record)
+  var readError: Error?
+  do {
+    while case let data = file.readData(ofLength: 4 * 1024), data.count != 0 {
+      reader.append(data)
+      while let record = try reader.nextRecord() {
+        if !(record is MessageIndex) {
+          records.append(record)
+        }
       }
     }
+    reader.end()
+    _ = try reader.nextRecord()
+  } catch {
+    readError = error
   }
-  reader.end()
-  _ = try reader.nextRecord()
   let data = try JSONSerialization.data(withJSONObject: ["records": records.map(toJson)], options: .prettyPrinted)
-  return data
+  return (data, readError)
 }
 
-private func readIndexed(file: FileHandle) throws -> Data {
+/// Returns the output, and the error that stopped the read, if any. The output has what was read before it.
+private func readIndexed(file: FileHandle) throws -> (Data, Error?) {
   let reader = try MCAPRandomAccessReader(FileHandleReadable(fileHandle: file))
   let schemas: [Record] = reader.schemasById.values.map { $0 }.sorted { $0.id < $1.id }
   let channels: [Record] = reader.channelsById.values.map { $0 }.sorted { $0.id < $1.id }
   var messages: [Record] = []
   let iterator = reader.messageIterator()
-  while let message = try iterator.next() {
-    messages.append(message)
+  var readError: Error?
+  do {
+    while let message = try iterator.next() {
+      messages.append(message)
+    }
+  } catch {
+    readError = error
   }
   var statistics: [Record] = []
   if let statisticRecord = reader.statistics {
@@ -102,7 +114,7 @@ private func readIndexed(file: FileHandle) throws -> Data {
     ],
     options: .prettyPrinted
   )
-  return data
+  return (data, readError)
 }
 
 struct FileHandleReadable: IRandomAccessReadable {
@@ -143,18 +155,22 @@ enum ReadConformanceRunner {
     let filename = CommandLine.arguments[2]
     let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: filename))
 
-    var data = Data()
+    let data: Data
+    let readError: Error?
     switch mode {
     case .streamed:
-      data = try readStreamed(file: file)
+      (data, readError) = try readStreamed(file: file)
     case .indexed:
-      data = try readIndexed(file: file)
+      (data, readError) = try readIndexed(file: file)
     }
 
     if #available(macOS 10.15.4, *) {
       try FileHandle.standardOutput.write(contentsOf: data)
     } else {
       FileHandle.standardOutput.write(data)
+    }
+    if let readError = readError {
+      throw readError
     }
   }
 }

@@ -42,16 +42,24 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut reader = IndexedReader::new(&summary)?;
+    let mut result = Ok(());
     while let Some(event) = reader.next_event() {
-        match event? {
-            IndexedReadEvent::ReadChunkRequest { offset, length } => {
+        match event {
+            Err(err) => {
+                result = Err(err.into());
+                break;
+            }
+            Ok(IndexedReadEvent::ReadChunkRequest { offset, length }) => {
                 let chunk_data = file
                     .get(offset as usize..)
                     .and_then(|data| data.get(..length))
                     .ok_or("chunk is outside of the file")?;
-                reader.insert_chunk_record_data(offset, chunk_data)?;
+                if let Err(err) = reader.insert_chunk_record_data(offset, chunk_data) {
+                    result = Err(err.into());
+                    break;
+                }
             }
-            IndexedReadEvent::Message { header, data } => {
+            Ok(IndexedReadEvent::Message { header, data }) => {
                 messages.push(serialization::as_json(&Record::Message {
                     header,
                     data: std::borrow::Cow::Borrowed(data),
@@ -101,5 +109,5 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         "statistics": statistics,
     });
     print!("{}", serde_json::to_string_pretty(&out).unwrap());
-    Ok(())
+    result
 }

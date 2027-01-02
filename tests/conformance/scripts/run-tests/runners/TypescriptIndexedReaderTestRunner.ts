@@ -2,7 +2,7 @@ import { McapIndexedReader } from "@mcap/core";
 import { FileHandleReadable } from "@mcap/nodejs";
 import fs from "node:fs/promises";
 
-import { IndexedReadTestRunner } from "./TestRunner.ts";
+import { IndexedReadTestRunner, PartialReadError } from "./TestRunner.ts";
 import { TestFeatures } from "../../../variants/types.ts";
 import type { TestVariant } from "../../../variants/types.ts";
 import { toSerializableMcapRecord } from "../toSerializableMcapRecord.ts";
@@ -63,8 +63,12 @@ export default class TypescriptIndexedReaderTestRunner extends IndexedReadTestRu
     for (const record of reader.channelsById.values()) {
       testResult.channels.push(toSerializableMcapRecord(record));
     }
-    for await (const record of reader.readMessages()) {
-      testResult.messages.push(toSerializableMcapRecord(record));
+    try {
+      for await (const record of reader.readMessages()) {
+        testResult.messages.push(toSerializableMcapRecord(record));
+      }
+    } catch (error) {
+      throw new PartialReadError(testResult, error);
     }
     if (reader.statistics) {
       testResult.statistics.push(toSerializableMcapRecord(reader.statistics));
