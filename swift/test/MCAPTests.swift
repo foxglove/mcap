@@ -191,7 +191,7 @@ struct MCAPTests {
         .extraneousDataAfterMagic(length: extraRecord.count - buffer.data.count)
     )
     // The trailing magic bytes are all that remains after the Footer.
-    #expect(try errorAfterEnd(buffer.data.dropLast(3)) == .unexpectedEndOfInput(bytesRemaining: 5))
+    #expect(try errorAfterEnd(buffer.data.dropLast(3)) == .unexpectedEndOfInput(unparsedBytes: 5))
 
     var badMagic = buffer.data
     badMagic[badMagic.count - 1] = 0
@@ -206,7 +206,7 @@ struct MCAPTests {
     reader.append(data)
     reader.end()
     #expect(try reader.nextRecord() is Header)
-    #expect(throws: MCAPReadError.unexpectedEndOfInput(bytesRemaining: 0)) { try reader.nextRecord() }
+    #expect(throws: MCAPReadError.unexpectedEndOfInput(unparsedBytes: 0)) { try reader.nextRecord() }
   }
 
   @Test
