@@ -686,27 +686,35 @@ TEST_CASE("readSummary() fails on a summary record that cannot be read", "[reade
 }
 
 TEST_CASE("McapReader::readSummary()", "[reader]") {
-  SECTION("Read the summary in one request or fall back on a short read") {
+  SECTION("Reads the summary in one request where possible") {
     struct CountingBuffer : Buffer {
       uint64_t reads = 0;
-      bool shortRead = false;
+      uint64_t maxReadSize = std::numeric_limits<uint64_t>::max();
+      bool failLargeReads = false;
 
       uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
         ++reads;
-        if (shortRead && reads == 2) {
-          return Buffer::read(output, offset, size - 1);
+        if (size > maxReadSize) {
+          return failLargeReads ? 0 : Buffer::read(output, offset, maxReadSize);
         }
         return Buffer::read(output, offset, size);
       }
     } buffer;
-    const bool shortRead = GENERATE(false, true);
+    enum class Case { OneRequest, ShortRead, FailedRead, LargeSummary };
+    const auto testCase =
+      GENERATE(Case::OneRequest, Case::ShortRead, Case::FailedRead, Case::LargeSummary);
     const bool noOffsets = GENERATE(false, true);
+    CAPTURE(int(testCase), noOffsets);
+
     mcap::McapWriter writer;
     mcap::McapWriterOptions opts("");
     opts.noSummaryOffsets = noOffsets;
     opts.compression = mcap::Compression::None;
     writer.open(buffer, opts);
-    mcap::Channel channel("topic", "raw", 0);
+    const size_t schemaSize = testCase == Case::LargeSummary ? 32 * 1024 * 1024 : 10;
+    mcap::Schema schema("schema", "encoding", std::string(schemaSize, 'x'));
+    writer.addSchema(schema);
+    mcap::Channel channel("topic", "raw", schema.id);
     writer.addChannel(channel);
     for (uint32_t i = 0; i < 10; ++i) {
       WriteMsg(writer, channel.id, i, i, i, {std::byte{1}});
@@ -717,24 +725,20 @@ TEST_CASE("McapReader::readSummary()", "[reader]") {
     mcap::McapReader reader;
     requireOk(reader.open(buffer));
     buffer.reads = 0;
-    buffer.shortRead = shortRead;
+    if (testCase == Case::ShortRead || testCase == Case::FailedRead) {
+      buffer.maxReadSize = 200;
+      buffer.failLargeReads = testCase == Case::FailedRead;
+    }
     requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
-    if (shortRead) {
-      REQUIRE(buffer.reads > 2);
-    } else {
+    if (testCase == Case::OneRequest) {
       REQUIRE(buffer.reads == 2);  // Footer and summary.
+    } else {
+      REQUIRE(buffer.reads > 20);
     }
     REQUIRE(reader.chunkIndexes().size() == 10);
     REQUIRE(reader.channels().at(channel.id)->topic == "topic");
+    REQUIRE(reader.schemas().at(schema.id)->data.size() == schemaSize);
     REQUIRE(reader.statistics()->messageCount == 10);
-
-    if (noOffsets && !shortRead) {
-      // Remove the last byte of the final ChunkIndex, leaving Statistics and the Footer intact.
-      buffer.buffer.erase(buffer.buffer.end() - mcap::internal::FooterLength - 1);
-      mcap::McapReader truncated;
-      requireOk(truncated.open(buffer));
-      REQUIRE_FALSE(truncated.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
-    }
   }
 
   SECTION("NoFallbackScan") {

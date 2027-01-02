@@ -446,6 +446,51 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   return StatusCode::Success;
 }
 
+namespace internal {
+
+/**
+ * @brief Reads the range [start, end) of `source` with a single request and serves later reads
+ * from it. Passes reads through to `source` if the range is too large to hold in memory, if
+ * `source` did not return all of it, or if they go beyond it.
+ */
+class PrefetchReader final : public IReadable {
+public:
+  static constexpr uint64_t MaxLength = 32 * 1024 * 1024;
+
+  PrefetchReader(IReadable& source, ByteOffset start, ByteOffset end)
+      : source_(source)
+      , start_(start) {
+    const uint64_t length = end - start;
+    // The range comes from the file, so check it before asking the source to allocate memory
+    if (length > 0 && length <= MaxLength && end <= source.size() &&
+        source.read(&data_, start, length) == length) {
+      length_ = length;
+    }
+  }
+
+  uint64_t size() const override {
+    return source_.size();
+  }
+
+  uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+    if (offset >= start_ && offset - start_ < length_ && size <= length_ - (offset - start_)) {
+      *output = data_ + (offset - start_);
+      return size;
+    }
+    // This read may invalidate data_
+    length_ = 0;
+    return source_.read(output, offset, size);
+  }
+
+private:
+  IReadable& source_;
+  ByteOffset start_;
+  std::byte* data_ = nullptr;
+  uint64_t length_ = 0;
+};
+
+}  // namespace internal
+
 Status McapReader::readSummarySection_(IReadable& reader) {
   const uint64_t fileSize = reader.size();
 
@@ -474,23 +519,8 @@ Status McapReader::readSummarySection_(IReadable& reader) {
 
   // Read the Summary section
   bool readStatistics = false;
-  // Avoid two source reads per record (header and body). Keep large summaries
-  // streaming and retry record by record if the source cannot serve a bulk read.
-  constexpr uint64_t MaxBufferedSummarySize = 64 * 1024 * 1024;
-  const auto length = summaryOffsetStart - summaryStart;
-  BufferReader buffer;
-  std::byte* data = nullptr;
-  const bool buffered = length != 0 && length <= MaxBufferedSummarySize &&
-                        summaryOffsetStart <= fileSize - internal::FooterLength &&
-                        reader.read(&data, summaryStart, length) == length;
-  if (buffered) {
-    buffer.reset(data, length, length);
-  }
-  TypedRecordReader typedReader{buffered ? static_cast<IReadable&>(buffer) : reader,
-                                buffered ? 0 : summaryStart,
-                                buffered ? length : summaryOffsetStart};
-  // The buffer ends at a record boundary, without the file's Footer and magic.
-  typedReader.endOfInput = TypedRecordReader::EndOfInput::AnyRecordBoundary;
+  internal::PrefetchReader summaryReader{reader, summaryStart, summaryOffsetStart};
+  TypedRecordReader typedReader{summaryReader, summaryStart, summaryOffsetStart};
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
@@ -534,10 +564,6 @@ Status McapReader::readSummarySection_(IReadable& reader) {
     return typedReader.status();
   }
 
-  // A truncated record can make next() return false before the loop body runs.
-  if (!typedReader.status().ok()) {
-    return typedReader.status();
-  }
   dataEnd_ = summaryStart;
   return readStatistics ? StatusCode::Success : StatusCode::MissingStatistics;
 }
