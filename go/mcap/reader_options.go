@@ -24,7 +24,8 @@ type ReadOptions struct {
 
 	MetadataCallback func(*Metadata) error
 
-	// ValidateChunkCRCs is set by the ValidateChunkCRCs option.
+	// ValidateChunkCRCs makes the read fail at a chunk that does not match its CRC. See the
+	// ValidateChunkCRCs option.
 	ValidateChunkCRCs bool
 
 	// StartNanos is an inclusive lower bound on message log times. A bound set through

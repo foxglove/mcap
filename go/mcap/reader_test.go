@@ -1911,7 +1911,7 @@ func TestValidateChunkCRCs(t *testing.T) {
 				crc := buf.Bytes()[writer.ChunkIndexes[0].ChunkStartOffset+crcOffset:][:4]
 				require.NotEqual(t, make([]byte, 4), crc)
 
-				// Every read uses the same reader, so that an option must not affect later reads.
+				// All reads share one Reader, to check that the option does not carry over to later reads.
 				reader, err := NewReader(bytes.NewReader(buf.Bytes()))
 				require.NoError(t, err)
 				defer reader.Close()
@@ -1936,6 +1936,27 @@ func TestValidateChunkCRCs(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestValidatingChunkOfOneGiB(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: CompressionZSTD})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	// Only the declared size is 1 GiB. Reaching the mismatch means that the buffer was allocated.
+	sizeField := buf.Bytes()[writer.ChunkIndexes[0].ChunkStartOffset+9+8+8:]
+	binary.LittleEndian.PutUint64(sizeField, 1<<30)
+
+	lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+	require.NoError(t, err)
+	defer lexer.Close()
+	_, _, err = lexer.Next(nil) // header
+	require.NoError(t, err)
+	_, _, err = lexer.Next(nil)
+	require.ErrorContains(t, err, "chunk has")
 }
 
 func TestChunkUncompressedSizeMismatch(t *testing.T) {
