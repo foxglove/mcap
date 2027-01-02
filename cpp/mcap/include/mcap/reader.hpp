@@ -333,8 +333,9 @@ public:
    * LogTimeOrder and ReverseLogTimeOrder keep each chunk decompressed in memory from its first
    * message to its last, so memory use grows with the number of chunks whose time ranges overlap.
    * For a file written far out of log time order, that can be close to the uncompressed size of
-   * the whole file. FileOrder keeps one chunk in memory at a time. To read such a file in time
-   * order more than once, rewrite it once with `mcap sort`, which needs at least as much memory.
+   * the whole file. The memory stays allocated at its peak until the iterator is destroyed.
+   * FileOrder keeps one chunk in memory at a time. To read such a file in time order more than
+   * once, rewrite it once with `mcap sort`, which needs at least as much memory.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
 
