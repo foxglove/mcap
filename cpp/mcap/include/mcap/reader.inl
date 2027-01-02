@@ -474,6 +474,52 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   return StatusCode::Success;
 }
 
+namespace internal {
+
+/**
+ * @brief Reads the range [start, end) of `source` with a single request and serves later reads
+ * from it. Passes reads through to `source` if the range is too large to hold in memory, if
+ * `source` did not return all of it, or if they go beyond it.
+ */
+class PrefetchReader final : public IReadable {
+public:
+  static constexpr uint64_t MaxLength = 32 * 1024 * 1024;
+
+  PrefetchReader(IReadable& source, ByteOffset start, ByteOffset end)
+      : source_(source)
+      , start_(start) {
+    const uint64_t length = end - start;
+    // The range comes from the file, so check it first: a large read makes the source allocate
+    // memory, and a read past the end can make a stream fail every read after it
+    if (length > 0 && length <= MaxLength && end <= source.size() &&
+        source.read(&data_, start, length) == length) {
+      length_ = length;
+    }
+  }
+
+  uint64_t size() const override {
+    return source_.size();
+  }
+
+  uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+    if (offset >= start_ && offset - start_ < length_ && size <= length_ - (offset - start_)) {
+      *output = data_ + (offset - start_);
+      return size;
+    }
+    // This read may invalidate data_
+    length_ = 0;
+    return source_.read(output, offset, size);
+  }
+
+private:
+  IReadable& source_;
+  ByteOffset start_;
+  std::byte* data_ = nullptr;
+  uint64_t length_ = 0;
+};
+
+}  // namespace internal
+
 Status McapReader::readSummarySection_(IReadable& reader) {
   const uint64_t fileSize = reader.size();
 
@@ -502,7 +548,8 @@ Status McapReader::readSummarySection_(IReadable& reader) {
 
   // Read the Summary section
   bool readStatistics = false;
-  TypedRecordReader typedReader{reader, summaryStart, summaryOffsetStart};
+  internal::PrefetchReader summaryReader{reader, summaryStart, summaryOffsetStart};
+  TypedRecordReader typedReader{summaryReader, summaryStart, summaryOffsetStart};
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
