@@ -343,6 +343,27 @@ def make_reader(
     )
 
 
+class _IndependentStream(io.RawIOBase):
+    """Reads a shared seekable stream from its own position, so that other reads from
+    the stream do not disturb a scan that is paused between messages. Closing it leaves
+    the shared stream open."""
+
+    def __init__(self, stream: IO[bytes]):
+        self._stream = stream
+        self._position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self._stream.seek(self._position, io.SEEK_SET)
+        # Not readinto: file-like objects may not have it, or may customize only read.
+        data = self._stream.read(len(buffer))
+        buffer[: len(data)] = data
+        self._position += len(data)
+        return len(data)
+
+
 class SeekingReader(McapReader):
     """an McapReader for reading out of seekable data sources.
 
@@ -409,8 +430,13 @@ class SeekingReader(McapReader):
             # No chunk indices available, so there is no index to search for messages.
             # use a non-seeking reader to read linearly through the stream.
             self._stream.seek(0, io.SEEK_SET)
+            stream = self._stream
+            if not log_time_order:
+                # The caller may move the stream between messages. In log time order, all
+                # messages are read before the first one is returned.
+                stream = io.BufferedReader(_IndependentStream(self._stream))
             yield from NonSeekingReader(
-                self._stream,
+                stream,
                 validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).iter_messages(
