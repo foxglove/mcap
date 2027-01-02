@@ -81,8 +81,8 @@ struct MCAP_PUBLIC IReadable {
    * `ReadMessageOptions::decompressionThreads`.
    *
    * The default `readInto()` calls `read()`, which usually uses one buffer for all threads.
-   * Override `readInto()` before returning true here, unless each thread has its own buffer in
-   * `read()`.
+   * Override `readInto()` before returning true here, unless `read()` itself is safe to call from
+   * several threads, for example because it returns pointers into memory.
    */
   virtual bool supportsConcurrentRead() const {
     return false;
