@@ -648,6 +648,9 @@ pub struct IndexedReaderOptions {
     pub record_length_limit: Option<usize>,
     /// Enables chunk CRC validation. The reader checks each chunk that it loads before yielding any
     /// messages from it. Chunks written without a CRC are not checked. Defaults to false.
+    ///
+    /// This changes the range in each [`IndexedReadEvent::ReadChunkRequest`]: it starts at the chunk
+    /// record instead of at its compressed data. Insert exactly the range that the event asks for.
     pub validate_chunk_crcs: bool,
 }
 
