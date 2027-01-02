@@ -27,7 +27,9 @@ enum struct ReadSummaryMethod {
   /**
    * @brief If the Summary section is missing or incomplete, allow falling back
    * to reading the file sequentially to produce seeking indexes and summary
-   * statistics.
+   * statistics. A Summary section with chunk indexes is incomplete if it does not
+   * contain the channels and schemas of their messages. In that case, the indexes
+   * and statistics still come from the Summary section.
    */
   AllowFallbackScan,
   /**
@@ -329,6 +331,14 @@ public:
    * if readOrder == FileOrder, messages will be returned in the order they appear in the MCAP file.
    * if readOrder == LogTimeOrder, messages will be returned in ascending log time order.
    * if readOrder == ReverseLogTimeOrder, messages will be returned in descending log time order.
+   *
+   * LogTimeOrder and ReverseLogTimeOrder keep each chunk decompressed in memory from its first
+   * message to its last, so memory use grows with the number of chunks whose time ranges overlap.
+   * For a file written far out of log time order, that can be close to the uncompressed size of
+   * the whole file. The memory stays allocated at its peak until the iteration reaches the end or
+   * the iterator is destroyed. FileOrder keeps one chunk in memory at a time. To read such a file
+   * in time order more than once, rewrite it once with `mcap sort`, which needs at least as much
+   * memory.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
 
@@ -425,7 +435,9 @@ public:
    * If the file ends before a scan reaches a DataEnd record, for example because the file is
    * truncated, this still returns Success with what the scan found. The problem is passed to
    * `onProblem`. Views from `readMessages()` also report it after their messages, unless another
-   * problem ended them. A scan that finds a record it cannot parse fails.
+   * problem ended them. A scan that finds a record it cannot parse fails, unless it was only
+   * looking for channels and schemas missing from the Summary section. That is reported in the same
+   * way.
    */
   Status readSummary(
     ReadSummaryMethod method, const ProblemCallback& onProblem = [](const Status&) {});
@@ -677,6 +689,12 @@ private:
   bool parsedSummary_ = false;
   // Set when a scan for the summary finds a message outside of a chunk.
   bool hasUnchunkedMessages_ = false;
+  // Set if the Summary section has a Channel record. `channels_` can also have channels from
+  // elsewhere.
+  bool summaryHasChannels_ = false;
+  // Channels that an indexed chunk has or may have messages on, but whose Channel or Schema record
+  // is not in the Summary section.
+  std::unordered_set<ChannelId> missingChannels_;
   // Why the scan for the summary stopped before the end of the data section, if it did.
   Status scanStatus_;
 
@@ -686,6 +704,7 @@ private:
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
   Status readSummarySection_(IReadable& reader);
   Status readSummaryFromScan_(IReadable& reader);
+  void findMissingChannels_();
 };
 
 /**
@@ -828,8 +847,15 @@ private:
  */
 struct MCAP_PUBLIC IndexedMessageReader {
 public:
+  /**
+   * @param includeUnknownChannels Also pass `onMessage` the messages on channels that the reader
+   * has no Channel record for when this is constructed, for example because the Summary section
+   * omits it, whatever the topic filter. `McapReader::channel()` can return nullptr for them. By
+   * default, those messages are skipped.
+   */
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
-                       const std::function<void(const Message&, RecordOffset)> onMessage);
+                       const std::function<void(const Message&, RecordOffset)> onMessage,
+                       bool includeUnknownChannels = false);
 
   /**
    * @brief reads the next message out of the MCAP.
@@ -864,6 +890,9 @@ private:
 #endif
   ReadMessageOptions options_;
   std::unordered_set<ChannelId> selectedChannels_;
+  // Known channels that the topic filter excludes.
+  std::unordered_set<ChannelId> unselectedChannels_;
+  bool includeUnknownChannels_;
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;

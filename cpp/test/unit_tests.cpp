@@ -781,6 +781,221 @@ TEST_CASE("Problems from a scan do not outlive it", "[reader]") {
   REQUIRE(problems == 1);
 }
 
+TEST_CASE("Messages on channels missing from the summary are not lost", "[reader]") {
+  using ReadOrder = mcap::ReadMessageOptions::ReadOrder;
+  const bool noRepeatedChannels = GENERATE(true, false);
+  const bool noMessageIndex = GENERATE(true, false);
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noRepeatedSchemas = true;
+  opts.noRepeatedChannels = noRepeatedChannels;
+  opts.noMessageIndex = noMessageIndex;
+  writer.open(buffer, opts);
+  mcap::Schema schema("schema", "encoding", "");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "encoding", schema.id);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  writer.closeLastChunk();
+  WriteMsg(writer, channel.id, 1, 2, 2, std::vector<std::byte>(10));
+  writer.close();
+
+  mcap::ReadMessageOptions options;
+  options.readOrder =
+    GENERATE(ReadOrder::FileOrder, ReadOrder::LogTimeOrder, ReadOrder::ReverseLogTimeOrder);
+  // This skips the chunk with the schema and channel.
+  options.startingAt(2);
+  if (GENERATE(true, false)) {
+    options.topicFilter = [](std::string_view topic) {
+      return topic == "topic";
+    };
+  }
+  const auto read = [&](mcap::ReadSummaryMethod method, std::vector<mcap::StatusCode>& problems) {
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    requireOk(reader.readSummary(method));
+    int messages = 0;
+    const auto onProblem = [&](const mcap::Status& problem) {
+      problems.push_back(problem.code);
+    };
+    for (const auto& view : reader.readMessages(onProblem, options)) {
+      REQUIRE(view.schema->name == "schema");
+      REQUIRE(view.message.logTime == 2);
+      ++messages;
+    }
+    return messages;
+  };
+
+  std::vector<mcap::StatusCode> problems;
+  REQUIRE(read(mcap::ReadSummaryMethod::AllowFallbackScan, problems) == 1);
+  REQUIRE(problems.empty());
+  REQUIRE(read(mcap::ReadSummaryMethod::NoFallbackScan, problems) == 0);
+  const auto expected =
+    noRepeatedChannels ? mcap::StatusCode::InvalidChannelId : mcap::StatusCode::InvalidSchemaId;
+  if (noRepeatedChannels && noMessageIndex && options.topicFilter &&
+      options.readOrder != ReadOrder::FileOrder) {
+    // No chunk is known to have a message on the topic, so none is read.
+    REQUIRE(problems.empty());
+  } else {
+    REQUIRE(problems == std::vector{expected});
+  }
+}
+
+TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noMessageIndex = GENERATE(true, false);
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  WriteMsg(writer, channel.id, 1, 2, 2, std::vector<std::byte>(10));
+  writer.close();
+  // Move the second message to a channel that is not in the file. This is the start of its record:
+  // opcode, length, channel ID, sequence.
+  std::array<std::byte, 1 + 8 + 2 + 4> start{};
+  start[0] = std::byte(mcap::OpCode::Message);
+  start[1] = std::byte(2 + 4 + 8 + 8 + 10);
+  start[9] = std::byte(channel.id);
+  start[11] = std::byte(1);
+  const auto record =
+    std::search(buffer.buffer.begin(), buffer.buffer.end(), start.begin(), start.end());
+  REQUIRE(record != buffer.buffer.end());
+  record[9] = std::byte(99);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  const auto read = [&](bool includeUnknownChannels) {
+    std::vector<mcap::ChannelId> channelIds;
+    mcap::ReadMessageOptions options;
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+    mcap::IndexedMessageReader indexedReader(
+      reader, options,
+      [&](const mcap::Message& message, mcap::RecordOffset) {
+        channelIds.push_back(message.channelId);
+      },
+      includeUnknownChannels);
+    while (indexedReader.next()) {
+    }
+    requireOk(indexedReader.status());
+    return channelIds;
+  };
+  REQUIRE(read(false) == std::vector<mcap::ChannelId>{channel.id});
+  REQUIRE(read(true) == std::vector<mcap::ChannelId>{channel.id, 99});
+}
+
+TEST_CASE("Channels from an earlier read do not make a summary complete", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noRepeatedChannels = true;
+  opts.noMessageIndex = true;
+  writer.open(buffer, opts);
+  for (mcap::Timestamp logTime = 1; logTime <= 2; ++logTime) {
+    mcap::Channel channel("topic" + std::to_string(logTime), "encoding", 0);
+    writer.addChannel(channel);
+    WriteMsg(writer, channel.id, 0, logTime, logTime, std::vector<std::byte>(10));
+    writer.closeLastChunk();
+  }
+  writer.close();
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  {
+    auto messages = reader.readMessages();
+    REQUIRE(messages.begin()->channel->topic == "topic1");
+  }
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan));
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.topicFilter = [](std::string_view topic) {
+    return topic == "topic2";
+  };
+  int count = 0;
+  for (const auto& view : reader.readMessages(requireOk, options)) {
+    REQUIRE(view.message.logTime == 2);
+    ++count;
+  }
+  REQUIRE(count == 1);
+}
+
+TEST_CASE("A file with a complete summary is not scanned", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noRepeatedSchemas = true;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  // No chunk has a message on this channel, so its schema is not needed.
+  mcap::Schema schema("schema", "encoding", "");
+  writer.addSchema(schema);
+  mcap::Channel unused("unused", "encoding", schema.id);
+  writer.addChannel(unused);
+  const size_t chunkStart = buffer.buffer.size();
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  writer.close();
+  // Damage the compressed size, so that a scan would report a problem.
+  buffer.buffer[chunkStart + 9 + 8 + 8 + 8 + 4 + 4 + 7] = std::byte(0x7f);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan, requireOk));
+  REQUIRE(reader.channels().size() == 2);
+  REQUIRE(reader.schemas().empty());
+}
+
+TEST_CASE("An incomplete summary is used if the scan stops early", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noRepeatedChannels = true;
+  opts.noMessageIndex = true;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  writer.closeLastChunk();
+  const size_t secondChunkStart = buffer.buffer.size();
+  WriteMsg(writer, channel.id, 1, 2, 2, std::vector<std::byte>(10));
+  writer.close();
+  // Damage the compressed size: opcode, length, two times, uncompressed size, CRC, empty string.
+  buffer.buffer[secondChunkStart + 9 + 8 + 8 + 8 + 4 + 4 + 7] = std::byte(0x7f);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  int problems = 0;
+  requireOk(
+    reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan, [&](const mcap::Status&) {
+      ++problems;
+    }));
+  REQUIRE(problems == 1);
+  REQUIRE(reader.chunkIndexes().size() == 2);
+  REQUIRE(reader.statistics()->messageCount == 2);
+
+  // The scan did not reach the definition of this topic, if there is one.
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.topicFilter = [](std::string_view topic) {
+    return topic == "other";
+  };
+  const auto onProblem = [&](const mcap::Status&) {
+    ++problems;
+  };
+  for (const auto& view : reader.readMessages(onProblem, options)) {
+    FAIL("unexpected message on " << view.channel->topic);
+  }
+  REQUIRE(problems == 2);
+}
+
 TEST_CASE("A failed scan leaves no chunk indexes", "[reader]") {
   Buffer buffer;
   mcap::McapWriter writer;
