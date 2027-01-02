@@ -783,13 +783,13 @@ private:
 
 /**
  * @brief A mid-level interface for parsing and validating MCAP records from a
- * data source. See `endOfInput` for what it expects at the end of its range.
+ * data source. See `expectedEnd` for what it expects at the end of its range.
  */
 struct MCAP_PUBLIC TypedRecordReader {
   /**
    * @brief What the reader expects at the end of its range.
    */
-  enum class EndOfInput {
+  enum class ExpectedEnd {
     /**
      * `FooterAndMagic` when the range runs to the end of the input, as it does
      * with the default `endOffset`, and `AnyRecordBoundary` otherwise.
@@ -809,7 +809,7 @@ struct MCAP_PUBLIC TypedRecordReader {
      */
     AnyRecordBoundary,
   };
-  EndOfInput endOfInput = EndOfInput::Default;
+  ExpectedEnd expectedEnd = ExpectedEnd::Default;
   /**
    * @brief Check the CRC of each chunk before reading the records in it. If it does not match,
    * `status()` reports `InvalidCRC`, and `next()` continues after the chunk. Chunks without a CRC
@@ -860,6 +860,24 @@ private:
   bool expectsFooterAndMagic() const;
 };
 
+namespace internal {
+
+/**
+ * @brief What an IndexedMessageReader does with messages on channels that the
+ * McapReader has no Channel record for when the IndexedMessageReader is
+ * constructed, for example because the Summary section omits it.
+ */
+enum class UnknownChannels {
+  Skip,
+  /**
+   * Pass the messages to `onMessage`, whatever the topic filter.
+   * `McapReader::channel()` can return nullptr for them.
+   */
+  Include,
+};
+
+}  // namespace internal
+
 /**
  * @brief Reads messages out of an MCAP in log time order.
  * All messages must be in chunks. A summary section, if the file has one, must hold the chunk
@@ -872,14 +890,17 @@ private:
 struct MCAP_PUBLIC IndexedMessageReader {
 public:
   /**
-   * @param includeUnknownChannels Also pass `onMessage` the messages on channels that the reader
-   * has no Channel record for when this is constructed, for example because the Summary section
-   * omits it, whatever the topic filter. `McapReader::channel()` can return nullptr for them. By
-   * default, those messages are skipped.
+   * @brief Creates a reader that passes messages to `onMessage`. It skips messages on channels
+   * that `reader` has no Channel record for at this point, for example because the Summary section
+   * omits it.
    */
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
+                       const std::function<void(const Message&, RecordOffset)> onMessage);
+
+  // For internal use by LinearMessageView, which reports messages on unknown channels.
+  IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
                        const std::function<void(const Message&, RecordOffset)> onMessage,
-                       bool includeUnknownChannels = false);
+                       internal::UnknownChannels unknownChannels);
 
   /**
    * @brief reads the next message out of the MCAP.

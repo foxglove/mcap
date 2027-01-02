@@ -25,7 +25,9 @@ public enum MCAPReadError: Error, Equatable {
   case missingSummary
   /// The summary has no Channel record for this channel, so its messages cannot be filtered by topic.
   case missingChannelInSummary(ChannelID)
-  case unexpectedEndOfInput(bytesRemaining: Int)
+  /// The input ended before the Footer record and trailing magic bytes were complete. `unparsedBytes`
+  /// counts the bytes that were received but not parsed.
+  case unexpectedEndOfInput(unparsedBytes: Int)
   case extraneousDataAfterMagic(length: Int)
 }
 

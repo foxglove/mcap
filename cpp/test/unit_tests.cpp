@@ -11,6 +11,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -280,6 +281,48 @@ TEST_CASE("internal::ByteBuffer", "[writer]") {
 }
 
 #if defined(__linux__)
+TEST_CASE("Failed writes to a full disk are reported", "[writer]") {
+  // /dev/full accepts data into the FILE* buffer, then fails when the buffer is flushed.
+  if (!std::filesystem::exists("/dev/full")) {
+    return;
+  }
+
+  SECTION("FileWriter::flush()") {
+    mcap::FileWriter file;
+    requireOk(file.open("/dev/full"));
+    file.write(std::array<std::byte, 1>{}.data(), 1);
+    REQUIRE_THROWS_AS(file.flush(), std::system_error);
+  }
+  SECTION("FileWriter::end()") {
+    mcap::FileWriter file;
+    requireOk(file.open("/dev/full"));
+    file.write(std::array<std::byte, 1>{}.data(), 1);
+    REQUIRE_THROWS_AS(file.end(), std::system_error);
+  }
+  SECTION("McapWriter::close()") {
+    mcap::McapWriter writer;
+    requireOk(writer.open("/dev/full", mcap::McapWriterOptions("")));
+    REQUIRE_THROWS_AS(writer.close(), std::system_error);
+    // The writer can be used again.
+    Buffer buffer;
+    writer.open(buffer, mcap::McapWriterOptions(""));
+    writer.close();
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+  }
+  SECTION("~McapWriter() does not throw") {
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions options("");
+    options.compression = mcap::Compression::None;
+    options.chunkSize = 2 * 1024 * 1024;
+    requireOk(writer.open("/dev/full", options));
+    mcap::Channel channel("topic", "encoding", 0);
+    writer.addChannel(channel);
+    // This stays in the open chunk until the destructor writes it.
+    WriteMsg(writer, channel.id, 0, 0, 0, std::vector<std::byte>(1024 * 1024));
+  }
+}
+
 TEST_CASE("FileWriter reports filesystem write errors", "[writer]") {
   mcap::FileWriter writer;
   requireOk(writer.open("/dev/full"));
@@ -292,8 +335,42 @@ TEST_CASE("FileWriter reports filesystem write errors", "[writer]") {
   } catch (const std::system_error& error) {
     REQUIRE(error.code() == std::errc::no_space_on_device);
   }
+  // The file is incomplete, so closing it fails too.
+  REQUIRE_THROWS_AS(writer.end(), std::system_error);
 }
 #endif
+
+TEST_CASE("Failed writes to a std::ostream are reported", "[writer]") {
+  std::ostringstream stream;
+  mcap::McapWriter writer;
+  writer.open(stream, mcap::McapWriterOptions(""));
+  stream.setstate(std::ios::badbit);
+  REQUIRE_THROWS_AS(writer.close(), std::system_error);
+}
+
+TEST_CASE("A std::ostream is not used again after a failed write", "[writer]") {
+  auto stream = std::make_unique<std::stringstream>();
+  mcap::McapWriter writer;
+  writer.open(*stream, mcap::McapWriterOptions(""));
+  // With only eofbit set, write() stores nothing and does not set failbit.
+  stream->setstate(std::ios::eofbit);
+  REQUIRE_THROWS_AS(writer.write(mcap::Metadata{}), std::system_error);
+  stream.reset();
+  REQUIRE_THROWS_AS(writer.close(), std::system_error);
+}
+
+TEST_CASE("McapWriter can be opened again after open() fails", "[writer]") {
+  std::ostringstream stream;
+  stream.setstate(std::ios::badbit);
+  mcap::McapWriter writer;
+  REQUIRE_THROWS_AS(writer.open(stream, mcap::McapWriterOptions("")), std::system_error);
+
+  Buffer buffer;
+  writer.open(buffer, mcap::McapWriterOptions(""));
+  writer.close();
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+}
 
 TEST_CASE("File names do not need to be null terminated", "[reader][writer]") {
   const auto path = (std::filesystem::temp_directory_path() / "mcap_file_name_test.mcap").string();
@@ -318,6 +395,124 @@ TEST_CASE("McapReader::byteRange() is empty when the reader is not open", "[read
   const auto [start, end] = reader.byteRange(0);
   REQUIRE(start == 0);
   REQUIRE(end == 0);
+}
+
+TEST_CASE("A chunk that could not be written does not keep growing", "[writer]") {
+  struct FullDisk final : mcap::IWritable {
+    uint64_t largestWrite = 0;
+    void handleWrite(const std::byte*, uint64_t size) override {
+      largestWrite = std::max(largestWrite, size);
+      if (size >= 1000) {
+        throw std::runtime_error("disk full");
+      }
+    }
+    void end() override {}
+    uint64_t size() const override {
+      return 0;
+    }
+  } output;
+  mcap::McapWriterOptions options("");
+  options.compression = mcap::Compression::None;
+  options.chunkSize = 1000;
+  mcap::McapWriter writer;
+  writer.open(output, options);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(1000);
+  for (uint32_t i = 0; i < 10; ++i) {
+    REQUIRE_THROWS(WriteMsg(writer, channel.id, i, 0, 0, data));
+  }
+  REQUIRE(output.largestWrite < 2000);
+}
+
+TEST_CASE("Messages can be written after a chunk was lost", "[writer]") {
+  struct Output final : mcap::IWritable {
+    Buffer buffer;
+    bool fail = false;
+    void handleWrite(const std::byte* data, uint64_t size) override {
+      if (fail) {
+        throw std::runtime_error("disk full");
+      }
+      buffer.write(data, size);
+    }
+    void end() override {}
+    uint64_t size() const override {
+      return buffer.size();
+    }
+  } output;
+  mcap::McapWriterOptions options("");
+  options.chunkSize = 1000;
+  options.noSummary = true;
+  mcap::McapWriter writer;
+  writer.open(output, options);
+  mcap::Schema schema("schema", "encoding", "data");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "encoding", schema.id);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(1000);
+  output.fail = true;
+  REQUIRE_THROWS(WriteMsg(writer, channel.id, 0, 0, 0, data));
+  output.fail = false;
+
+  SECTION("no more messages") {
+    writer.close();
+    mcap::McapReader reader;
+    requireOk(reader.open(output.buffer));
+    size_t chunkCount = 0;
+    mcap::TypedRecordReader records(output.buffer, sizeof(mcap::Magic));
+    records.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
+      REQUIRE(chunk.messageStartTime == 0);
+      REQUIRE(chunk.messageEndTime == 0);
+      ++chunkCount;
+    };
+    while (records.next()) {
+      requireOk(records.status());
+    }
+    REQUIRE(chunkCount == 1);
+  }
+
+  SECTION("more messages") {
+    WriteMsg(writer, channel.id, 1, 1, 1, data);
+    writer.close();
+
+    // The schema and channel were first written in the lost chunk.
+    mcap::McapReader reader;
+    requireOk(reader.open(output.buffer));
+    size_t messageCount = 0;
+    for (const auto& view : reader.readMessages([](const mcap::Status& status) {
+           FAIL(status.message);
+         })) {
+      REQUIRE(view.message.sequence == 1);
+      REQUIRE(view.schema->name == "schema");
+      ++messageCount;
+    }
+    REQUIRE(messageCount == 1);
+  }
+}
+
+TEST_CASE("Chunks with the largest log time keep their start time", "[writer]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  writer.open(buffer, mcap::McapWriterOptions(""));
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, mcap::MaxTime, mcap::MaxTime, {});
+  writer.close();
+
+  size_t recordCount = 0;
+  mcap::TypedRecordReader records(buffer, sizeof(mcap::Magic));
+  records.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
+    REQUIRE(chunk.messageStartTime == mcap::MaxTime);
+    ++recordCount;
+  };
+  records.onChunkIndex = [&](const mcap::ChunkIndex& chunkIndex, mcap::ByteOffset) {
+    REQUIRE(chunkIndex.messageStartTime == mcap::MaxTime);
+    ++recordCount;
+  };
+  while (records.next()) {
+    requireOk(records.status());
+  }
+  REQUIRE(recordCount == 2);
 }
 
 TEST_CASE("internal::Parse*()", "[reader]") {
@@ -924,7 +1119,7 @@ TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", 
   mcap::McapReader reader;
   requireOk(reader.open(buffer));
   requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
-  const auto read = [&](bool includeUnknownChannels) {
+  const auto read = [&](auto... unknownChannels) {
     std::vector<mcap::ChannelId> channelIds;
     mcap::ReadMessageOptions options;
     options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
@@ -933,14 +1128,15 @@ TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", 
       [&](const mcap::Message& message, mcap::RecordOffset) {
         channelIds.push_back(message.channelId);
       },
-      includeUnknownChannels);
+      unknownChannels...);
     while (indexedReader.next()) {
     }
     requireOk(indexedReader.status());
     return channelIds;
   };
-  REQUIRE(read(false) == std::vector<mcap::ChannelId>{channel.id});
-  REQUIRE(read(true) == std::vector<mcap::ChannelId>{channel.id, 99});
+  REQUIRE(read() == std::vector<mcap::ChannelId>{channel.id});
+  REQUIRE(read(mcap::internal::UnknownChannels::Include) ==
+          std::vector<mcap::ChannelId>{channel.id, 99});
 }
 
 TEST_CASE("Channels from an earlier read do not make a summary complete", "[reader]") {
@@ -3707,15 +3903,15 @@ TEST_CASE("Linear reads check the trailing magic", "[reader]") {
   }
 }
 
-TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
+TEST_CASE("TypedRecordReader::expectedEnd", "[reader]") {
   Buffer flat;
   WriteFlatFile(flat);
 
   // Reads every record in `source`, counting messages, and returns the final status.
-  const auto readAll = [](Buffer& source, mcap::TypedRecordReader::EndOfInput endOfInput,
+  const auto readAll = [](Buffer& source, mcap::TypedRecordReader::ExpectedEnd expectedEnd,
                           size_t& messages) {
     mcap::TypedRecordReader reader{source, 0};
-    reader.endOfInput = endOfInput;
+    reader.expectedEnd = expectedEnd;
     reader.onMessage = [&](const mcap::Message&, mcap::ByteOffset,
                            std::optional<mcap::ByteOffset>) {
       ++messages;
@@ -3737,7 +3933,8 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
 
     SECTION("is reported by default") {
       size_t messages = 0;
-      const auto status = readAll(fragment, mcap::TypedRecordReader::EndOfInput::Default, messages);
+      const auto status =
+        readAll(fragment, mcap::TypedRecordReader::ExpectedEnd::Default, messages);
       REQUIRE(messages == 1);
       REQUIRE(status.code == mcap::StatusCode::InvalidFile);
       REQUIRE(status.message.find("without a Footer record") != std::string::npos);
@@ -3746,7 +3943,7 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
     SECTION("is accepted with AnyRecordBoundary") {
       size_t messages = 0;
       const auto status =
-        readAll(fragment, mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary, messages);
+        readAll(fragment, mcap::TypedRecordReader::ExpectedEnd::AnyRecordBoundary, messages);
       REQUIRE(messages == 1);
       REQUIRE(status.ok());
     }
@@ -3756,7 +3953,7 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
     // Reads [8, end) with FooterAndMagic and returns the final status.
     const auto readRange = [&](uint64_t end) {
       mcap::TypedRecordReader reader{flat, sizeof(mcap::Magic), end};
-      reader.endOfInput = mcap::TypedRecordReader::EndOfInput::FooterAndMagic;
+      reader.expectedEnd = mcap::TypedRecordReader::ExpectedEnd::FooterAndMagic;
       while (reader.next() && reader.status().ok()) {
       }
       return reader.status();
@@ -3784,9 +3981,9 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
   SECTION("a whole file with wrong trailing magic") {
     flat.buffer.back() = std::byte(0);
     // Reading from offset 8 skips the leading magic, as callers of this reader do.
-    const auto readFile = [&](mcap::TypedRecordReader::EndOfInput endOfInput) {
+    const auto readFile = [&](mcap::TypedRecordReader::ExpectedEnd expectedEnd) {
       mcap::TypedRecordReader reader{flat, sizeof(mcap::Magic)};
-      reader.endOfInput = endOfInput;
+      reader.expectedEnd = expectedEnd;
       while (reader.next()) {
         if (!reader.status().ok()) {
           break;
@@ -3796,12 +3993,12 @@ TEST_CASE("TypedRecordReader::endOfInput", "[reader]") {
     };
 
     SECTION("is reported by default") {
-      REQUIRE(readFile(mcap::TypedRecordReader::EndOfInput::Default).code ==
+      REQUIRE(readFile(mcap::TypedRecordReader::ExpectedEnd::Default).code ==
               mcap::StatusCode::MagicMismatch);
     }
 
     SECTION("is accepted with AnyRecordBoundary") {
-      REQUIRE(readFile(mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary).ok());
+      REQUIRE(readFile(mcap::TypedRecordReader::ExpectedEnd::AnyRecordBoundary).ok());
     }
   }
 }

@@ -1,2 +1,2 @@
-public let mcapVersion = "1.0.0"
-public let mcapLibraryIdentifier = "mcap-swift/\(mcapVersion)"
+public let mcapLibraryVersion = "1.0.0"
+public let mcapLibraryIdentifier = "mcap-swift/\(mcapLibraryVersion)"

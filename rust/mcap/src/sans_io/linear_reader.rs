@@ -442,7 +442,7 @@ impl LinearReader {
 
     /// Whether the reader ended on an error it could not resume from. Lets a caller that
     /// keeps going after errors tell that ending apart from reaching the end of the file.
-    pub fn failed(&self) -> bool {
+    pub fn ended_with_error(&self) -> bool {
         matches!(self.currently_reading, Failed)
     }
 
@@ -1312,8 +1312,8 @@ mod tests {
         );
     }
 
-    /// Drives the reader over `bytes` to the end and reports whether it ended in failure.
-    fn ends_in_failure(bytes: &[u8], options: LinearReaderOptions) -> bool {
+    /// Drives the reader over `bytes` to the end and reports whether it ended with an error.
+    fn ends_with_error(bytes: &[u8], options: LinearReaderOptions) -> bool {
         let mut reader = LinearReader::new_with_options(options);
         let mut cursor = std::io::Cursor::new(bytes);
         let mut events = 0;
@@ -1327,14 +1327,14 @@ mod tests {
             events += 1;
             assert!(events < 10000, "the reader never ended");
         }
-        reader.failed()
+        reader.ended_with_error()
     }
 
     #[test]
-    fn failed_tells_an_ended_reader_from_one_that_finished() {
+    fn ended_with_error_tells_an_ended_reader_from_one_that_finished() {
         let file = basic_chunked_file(None).unwrap();
-        assert!(!ends_in_failure(&file, LinearReaderOptions::default()));
-        assert!(ends_in_failure(
+        assert!(!ends_with_error(&file, LinearReaderOptions::default()));
+        assert!(ends_with_error(
             &file[..file.len() / 2],
             LinearReaderOptions::default()
         ));
@@ -1343,7 +1343,7 @@ mod tests {
         let mut bad_footer = file.clone();
         let crc_field = first_record_offset(&file, op::FOOTER) + OPCODE_LEN_SIZE + 16;
         bad_footer[crc_field] ^= 0xFF;
-        assert!(!ends_in_failure(
+        assert!(!ends_with_error(
             &bad_footer,
             LinearReaderOptions::default().with_validate_summary_section_crc(true)
         ));
