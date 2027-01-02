@@ -343,11 +343,14 @@ public:
   ReadOrder readOrder = ReadOrder::FileOrder;
   /**
    * @brief Check the CRC of each chunk before returning its messages. A chunk that does not match
-   * is reported as a problem with `StatusCode::InvalidCrc`, and none of its messages are returned.
+   * is reported as a problem with `StatusCode::InvalidCRC`, and none of its messages are returned.
    * After that, FileOrder continues with the next chunk, and the log time orders stop. Chunks
    * without a CRC are not checked.
+   *
+   * If the Summary section is missing or incomplete, the log time orders first scan the file, and
+   * that scan checks CRCs too. An earlier call to `readSummary()` does not check them.
    */
-  bool validateChunkCrcs = false;
+  bool validateChunkCRCs = false;
 
   // Constructors and special members are declared inside this suppression region: their
   // implicit initialization of the deprecated members counts as a use.
@@ -710,7 +713,9 @@ private:
   // section without a summary or when a scan found messages outside of chunks.
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
   Status readSummarySection_(IReadable& reader);
-  Status readSummaryFromScan_(IReadable& reader);
+  Status readSummary_(ReadSummaryMethod method, const ProblemCallback& onProblem,
+                      bool validateChunkCRCs);
+  Status readSummaryFromScan_(IReadable& reader, bool validateChunkCRCs);
   void findMissingChannels_();
 };
 
@@ -745,9 +750,9 @@ struct MCAP_PUBLIC TypedChunkReader {
   std::function<void(const Record&, ByteOffset)> onUnknownRecord;
   /**
    * @brief Check the chunk's CRC in `reset()`. If it does not match, `status()` reports
-   * `InvalidCrc` and `next()` returns no records. Chunks without a CRC are not checked.
+   * `InvalidCRC` and `next()` returns no records. Chunks without a CRC are not checked.
    */
-  bool validateCrc = false;
+  bool validateCRC = false;
 
   TypedChunkReader();
   TypedChunkReader(const TypedChunkReader&) = delete;
@@ -806,10 +811,10 @@ struct MCAP_PUBLIC TypedRecordReader {
   EndOfInput endOfInput = EndOfInput::Default;
   /**
    * @brief Check the CRC of each chunk before reading the records in it. If it does not match,
-   * `status()` reports `InvalidCrc`, and `next()` continues after the chunk. Chunks without a CRC
+   * `status()` reports `InvalidCRC`, and `next()` continues after the chunk. Chunks without a CRC
    * are not checked.
    */
-  bool validateChunkCrcs = false;
+  bool validateChunkCRCs = false;
 
   std::function<void(const Header&, ByteOffset)> onHeader;
   std::function<void(const Footer&, ByteOffset)> onFooter;

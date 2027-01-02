@@ -28,7 +28,7 @@ enum class StatusCode {
   InvalidMessageReadOptions,
   NoMessageIndexesAvailable,
   UnsupportedCompression,
-  InvalidCrc,
+  InvalidCRC,
 };
 
 /**
@@ -103,7 +103,7 @@ struct [[nodiscard]] Status {
       case StatusCode::UnsupportedCompression:
         message = "unsupported compression";
         break;
-      case StatusCode::InvalidCrc:
+      case StatusCode::InvalidCRC:
         message = "invalid CRC";
         break;
       default:

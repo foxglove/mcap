@@ -681,7 +681,7 @@ TEST_CASE("Chunk CRCs are checked when asked for", "[reader]") {
     requireOk(reader.open(buffer));
     mcap::ReadMessageOptions options;
     options.readOrder = order;
-    options.validateChunkCrcs = validate;
+    options.validateChunkCRCs = validate;
     std::vector<mcap::StatusCode> problems;
     const auto onProblem = [&](const mcap::Status& status) {
       problems.push_back(status.code);
@@ -694,7 +694,7 @@ TEST_CASE("Chunk CRCs are checked when asked for", "[reader]") {
   };
   using Sequences = std::vector<uint32_t>;
   using Problems = std::vector<mcap::StatusCode>;
-  const Problems invalidCrc{mcap::StatusCode::InvalidCrc};
+  const Problems invalidCRC{mcap::StatusCode::InvalidCRC};
 
   SECTION("intact chunks are read") {
     REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
@@ -702,9 +702,9 @@ TEST_CASE("Chunk CRCs are checked when asked for", "[reader]") {
   }
   SECTION("a damaged chunk is reported") {
     crc[0] ^= std::byte(1);
-    REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1, 3}, invalidCrc));
-    REQUIRE(read(ReadOrder::LogTimeOrder, true) == std::make_pair(Sequences{1}, invalidCrc));
-    REQUIRE(read(ReadOrder::ReverseLogTimeOrder, true) == std::make_pair(Sequences{3}, invalidCrc));
+    REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1, 3}, invalidCRC));
+    REQUIRE(read(ReadOrder::LogTimeOrder, true) == std::make_pair(Sequences{1}, invalidCRC));
+    REQUIRE(read(ReadOrder::ReverseLogTimeOrder, true) == std::make_pair(Sequences{3}, invalidCRC));
     REQUIRE(read(ReadOrder::FileOrder, false) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
     REQUIRE(read(ReadOrder::LogTimeOrder, false) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
   }
@@ -712,6 +712,50 @@ TEST_CASE("Chunk CRCs are checked when asked for", "[reader]") {
     std::fill(crc, crc + 4, std::byte(0));
     REQUIRE(read(ReadOrder::FileOrder, true) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
     REQUIRE(read(ReadOrder::LogTimeOrder, true) == std::make_pair(Sequences{1, 2, 3}, Problems{}));
+  }
+}
+
+TEST_CASE("A scan for channels checks chunk CRCs when asked to", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  // Either way, the channel is only in the chunk.
+  opts.noSummary = GENERATE(true, false);
+  opts.noRepeatedChannels = true;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  writer.close();
+  const std::string topic = "topic";
+  const auto damaged = std::search(buffer.buffer.begin(), buffer.buffer.end(), topic.begin(),
+                                   topic.end(), [](std::byte a, char b) {
+                                     return a == std::byte(b);
+                                   });
+  REQUIRE(damaged != buffer.buffer.end());
+  *damaged = std::byte('T');
+
+  const bool validate = GENERATE(true, false);
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.validateChunkCRCs = validate;
+  std::vector<mcap::StatusCode> problems;
+  const auto onProblem = [&](const mcap::Status& status) {
+    problems.push_back(status.code);
+  };
+  std::vector<std::string> topics;
+  for (const auto& view : reader.readMessages(onProblem, options)) {
+    topics.push_back(view.channel->topic);
+  }
+  if (validate) {
+    REQUIRE(topics.empty());
+    REQUIRE(problems == std::vector{mcap::StatusCode::InvalidCRC});
+  } else {
+    REQUIRE(topics == std::vector<std::string>{"Topic"});
+    REQUIRE(problems.empty());
   }
 }
 
