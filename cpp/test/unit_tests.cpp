@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <limits>
@@ -3516,6 +3517,7 @@ struct StrictReadable : mcap::IReadable {
   std::atomic<size_t> concurrentReads = 0;
   size_t reads = 0;
   std::atomic<bool> readOnOtherThread = false;
+  std::atomic<bool> readIntoOnOtherThread = false;
 
   StrictReadable(const std::vector<std::byte>& file_, bool concurrentRead_)
       : file(file_)
@@ -3531,6 +3533,9 @@ struct StrictReadable : mcap::IReadable {
       return 0;
     }
     ++concurrentReads;
+    if (std::this_thread::get_id() != thread) {
+      readIntoOnOtherThread = true;
+    }
     std::copy_n(file.begin() + offset, size, output);
     return size;
   }
@@ -3781,6 +3786,14 @@ TEST_CASE("decompressionThreads do not use the data source after close()", "[rea
       options);
     auto it = view.begin();
     REQUIRE(it->message.sequence == 0);
+    if (i == 0 && !byName) {
+      // The threads read ahead without further calls.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (!source->readIntoOnOtherThread && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      REQUIRE(source->readIntoOnOtherThread);
+    }
     reader.close();
     source.reset();
   }
