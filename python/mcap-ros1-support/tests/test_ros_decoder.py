@@ -7,6 +7,7 @@ from mcap_ros1._vendor.genpy import dynamic as vendored_dynamic
 from mcap_ros1.decoder import DecoderFactory, McapROS1DecodeError
 
 from mcap.reader import make_reader
+from mcap.records import Schema
 from mcap.writer import CompressionType, Writer
 
 from .generate import generate_sample_data
@@ -133,6 +134,7 @@ def test_ros_decoder_accepts_keyword_constant_names():
         "int32 a;b=1\nint32 value",
         "string a;b=xy\nint32 value",
         "string a,b=xy\nint32 value",
+        " string\r  a=xy\nint32 value",
         f"int32 value\n{SEPARATOR}\nMSG: dep_msgs/Dep\nint32 a;b=1",
     ],
 )
@@ -153,3 +155,58 @@ def test_vendored_genpy_does_not_mask_import_errors(monkeypatch: pytest.MonkeyPa
     # A field and a constant with the same name make the generated class invalid.
     with pytest.raises(ValueError, match="'value' in __slots__"):
         vendored_dynamic.generate_dynamic("test_msgs/Bad", "int32 value=1\nint32 value")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "back\\slash \\n \\",
+        "'single' and \"double\"",
+        "triple \"\"\" and '''",
+        "import test_msgs.msg test_msgs.msg.Good class Good( super(Good,",
+        "line\rbreaks\x0b\x0c\x85\u2028and\0null",
+        "Gr\u00fc\u00dfe \U0001f916",
+    ],
+)
+def test_ros_decoder_preserves_schema_text(text: str):
+    # Comments and string constants can hold any text. It must never become code.
+    data = f"int32 value\nstring TEXT={text}\n# {text}"
+    dependency = f"{SEPARATOR}\nMSG: dep_msgs/Dep\nstring TEXT={text}\n# {text}"
+    reader = make_reader(
+        _single_message_mcap("test_msgs/Good", f"{data}\n# {text}\\\n{dependency}"),
+        decoder_factories=[DecoderFactory()],
+    )
+    ((_, _, _, msg),) = reader.iter_decoded_messages()
+    assert msg.value == 42
+    assert msg.TEXT == text
+    assert msg._full_text == f"{data}\n# {text}\\"
+
+
+def test_ros_decoder_ignores_locale_encoding(monkeypatch: pytest.MonkeyPatch):
+    named_temporary_file = vendored_dynamic.tempfile.NamedTemporaryFile
+
+    def ascii_by_default(*args: Any, **kwargs: Any):
+        kwargs.setdefault("encoding", "ascii")
+        return named_temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(
+        vendored_dynamic.tempfile, "NamedTemporaryFile", ascii_by_default
+    )
+    reader = make_reader(
+        _single_message_mcap("test_msgs/Good", "int32 gr\u00fc\u00dfe=7\nint32 value"),
+        decoder_factories=[DecoderFactory()],
+    )
+    ((_, _, _, msg),) = reader.iter_decoded_messages()
+    assert getattr(msg, "gr\u00fc\u00dfe") == 7
+
+
+def test_ros_decoder_returns_installed_genpy_messages():
+    genpy = pytest.importorskip("genpy")
+    for data in (b"int32 value", b"time value"):
+        decoder = DecoderFactory().decoder_for(
+            "ros1", Schema(id=1, data=data, encoding="ros1msg", name="test_msgs/Good")
+        )
+        assert decoder is not None
+        msg = decoder(bytes(8))
+        assert isinstance(msg, genpy.Message)
+    assert isinstance(msg.value, genpy.Time)
