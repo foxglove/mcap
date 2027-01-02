@@ -232,7 +232,8 @@ messages from the selected channels.
 
 `cat --topics A,B` takes a comma-separated list instead, and cannot be combined
 with `--topic`. In version 0.4, `cat --topic` was an alias for `--topics`.
-`--topic A,B` now selects a single topic named `A,B`.
+`--topic A,B` now selects a single topic named `A,B`, and `--topic ''` selects a
+topic with an empty name instead of every topic.
 
 ### Entering timestamps
 

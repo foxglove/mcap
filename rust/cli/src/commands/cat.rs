@@ -7,7 +7,7 @@ use log::warn;
 use mcap::sans_io::indexed_reader::ReadOrder;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
 
-use crate::cli::{CatCommand, CatFormat, TimeFormat};
+use crate::cli::{warn_commas_in_topic_names, CatCommand, CatFormat, TimeFormat};
 use crate::context::CommandContext;
 use crate::{parse, render, source};
 
@@ -27,10 +27,7 @@ const PROTOBUF_SERIALIZE_OPTIONS: SerializeOptions =
 pub fn run(ctx: &CommandContext, args: CatCommand) -> Result<CommandOutcome> {
     args.warn_deprecations();
     let opts = CatOptions::from_args(&args, ctx.time_format())?;
-    // `--topic` was an alias for `--topics` in 0.4, so a list passed to it used to be split.
-    if args.exact_topics.iter().any(|name| name.contains(',')) {
-        warn!("--topic matches commas literally; to select several topics, repeat --topic or use --topics A,B");
-    }
+    warn_commas_in_topic_names(&args.exact_topics);
     let source_options = source::SourceOptions::new(ctx.allow_remote_scan());
     let stdout = std::io::stdout();
     let stdout = stdout.lock();

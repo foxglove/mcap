@@ -246,7 +246,7 @@ pub struct CatCommand {
     /// One or more paths or URLs to MCAP files. If omitted, reads from stdin.
     pub files: Vec<PathBuf>,
 
-    /// Include one exact topic name per occurrence (repeatable). Without a selector, include all topics.
+    /// Include one exact topic name per occurrence (repeatable). Cannot be combined with --topics. Without a selector, include all topics.
     #[arg(long = "topic", value_name = "NAME", conflicts_with = "topics")]
     pub exact_topics: Vec<String>,
 
@@ -269,6 +269,14 @@ pub struct CatCommand {
         hide = true
     )]
     pub json: bool,
+}
+
+/// Warns when a `--topic` value looks like a comma-separated list, which `cat --topic` accepted in
+/// 0.4. Topic names may contain commas, so this is not an error.
+pub(crate) fn warn_commas_in_topic_names(names: &[String]) {
+    if names.iter().any(|name| name.contains(',')) {
+        warn!("--topic matches commas literally; repeat --topic to select several topics");
+    }
 }
 
 impl CatCommand {

@@ -1060,6 +1060,19 @@ mod tests {
     }
 
     #[test]
+    fn indexed_last_per_channel_only_adds_messages_from_selected_topics() {
+        let input = write_filter_test_input(true, false);
+        let opts = ResolvedOptions {
+            exact_topics: vec!["camera_a".to_string()],
+            last_per_channel_topics: vec![Regex::new(".*").expect("regex")],
+            start: 50,
+            ..include_all_options()
+        };
+        let stats = analyze_output(&run_filter(&input, &opts));
+        assert_eq!(stats.topic_counts, [("camera_a".to_string(), 51)].into());
+    }
+
+    #[test]
     fn last_per_channel_errors_for_non_indexed_inputs() {
         let input = write_filter_test_input(false, true);
         let opts = ResolvedOptions {

@@ -630,50 +630,18 @@ fn stdin_pipe_cat_and_filter_select_literal_topics() {
 }
 
 #[test]
-fn stdin_pipe_cat_warns_about_commas_in_topic() {
+fn stdin_pipe_cat_and_filter_warn_about_commas_in_topic() {
     let input = build_single_topic_json_mcap("A", &[(0, 10, br#"{"n":1}"#)]);
-    for (flag, warns) in [("--topic", true), ("--topics", false)] {
-        let output = mcap_with_stdin(&["cat", flag, "A,B"], &input);
+    for (args, warns) in [
+        (["cat", "--topic", "A,B"], true),
+        (["filter", "--topic", "A,B"], true),
+        (["cat", "--topics", "A,B"], false),
+    ] {
+        let output = mcap_with_stdin(&args, &input);
         assert_eq!(output.status.code(), Some(0));
-        assert_eq!(output.stdout.is_empty(), warns);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.contains("commas literally"), warns, "{stderr}");
     }
-}
-
-#[test]
-fn stdin_pipe_filter_keeps_pre_start_messages_for_selected_topics() {
-    let messages: &[JsonMessage<'_>] = &[(0, 10, br#"{"n":1}"#), (1, 20, br#"{"n":2}"#)];
-    let input = build_json_mcap(&[("A", messages), ("B", messages)]);
-
-    let seeded = mcap_with_stdin(
-        &[
-            "filter",
-            "--topic",
-            "A",
-            "--start",
-            "20ns",
-            "--last-per-channel-topic-regex",
-            ".*",
-        ],
-        &input,
-    );
-    assert!(
-        seeded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&seeded.stderr)
-    );
-    let seeded_messages: Vec<_> = mcap::MessageStream::new(&seeded.stdout)
-        .unwrap()
-        .map(|message| {
-            let message = message.unwrap();
-            (message.channel.topic.clone(), message.log_time)
-        })
-        .collect();
-    assert_eq!(
-        seeded_messages,
-        [(String::from("A"), 10), (String::from("A"), 20)]
-    );
 }
 
 #[test]

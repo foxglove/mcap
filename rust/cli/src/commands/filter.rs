@@ -4,13 +4,14 @@
 use anyhow::Result;
 use log::warn;
 
-use crate::cli::FilterCommand;
+use crate::cli::{warn_commas_in_topic_names, FilterCommand};
 use crate::context::CommandContext;
 use crate::rewrite::{self, RewriteOptions};
 use crate::source;
 
 pub fn run(ctx: &CommandContext, args: FilterCommand) -> Result<()> {
     args.common.warn_deprecations();
+    warn_commas_in_topic_names(&args.exact_topics);
     if args.include_metadata {
         warn!("--include-metadata is deprecated and has no effect; metadata is included by default (use --exclude-metadata to drop it)");
     }
