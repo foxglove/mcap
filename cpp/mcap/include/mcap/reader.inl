@@ -380,7 +380,7 @@ Status McapReader::open(std::string_view filename) {
   // Fully close any previous file first, so that a failed fopen() leaves the reader closed
   // rather than pointing at a FILE* that has already been closed.
   close();
-  file_ = std::fopen(filename.data(), "rb");
+  file_ = std::fopen(std::string(filename).c_str(), "rb");
   if (!file_) {
     const auto msg = internal::StrCat("failed to open \"", filename, "\"");
     return Status{StatusCode::OpenFailed, msg};
@@ -786,6 +786,9 @@ std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOption
 
 std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
                                                         Timestamp endingBefore) const {
+  if (!input_) {
+    return {0, 0};
+  }
   if (!parsedSummary_) {
     // Nothing has validated the end of the file yet, so read to the end of the input, through the
     // Footer record and the trailing magic bytes, as a streamed read does.
