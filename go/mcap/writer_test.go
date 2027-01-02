@@ -3,8 +3,11 @@ package mcap
 import (
 	"bytes"
 	"crypto/md5"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,7 +82,6 @@ func TestOutputDeterminism(t *testing.T) {
 		w, err := NewWriter(buf, &WriterOptions{
 			Chunked:         true,
 			Compression:     CompressionZSTD,
-			IncludeCRC:      true,
 			ChunkSize:       1024,
 			OverrideLibrary: true,
 		})
@@ -155,7 +157,6 @@ func TestChunkedReadWrite(t *testing.T) {
 				Chunked:         true,
 				ChunkSize:       1,
 				Compression:     compression,
-				IncludeCRC:      true,
 				OverrideLibrary: true,
 			})
 			require.NoError(t, err)
@@ -955,4 +956,92 @@ func TestWriterSnapshotsSchemasAndChannelsForSummary(t *testing.T) {
 		assert.Equal(t, map[string]string{"frame_id": "front"}, readChannel.Metadata)
 		reader.Close()
 	}
+}
+
+func TestWriterCRCs(t *testing.T) {
+	// write returns a file and the offset of its DataEnd record.
+	write := func(t *testing.T, opts *WriterOptions) ([]byte, int) {
+		t.Helper()
+		buf := &bytes.Buffer{}
+		w, err := NewWriter(buf, opts)
+		require.NoError(t, err)
+		require.NoError(t, w.WriteHeader(&Header{}))
+		require.NoError(t, w.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+		require.NoError(t, w.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
+		require.NoError(t, w.WriteAttachment(&Attachment{Name: "a", DataSize: 2, Data: strings.NewReader("hi")}))
+		require.NoError(t, w.Close())
+
+		file := buf.Bytes()
+		pos := 0
+		if !opts.SkipMagic {
+			pos = len(Magic)
+		}
+		for OpCode(file[pos]) != OpDataEnd {
+			pos += 9 + int(binary.LittleEndian.Uint64(file[pos+1:]))
+		}
+		return file, pos
+	}
+	dataEndCRC := func(file []byte, dataEnd int) uint32 {
+		return binary.LittleEndian.Uint32(file[dataEnd+9:])
+	}
+	// The summary CRC is the last field of the footer, ahead of the closing magic.
+	summaryCRC := func(file []byte) uint32 {
+		return binary.LittleEndian.Uint32(file[len(file)-len(Magic)-4:])
+	}
+	chunkCRC := func(t *testing.T, file []byte) uint32 {
+		t.Helper()
+		lexer, err := NewLexer(bytes.NewReader(file), &LexerOptions{EmitChunks: true})
+		require.NoError(t, err)
+		defer lexer.Close()
+		for {
+			token, record, err := lexer.Next(nil)
+			require.NoError(t, err)
+			if token == TokenChunk {
+				chunk, err := ParseChunk(record)
+				require.NoError(t, err)
+				require.Equal(t, CompressionNone, CompressionFormat(chunk.Compression))
+				if chunk.UncompressedCRC != 0 {
+					require.Equal(t, crc32.ChecksumIEEE(chunk.Records), chunk.UncompressedCRC)
+				}
+				return chunk.UncompressedCRC
+			}
+		}
+	}
+
+	t.Run("written by default", func(t *testing.T) {
+		for _, chunked := range []bool{true, false} {
+			file, dataEnd := write(t, &WriterOptions{Chunked: chunked})
+			require.Equal(t, crc32.ChecksumIEEE(file[:dataEnd]), dataEndCRC(file, dataEnd))
+			summary := file[dataEnd+9+4 : len(file)-len(Magic)-4]
+			require.Equal(t, crc32.ChecksumIEEE(summary), summaryCRC(file))
+			if chunked {
+				require.NotZero(t, chunkCRC(t, file))
+			}
+		}
+	})
+	t.Run("left out with SkipCRC", func(t *testing.T) {
+		file, dataEnd := write(t, &WriterOptions{Chunked: true, SkipCRC: true})
+		require.Zero(t, dataEndCRC(file, dataEnd))
+		require.Zero(t, summaryCRC(file))
+		require.Zero(t, chunkCRC(t, file))
+	})
+	t.Run("summary CRC without calling Close", func(t *testing.T) {
+		buf := &bytes.Buffer{}
+		w, err := NewWriter(buf, &WriterOptions{})
+		require.NoError(t, err)
+		require.NoError(t, w.WriteHeader(&Header{}))
+		require.NoError(t, w.WriteDataEnd(&DataEnd{}))
+		summaryStart := buf.Len()
+		require.NoError(t, w.WriteStatistics(&Statistics{}))
+		require.NoError(t, w.WriteFooter(&Footer{SummaryStart: uint64(summaryStart)}))
+		footerCRC := buf.Len() - 4
+		require.Equal(t,
+			crc32.ChecksumIEEE(buf.Bytes()[summaryStart:footerCRC]),
+			binary.LittleEndian.Uint32(buf.Bytes()[footerCRC:]))
+	})
+	t.Run("no data section CRC with SkipMagic", func(t *testing.T) {
+		file, dataEnd := write(t, &WriterOptions{Chunked: true, SkipMagic: true})
+		require.Zero(t, dataEndCRC(file, dataEnd))
+		require.NotZero(t, summaryCRC(file))
+	})
 }

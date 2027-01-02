@@ -77,7 +77,6 @@ func run() error {
 	}
 
 	var opts mcap.WriterOptions
-	opts.IncludeCRC = true
 	opts.OverrideLibrary = true
 
 	switch mode {

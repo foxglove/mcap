@@ -474,7 +474,6 @@ func TestMessageReading(t *testing.T) {
 					w, err := NewWriter(buf, &WriterOptions{
 						Chunked:     true,
 						Compression: compression,
-						IncludeCRC:  true,
 					})
 					require.NoError(t, err)
 					err = w.WriteHeader(&Header{
