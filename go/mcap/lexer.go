@@ -207,6 +207,9 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 				continue
 			}
 		case OpAttachment:
+			if recordLen > math.MaxInt64 {
+				return TokenError, nil, fmt.Errorf("attachment record length %d is out of range", recordLen)
+			}
 			limitReader := &io.LimitedReader{
 				R: l.reader,
 				N: int64(recordLen),
@@ -227,7 +230,14 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 			}
 
 			// skip the base reader ahead to cover any unconsumed bytes of the attachment
-			err := skipReader(limitReader.R, limitReader.N)
+			skipped, err := skipReader(limitReader.R, limitReader.N)
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return TokenError, nil, &ErrTruncatedRecord{
+					opcode:      OpAttachment,
+					expectedLen: recordLen,
+					actualLen:   int(recordLen - uint64(limitReader.N-skipped)),
+				}
+			}
 			if err != nil {
 				return TokenError, nil, fmt.Errorf("failed to consume unhandled attachment data: %w", err)
 			}
@@ -346,6 +356,20 @@ func (l *Lexer) endOfInput(tail []byte) error {
 	return &ErrTruncatedRecord{opcode: OpCode(tail[0]), actualLen: len(tail)}
 }
 
+// reset forgets where the lexer is in the input, so that the caller can seek the base reader to the
+// start of another record.
+func (l *Lexer) reset() {
+	if l.decoders.zstd != nil {
+		// The zstd decoder reads ahead on its own goroutine until it is reset. The only possible
+		// error is that it is already closed.
+		_ = l.decoders.zstd.Reset(nil)
+	}
+	l.reader = l.basereader
+	l.inChunk = false
+	l.afterFooter = false
+	l.atEnd = false
+}
+
 // Close the lexer.
 func (l *Lexer) Close() {
 	if l.decoders.zstd != nil {
@@ -405,6 +429,52 @@ func (l *Lexer) setLZ4Decoder(r io.Reader) {
 	l.reader = l.decoders.lz4
 }
 
+// readExactly fills buf from r, and returns an error if r holds fewer or more bytes than that. The
+// error is never io.EOF, which callers would take for the end of the file.
+func readExactly(r io.Reader, buf []byte) error {
+	n, err := io.ReadFull(r, buf)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("chunk has %d bytes, expected %d: %w", n, len(buf), err)
+	}
+	if err != nil {
+		return err
+	}
+	// Reading to the end also consumes the checksum that can follow the data in an LZ4 frame, and
+	// ends the zstd decoder's background reads before the lexer uses the input again.
+	var extra [1]byte
+	n, err = io.ReadFull(r, extra[:])
+	if n > 0 {
+		return fmt.Errorf("chunk has more than the expected %d bytes", len(buf))
+	}
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// chunkInput reads the chunk record that the lexer is in. If the input ends first, it returns an
+// ErrTruncatedRecord, so that a truncated file is not mistaken for a chunk with the wrong size.
+type chunkInput struct{ l *Lexer }
+
+func (c chunkInput) Read(p []byte) (int, error) {
+	n, err := c.l.basereader.Read(p)
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return n, err
+	}
+	missing := uint64(c.l.chunkRecord.N) - uint64(n)
+	if missing == 0 {
+		return n, nil
+	}
+	return n, &ErrTruncatedRecord{
+		opcode:      OpChunk,
+		expectedLen: c.l.chunkRecordLen,
+		actualLen:   int(c.l.chunkRecordLen - missing),
+	}
+}
+
 // chunkFixedFieldsLen is the length of the fixed-size fields that start a chunk record: message
 // start time, message end time, uncompressed size, uncompressed CRC, and compression length.
 const chunkFixedFieldsLen = 8 + 8 + 8 + 4 + 4
@@ -418,12 +488,12 @@ func (l *Lexer) skipChunkRemainder() error {
 		return nil
 	}
 	l.chunkRecord.N = 0
-	err := skipReader(l.basereader, remainder)
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	skipped, err := skipReader(l.basereader, remainder)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return &ErrTruncatedRecord{
 			opcode:      OpChunk,
 			expectedLen: l.chunkRecordLen,
-			actualLen:   int(l.chunkRecordLen - uint64(remainder)),
+			actualLen:   int(l.chunkRecordLen - uint64(remainder-skipped)),
 		}
 	}
 	return err
@@ -515,6 +585,9 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	// The chunk data is the next recordsLength bytes. chunkRecord tracks how much of the record
 	// is left, so that the lexer resumes at the next record once the chunk data ends.
 	l.chunkRecord = io.LimitedReader{R: l.reader, N: int64(remaining)}
+	if l.validateChunkCRCs {
+		l.chunkRecord.R = chunkInput{l}
+	}
 	l.chunkRecordLen = recordLen
 	lr := io.LimitReader(&l.chunkRecord, int64(recordsLength))
 	switch {
@@ -549,29 +622,15 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 			return ErrChunkTooLarge
 		}
 		if uint64(len(l.uncompressedChunk)) < uncompressedSize {
-			l.uncompressedChunk, err = makeSafe(uncompressedSize * 2)
+			// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
+			l.uncompressedChunk, err = makeSafe(max(uncompressedSize, uncompressedSize*2))
 			if err != nil {
 				return fmt.Errorf("failed to allocate chunk buffer: %w", err)
 			}
 		}
 
-		_, err := io.ReadFull(l.reader, l.uncompressedChunk[:uncompressedSize])
-		if err != nil {
+		if err := readExactly(l.reader, l.uncompressedChunk[:uncompressedSize]); err != nil {
 			return fmt.Errorf("failed to decompress chunk: %w", err)
-		}
-
-		// LZ4 chunks may have some crc data at the end that is not required to
-		// fill a buffer, meaning the ReadFull call above does not consume it.
-		// Therefore we have to do an empty read. If we get any data out of
-		// this, it's an error.
-		if compression == CompressionLZ4 {
-			extraBytes, err := io.ReadAll(l.reader)
-			if err != nil {
-				return fmt.Errorf("failed to read extra bytes: %w", err)
-			}
-			if len(extraBytes) > 0 {
-				return fmt.Errorf("encountered unexpected bytes after chunk: %q", extraBytes)
-			}
 		}
 
 		crc := crc32.ChecksumIEEE(l.uncompressedChunk[:uncompressedSize])

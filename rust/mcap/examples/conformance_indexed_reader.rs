@@ -14,39 +14,42 @@ use serde_json::{json, Value};
 use std::env;
 use std::process;
 
-pub fn main() {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("Please supply an MCAP file as argument");
         process::exit(1);
     }
-    let file = std::fs::read(&args[1]).expect("file wouldn't open");
+    let file = std::fs::read(&args[1])?;
     let mut messages: Vec<Value> = vec![];
     let mut cursor = Cursor::new(&file);
     let summary = {
         let mut reader = SummaryReader::new();
         while let Some(event) = reader.next_event() {
-            match event.expect("failed gathering summary") {
+            match event? {
                 SummaryReadEvent::SeekRequest(pos) => {
-                    reader.notify_seeked(cursor.seek(pos).expect("failed to seek file"));
+                    reader.notify_seeked(cursor.seek(pos)?);
                 }
                 SummaryReadEvent::ReadRequest(n) => {
-                    let read = cursor.read(reader.insert(n)).expect("failed to read file");
+                    let read = cursor.read(reader.insert(n))?;
                     reader.notify_read(read);
                 }
             }
         }
-        reader.finish().expect("file should have a summary section")
+        reader
+            .finish()
+            .ok_or("file should have a summary section")?
     };
 
-    let mut reader = IndexedReader::new(&summary).expect("failed to initialize indexed reader");
+    let mut reader = IndexedReader::new(&summary)?;
     while let Some(event) = reader.next_event() {
-        match event.expect("failed to get next event") {
+        match event? {
             IndexedReadEvent::ReadChunkRequest { offset, length } => {
-                let chunk_data = &file[offset as usize..][..length];
-                reader
-                    .insert_chunk_record_data(offset, chunk_data)
-                    .expect("failed on insert");
+                let chunk_data = file
+                    .get(offset as usize..)
+                    .and_then(|data| data.get(..length))
+                    .ok_or("chunk is outside of the file")?;
+                reader.insert_chunk_record_data(offset, chunk_data)?;
             }
             IndexedReadEvent::Message { header, data } => {
                 messages.push(serialization::as_json(&Record::Message {
@@ -98,4 +101,5 @@ pub fn main() {
         "statistics": statistics,
     });
     print!("{}", serde_json::to_string_pretty(&out).unwrap());
+    Ok(())
 }

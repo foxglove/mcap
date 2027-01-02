@@ -68,6 +68,27 @@ def test_ros2_decoder_char_is_unsigned():
     assert decoder(b"\x00\x01\x00\x00\xc8").data == 200
 
 
+def test_ros2_decoder_builtin_time_and_duration_fallback():
+    # Neither builtin_interfaces type has a nested definition, so both use the
+    # built-in fallback.
+    schema = Schema(
+        id=1,
+        name="test_msgs/msg/Timing",
+        encoding="ros2msg",
+        data=b"builtin_interfaces/Time stamp\nbuiltin_interfaces/Duration elapsed",
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    msg = decoder(b"\x00\x01\x00\x00" + struct.pack("<iIiI", 1, 2, -3, 4))
+    assert (msg.stamp.sec, msg.stamp.nanosec) == (1, 2)
+    assert (msg.elapsed.sec, msg.elapsed.nanosec) == (-3, 4)
+    assert type(msg.stamp).__name__ == "Time"
+    assert msg.stamp._type == "builtin_interfaces/Time"
+    assert type(msg.elapsed).__name__ == "Duration"
+    assert msg.elapsed._type == "builtin_interfaces/Duration"
+    assert type(msg.stamp) is not type(msg.elapsed)
+    assert repr(msg.elapsed).startswith("Duration(")
+
+
 def test_ros2_decoder_recursive_type():
     schema = Schema(
         id=1,
@@ -81,6 +102,39 @@ def test_ros2_decoder_recursive_type():
     assert msg.value == 1
     assert [child.value for child in msg.children] == [2]
     assert msg.children[0].children == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "msg/Count",
+        "srv/Count_Event",
+        "action/Count_FeedbackMessage",
+        "action/Count_SendGoal_Request",
+        "action/Count_SendGoal_Response",
+        "action/Count_SendGoal_Event",
+        "action/Count_GetResult_Request",
+        "action/Count_GetResult_Response",
+        "action/Count_GetResult_Event",
+    ],
+)
+def test_ros2_decoder_generated_type_names(name):
+    # rosidl generates the srv and action types here. They are the types of service
+    # event and action topics, and of fields in those types. foxglove_bridge writes
+    # field types with the msg, srv or action part included.
+    field_type = f"test_msgs/{name}"
+    separator = "=" * 80
+    schema = Schema(
+        id=1,
+        name=field_type,
+        encoding="ros2msg",
+        data=f"int32 value\n{field_type}[<=1] nested\n{separator}\n"
+        f"MSG: {field_type}\nint32 value\n{field_type}[<=1] nested".encode(),
+    )
+    decoder = DecoderFactory().decoder_for("cdr", schema)
+    msg = decoder(bytes.fromhex("00010000" "2a000000" "01000000" "07000000" "00000000"))
+    assert msg.value == 42
+    assert [nested.value for nested in msg.nested] == [7]
 
 
 @pytest.mark.parametrize("second_name", ["test_msgs/Reading", "test_msgs/OtherReading"])
