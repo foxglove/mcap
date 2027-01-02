@@ -681,25 +681,19 @@ def _read(filepath: Path, **kwargs: Any) -> list[Tuple[str, int, int]]:
         ]
 
 
-@pytest.mark.parametrize("with_readinto", [True, False])
-def test_interleaved_file_order_queries_without_index(with_readinto: bool):
+def test_interleaved_file_order_queries_without_index():
     """Two queries on one reader each keep their own place in an unindexed file."""
-    source = BytesIO()
-    writer = Writer(source, chunk_size=1, index_types=IndexType.NONE)
+    stream = BytesIO()
+    writer = Writer(stream, use_chunking=False, index_types=IndexType.NONE)
     writer.start()
     camera = writer.register_channel("/camera", "raw", 0)
     depth = writer.register_channel("/depth", "raw", 0)
     for channel in (camera, depth):
         for t in range(4):
-            # Incompressible, so that each query has to refill its buffer.
-            writer.add_message(channel, t, os.urandom(DEFAULT_BUFFER_SIZE), t)
+            # Large enough that each query has to refill its buffer.
+            writer.add_message(channel, t, bytes(DEFAULT_BUFFER_SIZE), t)
     writer.finish()
 
-    class ReadAndSeek:
-        read = source.read
-        seek = source.seek
-
-    stream: Any = source if with_readinto else ReadAndSeek()
     stream.seek(0)
     reader = SeekingReader(stream)
     images = reader.iter_messages(topics="/camera", log_time_order=False)

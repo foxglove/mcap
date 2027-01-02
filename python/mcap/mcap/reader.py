@@ -349,7 +349,7 @@ class _IndependentStream(io.RawIOBase):
     the shared stream open."""
 
     def __init__(self, stream: IO[bytes]):
-        self._stream: Any = stream
+        self._stream = stream
         self._position = 0
 
     def readable(self) -> bool:
@@ -357,15 +357,11 @@ class _IndependentStream(io.RawIOBase):
 
     def readinto(self, buffer: Any) -> int:
         self._stream.seek(self._position, io.SEEK_SET)
-        # readinto saves a copy, but the caller's file-like object may not have it.
-        if hasattr(self._stream, "readinto"):
-            count = self._stream.readinto(buffer)
-        else:
-            data = self._stream.read(len(buffer))
-            count = len(data)
-            buffer[:count] = data
-        self._position += count
-        return count
+        # Not readinto: file-like objects may not have it, or may customize only read.
+        data = self._stream.read(len(buffer))
+        buffer[: len(data)] = data
+        self._position += len(data)
+        return len(data)
 
 
 class SeekingReader(McapReader):
@@ -433,8 +429,14 @@ class SeekingReader(McapReader):
         if summary is None or len(summary.chunk_indexes) == 0:
             # No chunk indices available, so there is no index to search for messages.
             # use a non-seeking reader to read linearly through the stream.
+            self._stream.seek(0, io.SEEK_SET)
+            stream = self._stream
+            if not log_time_order:
+                # The caller may move the stream between messages. In log time order, all
+                # messages are read before the first one is returned.
+                stream = io.BufferedReader(_IndependentStream(self._stream))
             yield from NonSeekingReader(
-                io.BufferedReader(_IndependentStream(self._stream)),
+                stream,
                 validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).iter_messages(
