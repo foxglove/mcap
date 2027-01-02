@@ -75,6 +75,6 @@ func TestCountingCRCWriterDisabledAccumulatesNothing(t *testing.T) {
 	_, err := w.Write([]byte{1, 2, 3})
 	require.NoError(t, err)
 	assert.Equal(t, uint32(0), w.CRC())
-	assert.Empty(t, w.pending)
+	assert.Empty(t, w.crc.pending)
 	assert.Equal(t, []byte{1, 2, 3}, buf.Bytes())
 }
