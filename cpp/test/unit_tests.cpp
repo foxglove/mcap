@@ -2641,6 +2641,49 @@ TEST_CASE("MessageView::messageOffset is the same in every read order", "[reader
   }
 }
 
+TEST_CASE("Time-ordered reads sort by log time, then by position in the file", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("");
+  opts.compression = mcap::Compression::None;
+  opts.chunkSize = 500;
+  writer.open(buffer, opts);
+  mcap::Schema schema("schema", "schemaEncoding", "ab");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "messageEncoding", schema.id);
+  writer.addChannel(channel);
+
+  // Log times repeat within and across chunks, and the chunks overlap.
+  const std::vector<std::byte> data(50);
+  std::mt19937 random(1);
+  std::vector<std::pair<mcap::Timestamp, uint32_t>> expected;
+  for (uint32_t i = 0; i < 1000; ++i) {
+    const mcap::Timestamp logTime = (i + random() % 50) / 4;
+    WriteMsg(writer, channel.id, i, logTime, logTime, data);
+    expected.emplace_back(logTime, i);
+  }
+  writer.close();
+  std::sort(expected.begin(), expected.end());
+
+  mcap::ReadMessageOptions options;
+  SECTION("forward") {
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  }
+  SECTION("reverse") {
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
+    std::reverse(expected.begin(), expected.end());
+  }
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  std::vector<std::pair<mcap::Timestamp, uint32_t>> messages;
+  for (const auto& view : reader.readMessages(requireOk, options)) {
+    messages.emplace_back(view.message.logTime, view.message.sequence);
+  }
+  REQUIRE(reader.chunkIndexes().size() > 50);
+  REQUIRE(messages == expected);
+}
+
 TEST_CASE("ReadJobQueue order", "[reader]") {
   SECTION("successive chunks with out-of-order timestamps") {
     mcap::internal::ReadJobQueue q(false);

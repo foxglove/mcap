@@ -1957,8 +1957,11 @@ void LinearMessageView::Iterator::Impl::onMessage(const Message& message, Record
   if (!view_.readMessageOptions_.includesLogTime(message.logTime)) {
     return;
   }
-  auto maybeChannel = view_.mcapReader_.channel(message.channelId);
-  if (!maybeChannel) {
+  // Refer to the channel and schema pointers in place, because copying a shared_ptr is an atomic
+  // operation in programs with more than one thread.
+  const auto& channels = view_.mcapReader_.channels_;
+  const auto channelIt = channels.find(message.channelId);
+  if (channelIt == channels.end()) {
     view_.reportProblem(
       Status{StatusCode::InvalidChannelId,
              internal::StrCat("message at log_time ", message.logTime, " (seq ", message.sequence,
@@ -1966,26 +1969,29 @@ void LinearMessageView::Iterator::Impl::onMessage(const Message& message, Record
     return;
   }
 
-  auto& channel = *maybeChannel;
+  const auto& channel = *channelIt->second;
   // make sure the message is on the right topic
   if (view_.readMessageOptions_.topicFilter &&
       !view_.readMessageOptions_.topicFilter(channel.topic)) {
     return;
   }
-  SchemaPtr maybeSchema;
+  const SchemaPtr noSchema;
+  const SchemaPtr* schema = &noSchema;
   if (channel.schemaId != 0) {
-    maybeSchema = view_.mcapReader_.schema(channel.schemaId);
-    if (!maybeSchema) {
+    const auto& schemas = view_.mcapReader_.schemas_;
+    const auto schemaIt = schemas.find(channel.schemaId);
+    if (schemaIt == schemas.end()) {
       view_.reportProblem(
         Status{StatusCode::InvalidSchemaId,
                internal::StrCat("channel ", channel.id, " (", channel.topic,
                                 ") references missing schema id ", channel.schemaId)});
       return;
     }
+    schema = &schemaIt->second;
   }
 
   curMessage_ = message;  // copy message, which may be a reference to a temporary
-  curMessageView_.emplace(curMessage_, maybeChannel, maybeSchema, offset);
+  curMessageView_.emplace(curMessage_, channelIt->second, *schema, offset);
 }
 
 void LinearMessageView::Iterator::Impl::increment() {
@@ -2214,6 +2220,7 @@ bool IndexedMessageReader::scanChunkForMessages(size_t chunkReaderIndex,
   auto& chunkSlot = chunkSlots_[chunkReaderIndex];
   const std::byte* data = chunkSlot.decompressedChunk.data();
   const uint64_t size = chunkSlot.decompressedChunk.size();
+  chunkSlot.messages.clear();
   constexpr uint64_t RecordHeaderSize = 1 + 8;
   // Message fields before the data: channel id, sequence, log time and publish time.
   constexpr uint64_t MessageFieldsSize = 2 + 4 + 8 + 8;
@@ -2245,18 +2252,35 @@ bool IndexedMessageReader::scanChunkForMessages(size_t chunkReaderIndex,
       const Timestamp logTime = internal::ParseUint64(data + recordStart + 2 + 4);
       if (selectedChannels_.find(channelId) != selectedChannels_.end() &&
           options_.includesLogTime(logTime)) {
-        internal::ReadMessageJob job;
-        job.chunkReaderIndex = chunkReaderIndex;
-        job.offset.offset = offset;
-        job.offset.chunkOffset = chunkStartOffset;
-        job.timestamp = logTime;
-        queue_.push(std::move(job));
-        chunkSlot.unreadMessages++;
+        chunkSlot.messages.emplace_back(logTime, offset);
       }
     }
     offset = recordStart + recordSize;
   }
+  // Most chunks are already in log time order.
+  if (!std::is_sorted(chunkSlot.messages.begin(), chunkSlot.messages.end())) {
+    std::sort(chunkSlot.messages.begin(), chunkSlot.messages.end());
+  }
+  chunkSlot.unreadMessages = chunkSlot.messages.size();
+  queueNextMessage(chunkReaderIndex);
   return true;
+}
+
+void IndexedMessageReader::queueNextMessage(size_t chunkReaderIndex) {
+  const auto& chunkSlot = chunkSlots_[chunkReaderIndex];
+  if (chunkSlot.unreadMessages == 0) {
+    return;
+  }
+  const bool reverse = options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
+  const auto& [logTime, offset] =
+    chunkSlot.messages[reverse ? chunkSlot.unreadMessages - 1
+                               : chunkSlot.messages.size() - chunkSlot.unreadMessages];
+  internal::ReadMessageJob job;
+  job.chunkReaderIndex = chunkReaderIndex;
+  job.offset.offset = offset;
+  job.offset.chunkOffset = chunkSlot.chunkStartOffset;
+  job.timestamp = logTime;
+  queue_.push(std::move(job));
 }
 
 bool IndexedMessageReader::next() {
@@ -2264,8 +2288,9 @@ bool IndexedMessageReader::next() {
     auto nextItem = queue_.pop();
     if (std::holds_alternative<internal::DecompressChunkJob>(nextItem)) {
       const auto& decompressChunkJob = std::get<internal::DecompressChunkJob>(nextItem);
-      // The job here is to decompress the chunk into a slot, then scan it to push
-      // ReadMessageJobs onto the queue for every message in that chunk that needs to be read.
+      // The job here is to decompress the chunk into a slot, then scan it to find
+      // every message in that chunk that needs to be read. The queue holds only the next message of
+      // each open chunk.
 
       // First, find a chunk slot to decompress this chunk into.
       size_t chunkReaderIndex = findFreeChunkSlot();
@@ -2303,6 +2328,7 @@ bool IndexedMessageReader::next() {
       auto& chunkSlot = chunkSlots_[readMessageJob.chunkReaderIndex];
       assert(chunkSlot.unreadMessages > 0);
       chunkSlot.unreadMessages--;
+      queueNextMessage(readMessageJob.chunkReaderIndex);
       BufferReader reader;
       reader.reset(chunkSlot.decompressedChunk.data(), chunkSlot.decompressedChunk.size(),
                    chunkSlot.decompressedChunk.size());

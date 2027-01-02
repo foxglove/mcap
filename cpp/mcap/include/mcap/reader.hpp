@@ -851,11 +851,14 @@ private:
   struct ChunkSlot {
     ByteArray decompressedChunk;
     ByteOffset chunkStartOffset;
-    int unreadMessages = 0;
+    // Log time and offset of each selected message, in ascending order.
+    std::vector<std::pair<Timestamp, ByteOffset>> messages;
+    size_t unreadMessages = 0;
   };
   size_t findFreeChunkSlot();
   void decompressChunk(const Chunk& chunk, ChunkSlot& slot);
   bool scanChunkForMessages(size_t chunkReaderIndex, ByteOffset chunkStartOffset);
+  void queueNextMessage(size_t chunkReaderIndex);
   Status status_;
   McapReader& mcapReader_;
   RecordReader recordReader_;
