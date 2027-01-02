@@ -119,9 +119,16 @@ mod rw_buf {
             &mut self.data[self.end..]
         }
 
+        // How many bytes past the write cursor fit without reallocating.
+        pub fn spare_capacity(&self) -> usize {
+            self.data.capacity() - self.end
+        }
+
+        // Makes the unwritten part exactly `additional` bytes, allocating no spare capacity.
         pub fn reserve_exact(&mut self, additional: usize) {
-            self.data
-                .resize(self.end.checked_add(additional).unwrap(), 0);
+            let len = self.end.checked_add(additional).unwrap();
+            self.data.reserve_exact(len.saturating_sub(self.data.len()));
+            self.data.resize(len, 0);
         }
 
         // returns a mutable view of the un-written part of the buffer, resizing as needed to ensure
@@ -170,6 +177,11 @@ mod rw_buf {
         #[cfg(test)]
         pub fn buffer(&self) -> &[u8] {
             &self.data
+        }
+
+        #[cfg(all(test, any(feature = "zstd", feature = "lz4")))]
+        pub fn capacity(&self) -> usize {
+            self.data.capacity()
         }
     }
 }
@@ -462,7 +474,9 @@ impl LinearReader {
         macro_rules! load {
             ($n:expr) => {{
                 if self.file_data.len() < $n {
-                    return Some(Ok(LinearReadEvent::ReadRequest($n - self.file_data.len())));
+                    return Some(Ok(LinearReadEvent::ReadRequest(
+                        ($n - self.file_data.len()).min(MAX_READ_REQUEST),
+                    )));
                 }
                 &self.file_data.unread()[..$n]
             }};
@@ -473,7 +487,9 @@ impl LinearReader {
         macro_rules! consume {
             ($n:expr) => {{
                 if self.file_data.len() < $n {
-                    return Some(Ok(LinearReadEvent::ReadRequest($n - self.file_data.len())));
+                    return Some(Ok(LinearReadEvent::ReadRequest(
+                        ($n - self.file_data.len()).min(MAX_READ_REQUEST),
+                    )));
                 }
                 self.file_data.consume($n)
             }};
@@ -563,9 +579,10 @@ impl LinearReader {
                     }
                     // For all other records, load the entire record into memory and yield to the
                     // caller.
-                    let len = check!(check_len(len, self.options.record_length_limit)
-                        .ok_or(McapError::RecordTooLarge { opcode, len }));
-                    let data = &consume!(OPCODE_LEN_SIZE + len)[OPCODE_LEN_SIZE..];
+                    let record_len =
+                        check!(check_record_len(len, self.options.record_length_limit)
+                            .ok_or(McapError::RecordTooLarge { opcode, len }));
+                    let data = &consume!(record_len)[OPCODE_LEN_SIZE..];
                     return Some(Ok(LinearReadEvent::Record { data, opcode }));
                 }
                 CurrentlyReading::DataEnd { len, calculated } => {
@@ -789,17 +806,26 @@ impl LinearReader {
                                 self.currently_reading = PaddingAfterChunk;
                                 continue;
                             }
+                            // Records are read straight out of file_data, so a record that does
+                            // not fit in the chunk would take in the bytes after it.
+                            if state.compressed_remaining < OPCODE_LEN_SIZE as u64 {
+                                fail!(McapError::UnexpectedEoc);
+                            }
                             let opcode_len_buf = load!(OPCODE_LEN_SIZE);
                             let opcode = opcode_len_buf[0];
                             let len = u64::from_le_bytes(opcode_len_buf[1..].try_into().unwrap());
-                            let len = check!(check_len(len, self.options.record_length_limit)
-                                .ok_or(McapError::RecordTooLarge { opcode, len }));
-                            let opcode_len_data = consume!(OPCODE_LEN_SIZE + len);
+                            let record_len =
+                                check!(check_record_len(len, self.options.record_length_limit)
+                                    .ok_or(McapError::RecordTooLarge { opcode, len }));
+                            if record_len as u64 > state.compressed_remaining {
+                                fail!(McapError::UnexpectedEoc);
+                            }
+                            let opcode_len_data = consume!(record_len);
                             let data = &opcode_len_data[OPCODE_LEN_SIZE..];
                             if let Some(hasher) = state.uncompressed_data_hasher.as_mut() {
                                 hasher.update(opcode_len_data);
                             }
-                            state.compressed_remaining -= (OPCODE_LEN_SIZE + len) as u64;
+                            state.compressed_remaining -= record_len as u64;
                             return Some(Ok(LinearReadEvent::Record { data, opcode }));
                         }
                         Some(decompressor) => {
@@ -831,11 +857,18 @@ impl LinearReader {
                                 fail!(McapError::UnexpectedEoc);
                             };
                             let len = u64::from_le_bytes(len_buf);
-                            let len = check!(check_len(len, self.options.record_length_limit)
-                                .ok_or(McapError::RecordTooLarge { opcode, len }));
-                            let _ = decompress!(OPCODE_LEN_SIZE + len, state, decompressor);
-                            self.decompressed_content.mark_read(OPCODE_LEN_SIZE);
-                            let data = self.decompressed_content.consume(len);
+                            let record_len =
+                                check!(check_record_len(len, self.options.record_length_limit)
+                                    .ok_or(McapError::RecordTooLarge { opcode, len }));
+                            // Check before decompressing any of it.
+                            let available = self.decompressed_content.len() as u64
+                                + state.uncompressed_remaining;
+                            if record_len as u64 > available {
+                                fail!(McapError::UnexpectedEoc);
+                            }
+                            let _ = decompress!(record_len, state, decompressor);
+                            let data =
+                                &self.decompressed_content.consume(record_len)[OPCODE_LEN_SIZE..];
                             return Some(Ok(LinearReadEvent::Record { data, opcode }));
                         }
                     }
@@ -927,7 +960,8 @@ impl LinearReader {
 pub enum LinearReadEvent<'a> {
     /// The reader needs more data to provide the next record. Call [`LinearReader::insert`] then
     /// [`LinearReader::notify_read`] to load more data. The value provided here is a hint for how
-    /// much data to insert.
+    /// much data to insert. A long record takes several requests, because its length
+    /// may be corrupt.
     ReadRequest(usize),
     /// A new record from the MCAP file. Use [`crate::parse_record`] to parse the record.
     Record { data: &'a [u8], opcode: u8 },
@@ -936,6 +970,12 @@ pub enum LinearReadEvent<'a> {
 /// casts a 64-bit length from an MCAP into a [`usize`], saturating to [`usize::MAX`] if too large.
 fn clamp_to_usize(len: u64) -> usize {
     len.try_into().unwrap_or(usize::MAX)
+}
+
+/// Like [`check_len`], but returns the length of the whole record, including its opcode and length
+/// field.
+fn check_record_len(len: u64, limit: Option<usize>) -> Option<usize> {
+    check_len(len, limit)?.checked_add(OPCODE_LEN_SIZE)
 }
 
 /// Takes the decompressor for `name` out of `decompressors` for the duration of a chunk.
@@ -954,8 +994,16 @@ fn get_decompressor(
         .ok_or_else(|| McapError::UnsupportedCompression(name.into()))
 }
 
+/// The most bytes of a record to request at once.
+const MAX_READ_REQUEST: usize = 32 * 1024 * 1024;
+
 /// Compressed bytes to request when a decompressor's `next_read_size()` is 0.
 const DEFAULT_COMPRESSED_READ_SIZE: usize = 64 * 1024;
+
+/// When the output buffer is full, it grows by at least this much, or by what the record still
+/// needs if that is less. It matches the largest mmap threshold of 64-bit glibc, so growing a
+/// buffer past this size there does not copy it.
+const MIN_OUTPUT_GROWTH: usize = 32 * 1024 * 1024;
 
 // decompresses up to `n` bytes from `src_buf` into `dest_buf`. Repeatedly calls `decompress` until
 // either the input is exhausted or enough data has been written. Returns None if all required
@@ -963,7 +1011,9 @@ const DEFAULT_COMPRESSED_READ_SIZE: usize = 64 * 1024;
 //
 // Compressed input is buffered up to the smaller of the chunk's remaining compressed size and
 // `record_length_limit`, so a corrupt chunk size cannot make a large `next_read_size()` allocate
-// more than the limit.
+// more than the limit. The output buffer grows only as the decompressor fills it, so whatever
+// length a record or chunk claims, the buffer keeps the capacity it had or grows to at most twice
+// the bytes decompressed plus `MIN_OUTPUT_GROWTH`.
 fn decompress_inner(
     decompressor: &mut Box<dyn Decompressor>,
     n: usize,
@@ -973,11 +1023,9 @@ fn decompress_inner(
     uncompressed_remaining: &mut u64,
     record_length_limit: Option<usize>,
 ) -> McapResult<Option<usize>> {
-    let additional = n.saturating_sub(dest_buf.len());
-    if additional == 0 {
+    if dest_buf.len() >= n {
         return Ok(None);
     }
-    dest_buf.reserve_exact(additional);
     let max_buffered = record_length_limit.unwrap_or(usize::MAX);
     loop {
         let remaining = clamp_to_usize(*compressed_remaining);
@@ -989,8 +1037,8 @@ fn decompress_inner(
         if need > have {
             return Ok(Some(need - have));
         }
-        let dst = dest_buf.unwritten_mut();
-        if dst.is_empty() {
+        let missing = n.saturating_sub(dest_buf.len());
+        if missing == 0 {
             return Ok(None);
         }
         if *uncompressed_remaining == 0 {
@@ -1008,6 +1056,15 @@ fn decompress_inner(
                     .max(1),
             ));
         }
+        // Fill capacity left from earlier records first. Once it is full, grow by the bytes
+        // already decompressed, at least MIN_OUTPUT_GROWTH, so the buffer doubles as it fills.
+        // Never offer more than the record still needs.
+        let room = match dest_buf.spare_capacity() {
+            0 => dest_buf.len().max(MIN_OUTPUT_GROWTH),
+            spare => spare,
+        };
+        dest_buf.reserve_exact(missing.min(room));
+        let dst = dest_buf.unwritten_mut();
         let src_len = have.min(remaining);
         let src = &src_buf.unread()[..src_len];
         let dst_len = dst.len();
@@ -1515,6 +1572,194 @@ mod tests {
         );
         assert!(max_insert <= 1024);
         assert_matches!(err, Some(McapError::ChunkTooLarge(n)) if n == 40 + HUGE as u64);
+    }
+
+    /// Reads `input` until the reader ends, returning how many records it yielded and its error.
+    fn read_to_error(reader: &mut LinearReader, mut input: &[u8]) -> (usize, McapError) {
+        let mut records = 0;
+        loop {
+            match reader.next_event().expect("reader should end in an error") {
+                Ok(LinearReadEvent::ReadRequest(n)) => {
+                    assert!(n <= MAX_READ_REQUEST, "requested {n} bytes");
+                    let n = n.min(input.len());
+                    reader.insert(n).copy_from_slice(&input[..n]);
+                    reader.notify_read(n);
+                    input = &input[n..];
+                }
+                Ok(LinearReadEvent::Record { .. }) => records += 1,
+                Err(err) => return (records, err),
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_longer_than_its_chunk_is_an_error() {
+        let record = |len: u64| [&[op::MESSAGE][..], &len.to_le_bytes(), b"hello"].concat();
+        let too_large = McapError::RecordTooLarge {
+            opcode: op::MESSAGE,
+            len: u64::MAX,
+        };
+        let cases = [
+            (record(6), McapError::UnexpectedEoc),
+            (record(usize::MAX as u64 / 2), McapError::UnexpectedEoc),
+            (record(u64::MAX), too_large),
+            (record(5)[..4].to_vec(), McapError::UnexpectedEoc),
+        ];
+        for (bad_record, expected) in cases {
+            let records = [record(5), bad_record.clone()].concat();
+            let chunks = [
+                ("", records.clone()),
+                #[cfg(feature = "zstd")]
+                ("zstd", zstd::encode_all(&records[..], 0).unwrap()),
+                #[cfg(feature = "lz4")]
+                ("lz4", {
+                    let mut encoder = lz4::EncoderBuilder::new().build(Vec::new()).unwrap();
+                    std::io::Write::write_all(&mut encoder, &records).unwrap();
+                    encoder.finish().0
+                }),
+            ];
+            for (compression, input) in chunks {
+                let mut reader = LinearReader::for_chunk(ChunkHeader {
+                    message_start_time: 0,
+                    message_end_time: 0,
+                    uncompressed_size: records.len() as u64,
+                    uncompressed_crc: 0,
+                    compression: compression.into(),
+                    compressed_size: input.len() as u64,
+                })
+                .unwrap();
+                let (yielded, err) = read_to_error(&mut reader, &input);
+                assert_eq!(yielded, 1, "{compression:?}: {bad_record:?}");
+                assert_eq!(
+                    err.to_string(),
+                    expected.to_string(),
+                    "{compression:?}: {bad_record:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_length_that_overflows_outside_a_chunk_is_an_error() {
+        let options = LinearReaderOptions::default().with_skip_start_magic(true);
+        let input = [&[op::METADATA][..], &u64::MAX.to_le_bytes(), b"hello"].concat();
+        let (yielded, err) = read_to_error(&mut LinearReader::new_with_options(options), &input);
+        assert_eq!(yielded, 0);
+        assert_matches!(err, McapError::RecordTooLarge { len: u64::MAX, .. });
+    }
+
+    #[test]
+    fn a_huge_length_is_read_in_steps() {
+        for opcode in [op::METADATA, op::FOOTER] {
+            let len = usize::MAX as u64 / 2;
+            let input = [MAGIC, &[opcode], &len.to_le_bytes()].concat();
+            let (yielded, err) = read_to_error(&mut LinearReader::new(), &input);
+            assert_eq!(yielded, 0);
+            assert_matches!(err, McapError::UnexpectedEof);
+        }
+    }
+
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    #[test]
+    fn a_compressed_record_buffers_only_what_decompresses() {
+        // Large enough to tell apart from the buffer's growth step, small enough that a
+        // regression stays cheap.
+        const CLAIMED: u64 = 64 << 20;
+        let mut records = vec![op::MESSAGE];
+        records.extend_from_slice(&CLAIMED.to_le_bytes());
+        records.extend_from_slice(b"short");
+        let chunks = [
+            #[cfg(feature = "zstd")]
+            ("zstd", zstd::encode_all(&records[..], 0).unwrap()),
+            #[cfg(feature = "lz4")]
+            ("lz4", {
+                let mut encoder = lz4::EncoderBuilder::new().build(Vec::new()).unwrap();
+                std::io::Write::write_all(&mut encoder, &records).unwrap();
+                encoder.finish().0
+            }),
+        ];
+        for (compression, compressed) in chunks {
+            let mut reader = LinearReader::for_chunk(ChunkHeader {
+                message_start_time: 0,
+                message_end_time: 0,
+                uncompressed_size: OPCODE_LEN_SIZE as u64 + CLAIMED,
+                uncompressed_crc: 0,
+                compression: compression.into(),
+                compressed_size: compressed.len() as u64,
+            })
+            .unwrap();
+            let (yielded, err) = read_to_error(&mut reader, &compressed);
+            assert_eq!(yielded, 0, "{compression}");
+            assert_matches!(err, McapError::DecompressionError(_), "{compression}");
+            let capacity = reader.decompressed_content.capacity();
+            assert!(
+                capacity <= 2 * records.len() + MIN_OUTPUT_GROWTH,
+                "{compression}: capacity is {capacity} bytes"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    #[test]
+    fn a_compressed_message_larger_than_the_growth_step_round_trips() -> McapResult<()> {
+        let payload: Vec<u8> = (0..MIN_OUTPUT_GROWTH + 1)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let compressions = [
+            #[cfg(feature = "zstd")]
+            Compression::Zstd,
+            #[cfg(feature = "lz4")]
+            Compression::Lz4,
+        ];
+        for compression in compressions {
+            let mut file = std::io::Cursor::new(Vec::new());
+            let mut writer = crate::WriteOptions::new()
+                .compression(Some(compression))
+                .create(&mut file)?;
+            let channel = std::sync::Arc::new(crate::Channel {
+                id: 0,
+                topic: "big".to_owned(),
+                schema: None,
+                message_encoding: "raw".to_owned(),
+                metadata: BTreeMap::new(),
+            });
+            writer.write(&crate::Message {
+                channel,
+                sequence: 0,
+                log_time: 0,
+                publish_time: 0,
+                data: (&payload[..]).into(),
+            })?;
+            writer.finish()?;
+            drop(writer);
+            let file = file.into_inner();
+
+            for options in [
+                LinearReaderOptions::default(),
+                LinearReaderOptions::default().with_prevalidate_chunk_crcs(true),
+            ] {
+                let mut reader = LinearReader::new_with_options(options);
+                let mut cursor = std::io::Cursor::new(&file);
+                let mut messages = Vec::new();
+                while let Some(event) = reader.next_event() {
+                    match event? {
+                        LinearReadEvent::ReadRequest(n) => {
+                            let written = cursor.read(reader.insert(n))?;
+                            reader.notify_read(written);
+                        }
+                        LinearReadEvent::Record { data, opcode } => {
+                            if let crate::records::Record::Message { data, .. } =
+                                parse_record(opcode, data)?
+                            {
+                                messages.push(data.into_owned());
+                            }
+                        }
+                    }
+                }
+                assert_eq!(messages, std::slice::from_ref(&payload), "{compression:?}");
+            }
+        }
+        Ok(())
     }
 
     fn test_chunked(

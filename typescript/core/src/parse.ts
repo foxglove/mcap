@@ -116,7 +116,7 @@ function parseUnknown(
   recordLength: number,
   opcode: number,
 ): TypedMcapRecord {
-  const data = reader.u8ArrayBorrow(recordLength);
+  const data = reader.u8ArrayCopy(recordLength);
   return {
     type: "Unknown",
     opcode,

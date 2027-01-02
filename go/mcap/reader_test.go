@@ -130,6 +130,158 @@ func TestReaderFallsBackToLinearScan(t *testing.T) {
 	}
 }
 
+// fileWithLogTimes writes an MCAP with one message for each of the given log times.
+func fileWithLogTimes(t *testing.T, opts *WriterOptions, logTimes []uint64, data []byte) []byte {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, opts)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteSchema(&Schema{ID: 1}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/foo"}))
+	for _, logTime := range logTimes {
+		require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, LogTime: logTime, Data: data}))
+	}
+	require.NoError(t, writer.Close())
+	return buf.Bytes()
+}
+
+// readLogTimes calls Messages and returns the log times of up to limit messages.
+func readLogTimes(t *testing.T, reader *Reader, useIndex bool, limit int) []uint64 {
+	it, err := reader.Messages(UsingIndex(useIndex))
+	require.NoError(t, err)
+	logTimes := []uint64{}
+	for len(logTimes) < limit {
+		_, _, msg, err := it.NextInto(nil)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		logTimes = append(logTimes, msg.LogTime)
+	}
+	return logTimes
+}
+
+func TestMessagesStartsFromFirstMessage(t *testing.T) {
+	files := []struct {
+		name string
+		opts *WriterOptions
+	}{
+		{"unchunked", &WriterOptions{}},
+		{"no chunk indexes", &WriterOptions{Chunked: true, SkipChunkIndex: true, Compression: CompressionZSTD}},
+		{"chunk indexes", &WriterOptions{Chunked: true, Compression: CompressionZSTD}},
+	}
+	earlierUses := []struct {
+		name string
+		use  func(t *testing.T, reader *Reader)
+	}{
+		{"Info", func(t *testing.T, reader *Reader) {
+			_, err := reader.Info()
+			require.NoError(t, err)
+		}},
+		{"full read", func(t *testing.T, reader *Reader) {
+			readLogTimes(t, reader, false, math.MaxInt)
+		}},
+		{"partial read", func(t *testing.T, reader *Reader) {
+			readLogTimes(t, reader, false, 1)
+		}},
+	}
+	expected := []uint64{0, 1, 2}
+	for _, file := range files {
+		data := fileWithLogTimes(t, file.opts, expected, []byte("hello"))
+		for _, earlier := range earlierUses {
+			for _, useIndex := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s after %s with index %v", file.name, earlier.name, useIndex), func(t *testing.T) {
+					reader, err := NewReader(bytes.NewReader(data))
+					require.NoError(t, err)
+					defer reader.Close()
+					earlier.use(t, reader)
+					assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
+					assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
+				})
+			}
+		}
+	}
+}
+
+type slowReader struct {
+	*bytes.Reader
+}
+
+func (r slowReader) Read(p []byte) (int, error) {
+	time.Sleep(time.Millisecond)
+	return r.Reader.Read(p)
+}
+
+func TestReaderStopsZSTDReadAhead(t *testing.T) {
+	// The chunk has to be larger than what the decoder reads ahead, and the input slow enough that
+	// it is still reading when the reader is used again.
+	data := make([]byte, 128*1024)
+	_, err := rand.Read(data)
+	require.NoError(t, err)
+	expected := []uint64{0, 1, 2, 3, 4, 5, 6, 7}
+	file := fileWithLogTimes(t, &WriterOptions{
+		Chunked:     true,
+		ChunkSize:   4 * 1024 * 1024,
+		Compression: CompressionZSTD,
+	}, expected, data)
+	for _, useIndex := range []bool{true, false} {
+		t.Run(fmt.Sprintf("with index %v", useIndex), func(t *testing.T) {
+			reader, err := NewReader(slowReader{bytes.NewReader(file)})
+			require.NoError(t, err)
+			defer reader.Close()
+			// Once cached, Info does not stop the read-ahead itself.
+			_, err = reader.Info()
+			require.NoError(t, err)
+			assert.Equal(t, expected[:1], readLogTimes(t, reader, false, 1))
+			assert.Equal(t, expected, readLogTimes(t, reader, useIndex, math.MaxInt))
+		})
+	}
+	t.Run("Info", func(t *testing.T) {
+		reader, err := NewReader(slowReader{bytes.NewReader(file)})
+		require.NoError(t, err)
+		defer reader.Close()
+		assert.Equal(t, expected[:1], readLogTimes(t, reader, false, 1))
+		info, err := reader.Info()
+		require.NoError(t, err)
+		assert.Equal(t, uint64(len(expected)), info.Statistics.MessageCount)
+	})
+}
+
+func TestReadingFromPipe(t *testing.T) {
+	// A pipe's *os.File is an io.ReadSeeker, but its Seek always fails.
+	pipeReader, pipeWriter, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeReader.Close()
+	// Each message gets its own chunk, so the lexer has to find the next chunk after Info fails.
+	writer, err := NewWriter(pipeWriter, &WriterOptions{Chunked: true, ChunkSize: 1, Compression: CompressionZSTD})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteSchema(&Schema{ID: 1}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, SchemaID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("world")}))
+	require.NoError(t, writer.Close())
+	require.NoError(t, pipeWriter.Close())
+
+	reader, err := NewReader(pipeReader)
+	require.NoError(t, err)
+	_, err = reader.Messages()
+	require.Error(t, err)
+	it, err := reader.Messages(UsingIndex(false))
+	require.NoError(t, err)
+	_, _, msg, err := it.NextInto(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "hello", string(msg.Data))
+	// Info needs to seek, so it fails, and must not disturb the read.
+	_, err = reader.Info()
+	require.Error(t, err)
+	_, _, msg, err = it.NextInto(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "world", string(msg.Data))
+	_, _, _, err = it.NextInto(nil)
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestReaderRequiresIndexForNonFileOrderReads(t *testing.T) {
 	buf := &bytes.Buffer{}
 	writer, err := NewWriter(buf, &WriterOptions{
@@ -644,47 +796,75 @@ func TestReaderMetadataCallback(t *testing.T) {
 	cases := []struct {
 		assertion string
 		useIndex  bool
+		// indexed is how many of the two metadata records get a metadata index.
+		indexed        int
+		skipStatistics bool
 	}{
-		{
-			"using index",
-			true,
-		},
-		{
-			"without index",
-			false,
-		},
+		{"using index", true, 2, false},
+		{"without index", false, 2, false},
+		{"using index, one metadata indexed", true, 1, false},
+		{"using index, metadata not indexed", true, 0, false},
+		{"using index, metadata not indexed, no statistics", true, 0, true},
 	}
 	for _, c := range cases {
 		t.Run(c.assertion, func(t *testing.T) {
 			buf := &bytes.Buffer{}
 			writer, err := NewWriter(buf, &WriterOptions{
-				IncludeCRC: false,
-				Chunked:    true,
-				ChunkSize:  1024,
+				Chunked:        true,
+				ChunkSize:      1024,
+				SkipStatistics: c.skipStatistics,
 			})
 			require.NoError(t, err)
 			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/test"}))
+			// Large enough that the scan for metadata has to seek past the chunk.
+			require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: make([]byte, 10000)}))
 			require.NoError(t, writer.WriteMetadata(&Metadata{
 				Name:     "foo",
 				Metadata: map[string]string{"foo": "bar"},
 			}))
+			require.NoError(t, writer.WriteMetadata(&Metadata{Name: "baz"}))
+			writer.MetadataIndexes = writer.MetadataIndexes[:c.indexed]
 			require.NoError(t, writer.Close())
 			data := bytes.NewReader(buf.Bytes())
 			reader, err := NewReader(data)
 			require.NoError(t, err)
 
-			var recordName string
+			var recordNames []string
 			it, err := reader.Messages(UsingIndex(c.useIndex), WithMetadataCallback(func(m *Metadata) error {
-				recordName = m.Name
+				recordNames = append(recordNames, m.Name)
 				return nil
 			}))
 			require.NoError(t, err)
-			_, _, _, err = it.Next(nil)
+			_, _, _, err = it.NextInto(nil)
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
 			require.ErrorIs(t, err, io.EOF)
 
-			assert.Equal(t, "foo", recordName)
+			assert.Equal(t, []string{"foo", "baz"}, recordNames)
 		})
 	}
+}
+
+func TestMetadataScanPastEndIsNotEOF(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, SkipStatistics: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/test"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	// Corrupt the length of the first record, the header, so that it ends where the file does.
+	offset := len(Magic)
+	binary.LittleEndian.PutUint64(buf.Bytes()[offset+1:], uint64(buf.Len()-offset-9))
+
+	it, err := reader.Messages(WithMetadataCallback(func(*Metadata) error { return nil }))
+	require.NoError(t, err)
+	_, _, _, err = it.NextInto(nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, io.EOF)
 }
 
 func TestReadingDiagnostics(t *testing.T) {
@@ -787,6 +967,68 @@ func TestReadingMetadataAfterSequentialRead(t *testing.T) {
 	assert.Equal(t, expectedMetadata, metadata)
 }
 
+func TestCorruptRecordLengths(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: CompressionZSTD})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteMetadata(&Metadata{Name: "foo"}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	metadataOffset := writer.MetadataIndexes[0].Offset
+	chunkIndex := writer.ChunkIndexes[0]
+
+	t.Run("metadata", func(t *testing.T) {
+		data := bytes.Clone(buf.Bytes())
+		binary.LittleEndian.PutUint64(data[metadataOffset+1:], math.MaxUint64)
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		_, err = reader.GetMetadata(metadataOffset)
+		require.ErrorIs(t, err, ErrLengthOutOfRange)
+	})
+	t.Run("chunk uncompressed size", func(t *testing.T) {
+		data := bytes.Clone(buf.Bytes())
+		// The size follows the record header and two timestamps.
+		binary.LittleEndian.PutUint64(data[chunkIndex.ChunkStartOffset+9+16:], math.MaxUint64)
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		it, err := reader.Messages()
+		require.NoError(t, err)
+		_, _, _, err = it.NextInto(nil)
+		require.ErrorIs(t, err, ErrLengthOutOfRange)
+	})
+	t.Run("chunk uncompressed size with CRC validation", func(t *testing.T) {
+		data := bytes.Clone(buf.Bytes())
+		// Doubling this size overflows to 0.
+		binary.LittleEndian.PutUint64(data[chunkIndex.ChunkStartOffset+9+16:], 1<<63)
+		lexer, err := NewLexer(bytes.NewReader(data), &LexerOptions{ValidateChunkCRCs: true})
+		require.NoError(t, err)
+		defer lexer.Close()
+		for err == nil {
+			_, _, err = lexer.Next(nil)
+		}
+		require.ErrorIs(t, err, ErrLengthOutOfRange)
+	})
+	// A length below 9 cannot hold the chunk's opcode and record length.
+	for _, length := range []uint64{8, uint64(buf.Len()), math.MaxUint64} {
+		t.Run(fmt.Sprintf("chunk index length %d", length), func(t *testing.T) {
+			data := bytes.Clone(buf.Bytes())
+			lengths := binary.LittleEndian.AppendUint64(nil, chunkIndex.ChunkStartOffset)
+			lengths = binary.LittleEndian.AppendUint64(lengths, chunkIndex.ChunkLength)
+			pos := bytes.LastIndex(data, lengths)
+			require.NotEqual(t, -1, pos)
+			binary.LittleEndian.PutUint64(data[pos+8:], length)
+			reader, err := NewReader(bytes.NewReader(data))
+			require.NoError(t, err)
+			it, err := reader.Messages()
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
+			require.ErrorContains(t, err, "outside the supported range")
+		})
+	}
+}
+
 func TestGetAttachmentReader(t *testing.T) {
 	buf := &bytes.Buffer{}
 	writer, err := NewWriter(buf, &WriterOptions{
@@ -825,6 +1067,52 @@ func TestGetAttachmentReader(t *testing.T) {
 	data, err := io.ReadAll(ar.Data())
 	require.NoError(t, err)
 	assert.Equal(t, []byte{'a', 'b', 'c'}, data)
+}
+
+func TestReadingAttachmentFromPipe(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteAttachment(&Attachment{
+		Name:     "foo",
+		DataSize: 3,
+		Data:     bytes.NewReader([]byte("abc")),
+	}))
+	truncated := bytes.Clone(buf.Bytes()[:buf.Len()-1])
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: []byte("hello")}))
+	require.NoError(t, writer.Close())
+
+	// readPipe returns the first message. A pipe has a Seek method, and it always fails.
+	readPipe := func(t *testing.T, data []byte) (*Message, error) {
+		pipeReader, pipeWriter, err := os.Pipe()
+		require.NoError(t, err)
+		defer pipeReader.Close()
+		_, err = pipeWriter.Write(data)
+		require.NoError(t, err)
+		require.NoError(t, pipeWriter.Close())
+		reader, err := NewReader(pipeReader)
+		require.NoError(t, err)
+		defer reader.Close()
+		it, err := reader.Messages(UsingIndex(false))
+		require.NoError(t, err)
+		_, _, msg, err := it.NextInto(nil)
+		return msg, err
+	}
+
+	t.Run("complete file", func(t *testing.T) {
+		msg, err := readPipe(t, buf.Bytes())
+		require.NoError(t, err)
+		assert.Equal(t, "hello", string(msg.Data))
+	})
+	t.Run("truncated in attachment", func(t *testing.T) {
+		_, err := readPipe(t, truncated)
+		var truncatedRecord *ErrTruncatedRecord
+		require.ErrorAs(t, err, &truncatedRecord)
+		assert.Equal(t, OpAttachment, truncatedRecord.opcode)
+		assert.Equal(t, truncatedRecord.expectedLen-1, uint64(truncatedRecord.actualLen))
+	})
 }
 
 func TestReadingMessageOrderWithOverlappingChunks(t *testing.T) {
@@ -1605,4 +1893,48 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 
 	_, err = reader.Info()
 	require.ErrorIs(t, err, ErrBadOffset)
+}
+
+func TestChunkUncompressedSizeMismatch(t *testing.T) {
+	const messageRecordLen = 9 + 22
+	for _, compression := range []CompressionFormat{CompressionZSTD, CompressionLZ4} {
+		for name, declaredSize := range map[string]func(actual uint64) uint64{
+			"too large": func(actual uint64) uint64 { return actual + messageRecordLen },
+			// Leaves out exactly one message, so the records still parse.
+			"too small": func(actual uint64) uint64 { return actual - messageRecordLen },
+			"zero":      func(uint64) uint64 { return 0 },
+		} {
+			t.Run(fmt.Sprintf("%s %s", compression, name), func(t *testing.T) {
+				buf := &bytes.Buffer{}
+				writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: compression})
+				require.NoError(t, err)
+				require.NoError(t, writer.WriteHeader(&Header{}))
+				require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+				require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+				require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+				require.NoError(t, writer.Close())
+				index := writer.ChunkIndexes[0]
+				sizeField := buf.Bytes()[index.ChunkStartOffset+9+8+8:]
+				binary.LittleEndian.PutUint64(sizeField, declaredSize(index.UncompressedSize))
+
+				reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+				require.NoError(t, err)
+				defer reader.Close()
+				it, err := reader.Messages()
+				require.NoError(t, err)
+				_, _, _, err = it.NextInto(nil)
+				require.ErrorContains(t, err, "chunk has")
+				require.NotErrorIs(t, err, io.EOF)
+
+				lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+				require.NoError(t, err)
+				defer lexer.Close()
+				_, _, err = lexer.Next(nil) // header
+				require.NoError(t, err)
+				_, _, err = lexer.Next(nil)
+				require.ErrorContains(t, err, "chunk has")
+				require.NotErrorIs(t, err, io.EOF)
+			})
+		}
+	}
 }

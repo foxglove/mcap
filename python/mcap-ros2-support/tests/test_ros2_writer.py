@@ -517,3 +517,55 @@ def test_write_omitted_field_named_like_a_dict_method():
     assert decoded.items == ""
     assert decoded.keys == 1.5
     assert list(decoded.values) == []
+
+
+@pytest.mark.parametrize("value", [b"\x00", b"\x02", b"1", b"\xff", bytearray(b"\x02")])
+def test_write_byte_as_bytes(value):
+    # Messages from rclpy hold a byte as bytes of length 1
+    decoded = _write_one("byte level", {"level": value})
+    assert decoded.level == value[0]
+
+
+@pytest.mark.parametrize("msgdef", ["byte[] values", "byte[3] values"])
+def test_write_byte_array_as_list_of_bytes(msgdef):
+    decoded = _write_one(msgdef, {"values": [b"\x00", b"1", b"\xff"]})
+    assert decoded.values == b"\x001\xff"
+
+
+def test_write_byte_as_bytes_of_wrong_length():
+    with pytest.raises(TypeError, match="length 2"):
+        _write_one("byte level", {"level": b"12"})
+
+
+def test_changed_schema_on_one_topic():
+    output = BytesIO()
+    with Ros2Writer(output) as writer:
+        old = writer.register_msgdef("test_msgs/Range", "int32 data")
+        new = writer.register_msgdef("test_msgs/Range", "float32 data")
+        other = writer.register_msgdef("test_msgs/Label", "string data")
+        writer.write_message("/range", old, {"data": 7}, 1)
+        writer.write_message("/range", new, {"data": 1.5}, 2)
+        writer.write_message("/range", other, {"data": "near"}, 3)
+        writer.write_message("/range", old, {"data": 9}, 4)
+        writer.write_message("/backup", old, {"data": 9}, 5)
+
+    output.seek(0)
+    messages = list(read_ros2_messages(output))
+    assert [m.decoded_message.data for m in messages] == [7, 1.5, "near", 9, 9]
+    assert [m.schema for m in messages] == [old, new, other, old, old]
+    first, second, third, last, backup = (m.channel.id for m in messages)
+    assert first == last
+    assert len({first, second, third, backup}) == 4
+
+
+def test_register_same_msgdef_again():
+    output = BytesIO()
+    with Ros2Writer(output) as writer:
+        for i in range(3):
+            schema = writer.register_msgdef("test_msgs/Range", "int32 data")
+            writer.write_message("/range", schema, {"data": i}, i)
+
+    output.seek(0)
+    messages = list(read_ros2_messages(output))
+    assert [m.decoded_message.data for m in messages] == [0, 1, 2]
+    assert len({(m.schema.id, m.channel.id) for m in messages}) == 1

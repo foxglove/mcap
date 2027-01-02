@@ -176,15 +176,7 @@ def generate_dynamic(core_type, msg_cat):
     sys.path.append(os.path.dirname(tmp_file.name))
 
     # - strip the prefix to turn it into the python module name
-    try:
-        mod = __import__(os.path.basename(tmp_file.name)[:-3])
-    except Exception:
-        # TODOXXX:REMOVE
-        with open(tmp_file.name) as f:
-            text = f.read()
-            with open('/tmp/foo', 'w') as f2:
-                f2.write(text)
-        raise
+    mod = __import__(os.path.basename(tmp_file.name)[:-3])
 
     # finally, retrieve the message classes from the dynamic module
     messages = {}

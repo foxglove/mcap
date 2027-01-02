@@ -9,13 +9,14 @@ from tempfile import TemporaryFile
 from typing import List, cast
 
 import lz4.frame
+import numpy as np
 import pytest
 
 from mcap.opcode import Opcode
 from mcap.reader import NonSeekingReader, make_reader
-from mcap.records import Chunk, ChunkIndex, DataEnd, Header, Statistics
+from mcap.records import Chunk, ChunkIndex, DataEnd, Footer, Header, Statistics
 from mcap.stream_reader import StreamReader
-from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, Writer
+from mcap.writer import LIBRARY_IDENTIFIER, CompressionType, IndexType, Writer
 
 
 @contextlib.contextmanager
@@ -220,6 +221,26 @@ def test_out_of_order_messages():
     assert chunk_index.message_end_time == 100
 
 
+def test_write_numpy_buffer():
+    # One element, because numpy adds it to every byte of the record written so far.
+    payload = np.array([7], dtype=np.uint8)
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    schema_id = writer.register_schema("s", "raw", cast(bytes, payload))
+    channel_id = writer.register_channel("/t", "raw", schema_id)
+    writer.add_message(channel_id, 1, cast(bytes, payload), 1)
+    writer.add_attachment(1, 1, "a", "raw", cast(bytes, payload))
+    writer.finish()
+
+    output.seek(0)
+    reader = make_reader(output)
+    [(schema, _, message)] = reader.iter_messages()
+    [attachment] = reader.iter_attachments()
+    assert schema is not None
+    assert [schema.data, message.data, attachment.data] == [b"\x07"] * 3
+
+
 @pytest.mark.parametrize("use_chunking", [True, False])
 def test_write_multi_byte_element_buffer(use_chunking: bool):
     # The writer measures any buffer in bytes, so a buffer whose elements are wider
@@ -234,6 +255,40 @@ def test_write_multi_byte_element_buffer(use_chunking: bool):
     output.seek(0)
     [(_, _, message)] = make_reader(output).iter_messages()
     assert message.data == payload.tobytes()  # cspell:disable-line
+
+
+def test_multi_byte_attachment_length():
+    payload = array.array("I", [1, 2, 3])
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    writer.add_attachment(
+        1, 2, "calibration", "application/octet-stream", cast(bytes, payload)
+    )
+    writer.finish()
+
+    output.seek(0)
+    reader = make_reader(output)
+    summary = reader.get_summary()
+    assert summary is not None
+    [index] = summary.attachment_indexes
+    assert index.data_size == memoryview(payload).nbytes  # cspell:disable-line
+    [attachment] = reader.iter_attachments()
+    assert attachment.data == payload.tobytes()  # cspell:disable-line
+
+
+def test_multi_byte_schema_length():
+    payload = array.array("H", [1, 2, 3])
+    output = BytesIO()
+    writer = Writer(output)
+    writer.start()
+    schema_id = writer.register_schema("sample", "custom", cast(bytes, payload))
+    writer.finish()
+
+    output.seek(0)
+    summary = make_reader(output).get_summary()
+    assert summary is not None
+    assert summary.schemas[schema_id].data == payload.tobytes()  # cspell:disable-line
 
 
 def _data_section_crc(data: bytes):
@@ -327,3 +382,23 @@ def test_chunked_schema_and_channel_after_a_full_chunk_are_in_data_section():
     assert stored == actual
     reader = make_reader(BytesIO(data))
     assert [c.topic for _, c, _ in reader.iter_messages()] == ["/a"]
+
+
+@pytest.mark.parametrize("index_types", [IndexType.NONE, IndexType.ALL])
+def test_footer_offsets_are_zero_without_summary_records(index_types: IndexType):
+    output = BytesIO()
+    writer = Writer(
+        output,
+        index_types=index_types,
+        repeat_channels=False,
+        repeat_schemas=False,
+        use_chunking=False,
+        use_statistics=False,
+    )
+    writer.start()
+    channel_id = writer.register_channel("/t", "raw", 0)
+    writer.add_message(channel_id, 1, b"", 1)
+    writer.finish()
+    *_, footer = StreamReader(BytesIO(output.getvalue())).records
+    assert isinstance(footer, Footer)
+    assert (footer.summary_start, footer.summary_offset_start) == (0, 0)

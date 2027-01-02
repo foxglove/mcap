@@ -23,6 +23,8 @@ public enum MCAPReadError: Error, Equatable {
   case invalidMessageIndexEntry(offset: UInt64, chunkStartOffset: UInt64, chunkLength: UInt64)
   case incorrectOpcode(expected: Opcode, actual: Opcode.RawValue)
   case missingSummary
+  case unexpectedEndOfInput(bytesRemaining: Int)
+  case extraneousDataAfterMagic(length: Int)
 }
 
 public enum Opcode: UInt8 {

@@ -233,6 +233,12 @@ int main(int argc, char** argv) {
     }
   }
 
+  // next() also returns false for a record that cannot be read
+  if (!reader.status().ok()) {
+    std::cerr << "failed to read: " << reader.status().message << std::endl;
+    return 1;
+  }
+
   json output = {{"records", recordsJson}};
   std::cout << output.dump() << "\n";
   return 0;

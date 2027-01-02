@@ -42,6 +42,24 @@ describe("McapWriter", () => {
     expect(LIBRARY_IDENTIFIER).toMatch(/^mcap-typescript\/.+/);
   });
 
+  it("reads back metadata keys that differ only by a leading U+FEFF", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer });
+    const metadata = new Map([
+      ["key", "value"],
+      ["\uFEFFkey", "\uFEFFvalue"],
+    ]);
+
+    await writer.start();
+    await writer.addMetadata({ name: "name", metadata });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    expect(await collect(reader.readMetadata())).toEqual([
+      { type: "Metadata", name: "name", metadata },
+    ]);
+  });
+
   it("supports messages with logTime 0", async () => {
     const tempBuffer = new TempBuffer();
     const writer = new McapWriter({ writable: tempBuffer });
