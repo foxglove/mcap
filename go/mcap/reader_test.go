@@ -2076,6 +2076,16 @@ func TestImpossibleChunkUncompressedSize(t *testing.T) {
 	zstdEncoder, err := zstd.NewWriter(nil)
 	require.NoError(t, err)
 	defer zstdEncoder.Close()
+	// Like the writer, a streaming encoder leaves the content size out of a large frame's header.
+	streamed := &bytes.Buffer{}
+	streamEncoder, err := zstd.NewWriter(streamed)
+	require.NoError(t, err)
+	_, err = streamEncoder.Write(make([]byte, 64<<20))
+	require.NoError(t, err)
+	require.NoError(t, streamEncoder.Close())
+	var header zstd.Header
+	require.NoError(t, header.Decode(streamed.Bytes()))
+	require.False(t, header.HasFCS)
 	for _, tc := range []struct {
 		name         string
 		compression  CompressionFormat
@@ -2090,6 +2100,8 @@ func TestImpossibleChunkUncompressedSize(t *testing.T) {
 		{"lz4 max", CompressionLZ4, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
 		// The size is possible, but the data decompresses to far more.
 		{"zstd 64 MiB of data", CompressionZSTD, zstdEncoder.EncodeAll(make([]byte, 64<<20), nil), 100,
+			"chunk has more than the expected 100 bytes"},
+		{"zstd 64 MiB of streamed data", CompressionZSTD, streamed.Bytes(), 100,
 			"chunk has more than the expected 100 bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
