@@ -118,6 +118,29 @@ func TestSkipsMessagesOnNonMessageTopics(t *testing.T) {
 	assert.Equal(t, "/chatter", info.Channels[1].Topic)
 }
 
+func TestDB3ToMCAPReportsErrorsWhileClosing(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	defer db.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE topics(id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+			serialization_format TEXT NOT NULL)`,
+		`CREATE TABLE messages(id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL,
+			timestamp INTEGER NOT NULL, data BLOB NOT NULL)`,
+		`INSERT INTO topics VALUES(1, '/chatter', 'std_msgs/msg/String', 'cdr')`,
+		`INSERT INTO messages VALUES(1, 1, 1, zeroblob(1024))`,
+	} {
+		_, err := db.Exec(stmt)
+		require.NoError(t, err)
+	}
+
+	// The only chunk is smaller than the chunk size, so it is first written on close.
+	err = DB3ToMCAP(
+		&fullWriter{remaining: 512}, db, &mcap.WriterOptions{Chunked: true}, []string{"./testdata/galactic"},
+	)
+	require.ErrorIs(t, err, errOutputFull)
+}
+
 func TestReportsErrorsWhileReadingMessages(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "corrupt.db3")
 	db, err := sql.Open("sqlite3", dbPath)
