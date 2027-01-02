@@ -2275,7 +2275,7 @@ IndexedMessageReader::IndexedMessageReader(
         chunkIndex.chunkStartOffset + chunkIndex.chunkLength + chunkIndex.messageIndexLength;
       job.messageStartTime = chunkIndex.messageStartTime;
       job.messageEndTime = chunkIndex.messageEndTime;
-      queue_.push(std::move(job));
+      queue_.push(job);
     }
   }
 }

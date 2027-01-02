@@ -6,13 +6,14 @@
 #include <cassert>
 #include <cstdio>
 #include <fstream>
-#include <iostream>  // Not used here, but programs rely on this header to include it.
+#include <iostream>  // Not used here, but programs may rely on this header to include it.
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>  // Not used here either.
 #include <vector>
 
 namespace mcap {
