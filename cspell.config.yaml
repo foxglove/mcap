@@ -107,6 +107,8 @@ words:
   - parseable
   - pointcloud
   - pointclouds
+  - prefetcher
+  - prefetchers
   - proto
   - protobuf
   - protoc
@@ -136,6 +138,7 @@ words:
   - ulog
   - unchunked
   - unindexed
+  - unstarted
   - uv
   - vcpkg
   - velodyne

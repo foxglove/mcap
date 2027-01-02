@@ -79,6 +79,9 @@ struct MCAP_PUBLIC IReadable {
    * thread is in `read()`. If they can, the threads that decompress chunks also read them, which is
    * faster for files that are in memory or on a fast drive. See
    * `ReadMessageOptions::decompressionThreads`.
+   *
+   * The default `readInto()` calls `read()`, which usually uses one buffer for all threads. Override
+   * `readInto()` before returning true here, unless each thread has its own buffer in `read()`.
    */
   virtual bool supportsConcurrentRead() const {
     return false;
@@ -397,8 +400,9 @@ public:
    * Up to this many chunks are held in memory, both as they are in the file and decompressed, in
    * addition to those being read. If chunks are small, it is as many as hold 64 KiB per thread.
    *
-   * The threads stop when the iterator is destroyed and when the McapReader is closed. Until then,
-   * the data source passed to `McapReader::open()` has to stay valid, also between messages.
+   * The threads stop when the iterator is destroyed and when the McapReader is closed or opens
+   * another file. Until then, the data source passed to `McapReader::open()` has to stay valid, also
+   * between messages.
    *
    * This helps most with zstd and with chunks of 100 KB or more. With smaller chunks, it can be
    * slower than 0.
