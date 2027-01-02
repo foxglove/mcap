@@ -4,6 +4,7 @@
 #define CATCH_CONFIG_RUNNER
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -257,6 +258,26 @@ TEST_CASE("internal::ByteBuffer", "[writer]") {
                       std::length_error);
     REQUIRE(buffer.size() == 300);
   }
+
+  SECTION("extend returns the new bytes at the end") {
+    const auto before = contents(buffer);
+    std::byte* dst = buffer.extend(1000);
+    REQUIRE(buffer.size() == 1300);
+    REQUIRE(dst == buffer.data() + 300);
+    for (size_t i = 0; i < 1000; i++) {
+      dst[i] = std::byte(i);
+    }
+    REQUIRE(std::equal(before.begin(), before.end(), buffer.data()));
+    REQUIRE(buffer.data()[1299] == std::byte(999 % 256));
+
+    REQUIRE(buffer.extend(0) == buffer.data() + 1300);
+    REQUIRE(buffer.size() == 1300);
+  }
+
+  SECTION("extend beyond max_size() throws") {
+    REQUIRE_THROWS_AS(buffer.extend(std::numeric_limits<size_t>::max()), std::length_error);
+    REQUIRE(buffer.size() == 300);
+  }
 }
 
 #if defined(__linux__)
@@ -349,6 +370,31 @@ TEST_CASE("McapWriter can be opened again after open() fails", "[writer]") {
   writer.close();
   mcap::McapReader reader;
   requireOk(reader.open(buffer));
+}
+
+TEST_CASE("File names do not need to be null terminated", "[reader][writer]") {
+  const auto path = (std::filesystem::temp_directory_path() / "mcap_file_name_test.mcap").string();
+  const auto longer = path + "x";
+  const auto name = std::string_view(longer).substr(0, path.size());
+
+  mcap::McapWriter writer;
+  requireOk(writer.open(name, mcap::McapWriterOptions("")));
+  writer.close();
+  CHECK(std::filesystem::exists(path));
+  CHECK_FALSE(std::filesystem::exists(longer));
+
+  mcap::McapReader reader;
+  CHECK(reader.open(name).ok());
+  reader.close();
+  std::filesystem::remove(path);
+  std::filesystem::remove(longer);
+}
+
+TEST_CASE("McapReader::byteRange() is empty when the reader is not open", "[reader]") {
+  const mcap::McapReader reader;
+  const auto [start, end] = reader.byteRange(0);
+  REQUIRE(start == 0);
+  REQUIRE(end == 0);
 }
 
 TEST_CASE("internal::Parse*()", "[reader]") {
@@ -1583,8 +1629,9 @@ TEST_CASE("McapWriter::write(MessageHeader, ByteSpan*, size_t)", "[reader][write
 
     std::vector<std::byte> part1 = {std::byte(1), std::byte(2)};
     std::vector<std::byte> part2 = {std::byte(3), std::byte(4), std::byte(5)};
-    const std::array<mcap::ByteSpan, 2> spans = {
+    const std::array<mcap::ByteSpan, 3> spans = {
       mcap::ByteSpan{part1.data(), part1.size()},
+      mcap::ByteSpan{nullptr, 0},
       mcap::ByteSpan{part2.data(), part2.size()},
     };
 
@@ -2113,6 +2160,55 @@ TEST_CASE("time range bounds with duplicate log times", "[reader]") {
   }
 }
 
+#if !defined(MCAP_COMPRESSION_NO_LZ4) && !defined(MCAP_COMPRESSION_NO_ZSTD)
+TEST_CASE("LZ4Writer and ZStdWriter", "[writer]") {
+  const std::vector<std::byte> data(5000, std::byte(7));
+  mcap::LZ4Writer lz4(mcap::CompressionLevel::Default, 0);
+  mcap::ZStdWriter zstd(mcap::CompressionLevel::Default, 0);
+  // The second pass checks that clear() leaves the writers ready for another chunk.
+  for (int i = 0; i < 2; i++) {
+    for (mcap::IChunkWriter* writer : std::initializer_list<mcap::IChunkWriter*>{&lz4, &zstd}) {
+      REQUIRE(writer->empty());
+      writer->write(data.data(), 1000);
+      writer->write(data.data() + 1000, data.size() - 1000);
+      writer->end();
+      REQUIRE(writer->size() == data.size());
+      REQUIRE(writer->compressedSize() < data.size());
+    }
+    mcap::ByteArray output;
+    requireOk(mcap::LZ4Reader().decompressAll(lz4.compressedData(), lz4.compressedSize(),
+                                              data.size(), &output));
+    REQUIRE(output == data);
+    requireOk(mcap::ZStdReader::DecompressAll(zstd.compressedData(), zstd.compressedSize(),
+                                              data.size(), &output));
+    REQUIRE(output == data);
+    lz4.clear();
+    zstd.clear();
+  }
+}
+#endif
+
+#ifdef MCAP_COMPRESSION_NO_ZSTD
+TEST_CASE("Chunks are labeled uncompressed without zstd support", "[writer]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::Zstd;
+  opts.forceCompression = true;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "messageEncoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 2, 1, {std::byte(1)});
+  writer.close();
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  REQUIRE(reader.chunkIndexes().size() == 1);
+  REQUIRE(reader.chunkIndexes()[0].compression.empty());
+}
+#endif
+
 #ifndef MCAP_COMPRESSION_NO_LZ4
 TEST_CASE("LZ4 compression", "[reader][writer]") {
   SECTION("Roundtrip") {
@@ -2405,7 +2501,15 @@ TEST_CASE("Read Order", "[reader][writer]") {
 
     mcap::ReadMessageOptions options;
     options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
-    REQUIRE(readSequences(options) == std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 4, 8, 9, 10, 7, 11});
+    mcap::McapReader coldReader;
+    requireOk(coldReader.open(buffer));
+    REQUIRE(coldReader.chunkIndexes().empty());
+    std::vector<uint32_t> coldSequences;
+    for (const auto& msgView : coldReader.readMessages(onProblem, options)) {
+      coldSequences.push_back(msgView.message.sequence);
+    }
+    REQUIRE(coldSequences == std::vector<uint32_t>{1, 2, 3, 0, 5, 6, 4, 8, 9, 10, 7, 11});
+    REQUIRE(readSequences(options) == coldSequences);
 
     options.readOrder = mcap::ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
     REQUIRE(readSequences(options) == std::vector<uint32_t>{11, 7, 10, 9, 8, 4, 6, 5, 0, 3, 2, 1});

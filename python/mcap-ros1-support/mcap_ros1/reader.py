@@ -59,25 +59,22 @@ def read_ros1_messages(
         the :py:class:`mcap_ros1.decoder.Decoder` class.
     """
 
-    if start_time is not None and isinstance(start_time, datetime):
-        start_time = int(start_time.timestamp() * 1e9)
-    if end_time is not None and isinstance(end_time, datetime):
-        end_time = int(end_time.timestamp() * 1e9)
+    # datetime has microsecond resolution, so rounding undoes the float error.
+    if isinstance(start_time, datetime):
+        start_time = round(start_time.timestamp() * 1e6) * 1000
+    if isinstance(end_time, datetime):
+        end_time = round(end_time.timestamp() * 1e6) * 1000
 
     fd = None
-    if (
-        isinstance(source, PathLike)
-        or isinstance(source, str)
-        or isinstance(source, bytes)
-    ):
-        fd = open(source, "rb")
-        reader = make_reader(fd, decoder_factories=[DecoderFactory()])
-    elif isinstance(source, McapReader):
-        reader = source
-    else:
-        reader = make_reader(source, decoder_factories=[DecoderFactory()])
-
     try:
+        if isinstance(source, (PathLike, str, bytes)):
+            fd = open(source, "rb")
+            reader = make_reader(fd, decoder_factories=[DecoderFactory()])
+        elif isinstance(source, McapReader):
+            reader = source
+        else:
+            reader = make_reader(source, decoder_factories=[DecoderFactory()])
+
         for schema, channel, message, ros_msg in reader.iter_decoded_messages(
             topics,
             log_time_order=log_time_order,

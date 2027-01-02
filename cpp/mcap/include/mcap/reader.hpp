@@ -549,7 +549,7 @@ public:
    *
    * @param startingAt Start time in nanoseconds (inclusive).
    * @param endingBefore Optional end time in nanoseconds (exclusive).
-   * @return Start and end byte offsets.
+   * @return Start and end byte offsets, or `{0, 0}` if the reader is not open.
    */
   std::pair<ByteOffset, ByteOffset> byteRange(Timestamp startingAt,
                                               Timestamp endingBefore = MaxTime) const;

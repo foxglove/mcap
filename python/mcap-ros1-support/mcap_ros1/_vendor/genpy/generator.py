@@ -50,6 +50,7 @@ from __future__ import print_function
 import errno
 import keyword
 import os
+import re
 import struct
 import sys
 import traceback
@@ -128,8 +129,8 @@ class Special:
 
 _SPECIAL_TYPES = {
     genmsg.HEADER:   Special('std_msgs.msg._Header.Header()',     None, 'import std_msgs.msg'),
-    genmsg.TIME:     Special('genpy.Time()',     '%s.canon()', 'from mcap_ros1._vendor import genpy'),
-    genmsg.DURATION: Special('genpy.Duration()', '%s.canon()', 'from mcap_ros1._vendor import genpy'),
+    genmsg.TIME:     Special('genpy.Time()',     '%s.canon()', 'from mcap_ros1._genpy import genpy'),
+    genmsg.DURATION: Special('genpy.Duration()', '%s.canon()', 'from mcap_ros1._genpy import genpy'),
     }
 
 
@@ -349,17 +350,25 @@ def compute_import(msg_context, package, type_):
 
 def compute_full_text_escaped(msg_context, spec):
     """
-    Escape the result of genmsg.compute_full_text.
-
-    The resulting text is escaped to be safe for Python's triple-quote string
-    quoting.
+    Return the result of genmsg.compute_full_text as a Python string literal.
 
     :param get_deps_dict: dictionary returned by load_dependencies call, ``dict``
-    :returns: concatenated text for msg/srv file and embedded msg/srv types. Text will be escaped for triple-quote, ``str``
+    :returns: literal for the concatenated text for msg/srv file and embedded msg/srv types, ``str``
     """
-    msg_definition = genmsg.compute_full_text(msg_context, spec)
-    msg_definition = msg_definition.replace('"""', r'\"\"\"')
-    return msg_definition
+    return string_literal(genmsg.compute_full_text(msg_context, spec))
+
+
+def string_literal(text):
+    """
+    Encode untrusted text as a Python string literal.
+
+    Every character other than ASCII letters, digits and underscores is escaped. The text then
+    cannot end the literal, and dynamic._gen_dyn_modify_references() cannot match inside it.
+
+    :param text: text to encode, ``str``
+    :returns: single-line, ASCII-only string literal that evaluates to text, ``str``
+    """
+    return "'%s'" % re.sub(r'[^A-Za-z0-9_]', lambda m: '\\U%08x' % ord(m.group()), text)
 
 
 ################################################################################
@@ -823,7 +832,7 @@ def msg_generator(msg_context, spec, search_path):
     yield 'import codecs'
     yield 'import sys'
     yield 'python3 = True if sys.hexversion > 0x03000000 else False'
-    yield 'from mcap_ros1._vendor import genpy\nimport struct\n'
+    yield 'from mcap_ros1._genpy import genpy\nimport struct\n'
     import_strs = []
     for t in spec.types:
         import_strs.extend(compute_import(msg_context, spec.package, t))
@@ -843,28 +852,13 @@ def msg_generator(msg_context, spec, search_path):
     yield '  _type = "%s"' % (fulltype)
     yield '  _has_header = %s  # flag to mark the presence of a Header object' % spec.has_header()
 
-    full_text = compute_full_text_escaped(msg_context, spec)
-    # escape trailing double-quote, unless already escaped, before wrapping in """
-    if full_text.endswith('"') and not full_text.endswith(r'\"'):
-        full_text = full_text[:-1] + r'\"'
-    yield '  _full_text = """%s"""' % full_text
+    yield '  _full_text = %s' % compute_full_text_escaped(msg_context, spec)
 
     if spec.constants:
         yield '  # Pseudo-constants'
         for c in spec.constants:
             if c.type == 'string':
-                val = c.val
-                if '"' in val and "'" in val:
-                    # crude escaping of \ and "
-                    escaped = c.val.replace('\\', '\\\\')
-                    escaped = escaped.replace('\"', '\\"')
-                    yield '  %s = "%s"' % (c.name, escaped)
-                elif '"' in val:  # use raw encoding for prettiness
-                    yield "  %s = r'%s'" % (c.name, val)
-                elif "'" in val:  # use raw encoding for prettiness
-                    yield '  %s = r"%s"' % (c.name, val)
-                else:
-                    yield "  %s = '%s'" % (c.name, val)
+                yield '  %s = %s' % (c.name, string_literal(c.val))
             else:
                 yield '  %s = %s' % (c.name, c.val)
         yield ''
