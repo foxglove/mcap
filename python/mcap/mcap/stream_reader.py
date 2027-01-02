@@ -196,7 +196,8 @@ class StreamReader:
     :param emit_chunks: if ``True``, will return Chunk records directly and do not parse out the
         records inside.
     :param validate_crcs: if ``True``, will validate chunk, attachment, data section and summary
-        section CRC values. With ``skip_magic``, the data section CRC is not validated.
+        section CRC values. With ``skip_magic``, the data section CRC is not validated, and the
+        summary section CRC is validated only if the DataEnd record before it was read.
     :param record_size_limit: An upper bound to the size of MCAP records that this reader will
         attempt to load in bytes, defaulting to 4 GiB. If this reader encounters a record with a
         greater length, it will throw an :py:class:`~mcap.exceptions.RecordLengthLimitExceeded`
