@@ -128,7 +128,7 @@ jobs:
       run:
         working-directory: python
     permissions:
-      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,65 +138,44 @@ jobs:
       - run: make test
       - run: make examples
       - run: make build
-      - name: Publish mcap to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+      - run: uvx twine@6.2.0 check */dist/*
+      - name: Check version matches tag
+        id: release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/')
+        run: |
+          tag="${GITHUB_REF#refs/tags/releases/python/}"
+          package="${tag%/v*}"
+          version="${tag##*/v}"
+          sdist="$package/dist/${package//-/_}-$version.tar.gz"
+          if [ ! -f "$sdist" ]; then
+            echo "::error::release tag ($GITHUB_REF_NAME) does not match a built package: $sdist not found"
+            exit 1
+          fi
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+      - name: Upload release package
+        if: steps.release.outputs.package
+        uses: actions/upload-artifact@v7
         with:
-          packages-dir: python/mcap/dist
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
+          name: python-release
+          path: python/${{ steps.release.outputs.package }}/dist/
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Publish mcap-protobuf-support to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+  # Only this job can publish to PyPI. Keep it separate so that build and test code never runs with
+  # access to a publishing token.
+  python-publish:
+    needs: python
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/')
+    runs-on: ubuntu-26.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
         with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          packages-dir: python/mcap-protobuf-support/dist
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
-
-      - name: Publish mcap-ros1-support to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          packages-dir: python/mcap-ros1-support/dist
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
-
-      - name: Publish mcap-ros2-support to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        if: ${{ !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-          packages-dir: python/mcap-ros2-support/dist
-          attestations: false # https://github.com/pypa/gh-action-pypi-publish/issues/283#issuecomment-2499296440
-
-      - name: Publish mcap to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap/dist
-
-      - name: Publish mcap-protobuf-support to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap-protobuf-support/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap-protobuf-support/dist
-
-      - name: Publish mcap-ros1-support to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap-ros1-support/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap-ros1-support/dist
-
-      - name: Publish mcap-ros2-support to PyPI
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/mcap-ros2-support/v')
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: python/mcap-ros2-support/dist
+          name: python-release
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
 
   rust:
     runs-on: ubuntu-26.04
