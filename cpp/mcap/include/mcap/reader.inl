@@ -1941,8 +1941,6 @@ void LinearMessageView::Iterator::Impl::increment() {
         auto status = indexedMessageReader_->status();
         if (!status.ok()) {
           view_.reportProblem(status);
-        } else {
-          view_.reportScanProblem();
         }
         indexedMessageReader_ = std::nullopt;
         return;
@@ -2251,6 +2249,10 @@ bool IndexedMessageReader::next() {
       onMessage_(message, readMessageJob.offset);
       return true;
     }
+  }
+  if (status_.ok()) {
+    // If the scan for the summary stopped early, messages after that point may be missing.
+    status_ = mcapReader_.scanStatus_;
   }
   return false;
 }

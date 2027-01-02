@@ -508,6 +508,14 @@ TEST_CASE("A truncated file is reported after its messages", "[reader]") {
   REQUIRE(problems == 1);
   REQUIRE(!view.status().ok());
 
+  // An IndexedMessageReader reports the problem through its status.
+  mcap::IndexedMessageReader indexedReader(reader, options,
+                                           [](const mcap::Message&, mcap::RecordOffset) {});
+  while (indexedReader.next()) {
+    requireOk(indexedReader.status());
+  }
+  REQUIRE(!indexedReader.status().ok());
+
   // A complete file opened by the same reader is not affected.
   requireOk(reader.open(complete));
   for (const auto& message : reader.readMessages(onProblem, options)) {
