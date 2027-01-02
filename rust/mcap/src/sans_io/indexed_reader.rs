@@ -149,7 +149,7 @@ fn chunk_request(
 }
 
 /// Splits a chunk record into the CRC from its header and its compressed data. Returns
-/// [`McapError::BadIndex`] if the record does not match `index`.
+/// [`McapError::BadIndex`] if the record's opcode, sizes or compression do not match `index`.
 fn split_chunk_record<'a>(index: &ChunkIndex, record: &'a [u8]) -> McapResult<(u32, &'a [u8])> {
     let compression = index.compression.as_bytes();
     let mut cursor = std::io::Cursor::new(record);
@@ -387,8 +387,6 @@ impl IndexedReader {
     /// is the chunk record from its opcode to the end of its compressed data.
     /// Chunk contents can be inserted into this reader in a different order than they are requested
     /// from `next_event`. Inserting the same chunk contents twice will result in an error.
-    ///
-    /// If this returns an error, the chunk was not inserted and `next_event` requests it again.
     pub fn insert_chunk_record_data(&mut self, offset: u64, chunk_data: &[u8]) -> McapResult<()> {
         let chunk_indexes = &self.chunk_indexes[self.cur_chunk_index..];
         // linear search through our chunk indexes to figure out which one it is. In the common case,
