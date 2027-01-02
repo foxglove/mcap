@@ -709,6 +709,9 @@ def _coerce_value(
             if value is not None
             else default_value if default_value is not None else 0.0
         )
+    elif type_name == "byte" and isinstance(value, (bytes, bytearray)):
+        # rclpy represents a byte as a bytes object of length 1
+        return ord(value)
     elif type_name in INT_TYPES:
         return (
             int(value)
