@@ -13,13 +13,17 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
-type errInvalidChunkCrc struct {
+type errInvalidChunkCRC struct {
 	expected uint32
 	actual   uint32
 }
 
-func (e *errInvalidChunkCrc) Error() string {
+func (e *errInvalidChunkCRC) Error() string {
 	return fmt.Sprintf("invalid chunk CRC: %x != %x", e.actual, e.expected)
+}
+
+func (e *errInvalidChunkCRC) Is(target error) bool {
+	return target == ErrInvalidChunkCRC
 }
 
 type magicLocation int
@@ -197,7 +201,7 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 				err := loadChunk(l, recordLen)
 				if err != nil {
 					if l.emitInvalidChunks {
-						var invalidCrc *errInvalidChunkCrc
+						var invalidCrc *errInvalidChunkCRC
 						if errors.As(err, &invalidCrc) {
 							return TokenInvalidChunk, nil, err
 						}
@@ -636,7 +640,7 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 
 		crc := crc32.ChecksumIEEE(l.uncompressedChunk[:uncompressedSize])
 		if uncompressedCRC > 0 && crc != uncompressedCRC {
-			return &errInvalidChunkCrc{expected: uncompressedCRC, actual: crc}
+			return &errInvalidChunkCRC{expected: uncompressedCRC, actual: crc}
 		}
 		l.setNoneDecoder(l.uncompressedChunk[:uncompressedSize])
 	}

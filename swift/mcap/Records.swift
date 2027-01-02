@@ -23,6 +23,8 @@ public enum MCAPReadError: Error, Equatable {
   case invalidMessageIndexEntry(offset: UInt64, chunkStartOffset: UInt64, chunkLength: UInt64)
   case incorrectOpcode(expected: Opcode, actual: Opcode.RawValue)
   case missingSummary
+  /// The summary has no Channel record for this channel, so its messages cannot be filtered by topic.
+  case missingChannelInSummary(ChannelID)
   case unexpectedEndOfInput(bytesRemaining: Int)
   case extraneousDataAfterMagic(length: Int)
 }

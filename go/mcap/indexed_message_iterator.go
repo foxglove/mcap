@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -51,8 +52,15 @@ type indexedMessageIterator struct {
 
 	validateChunkCRCs bool
 
-	channels          slicemap[Channel]
-	schemas           slicemap[Schema]
+	// channels holds the channels on selected topics, and otherChannels the rest. A channel in neither
+	// has not been found yet: it is missing from the summary section.
+	channels      slicemap[Channel]
+	otherChannels slicemap[Channel]
+	schemas       slicemap[Schema]
+	// definitionOffset is where scanForDefinitions continues from.
+	definitionOffset uint64
+	definitionLexer  *Lexer
+
 	statistics        *Statistics
 	chunkIndexes      []*ChunkIndex
 	attachmentIndexes []*AttachmentIndex
@@ -68,6 +76,7 @@ type indexedMessageIterator struct {
 	zstdDecoder           *zstd.Decoder
 	lz4Reader             *lz4.Reader
 	hasReadSummarySection bool
+	hasSelectedChunks     bool
 
 	recordBuf        []byte
 	metadataCallback func(*Metadata) error
@@ -145,9 +154,7 @@ func (it *indexedMessageIterator) parseSummarySection() error {
 			if err != nil {
 				return fmt.Errorf("failed to parse channel info: %w", err)
 			}
-			if len(it.topics) == 0 || it.topics[channelInfo.Topic] {
-				it.channels.Set(channelInfo.ID, channelInfo)
-			}
+			it.setChannel(channelInfo)
 		case TokenAttachmentIndex:
 			idx, err := ParseAttachmentIndex(record)
 			if err != nil {
@@ -165,24 +172,7 @@ func (it *indexedMessageIterator) parseSummarySection() error {
 			if err != nil {
 				return fmt.Errorf("failed to parse chunk index: %w", err)
 			}
-			// if the chunk overlaps with the requested time range, load it
-			if it.bounds.overlapsLogTimes(idx.MessageStartTime, idx.MessageEndTime) {
-				// Can't infer absence of a topic if there are no message indexes.
-				if len(idx.MessageIndexOffsets) == 0 {
-					it.chunkIndexes = append(it.chunkIndexes, idx)
-					continue
-				}
-				// Otherwise, scan the message index offsets and see if we are
-				// selecting it. ChannelInfo is set only for selected topics.
-				// NB: It would be nice if we had a more compact/direct
-				// representation of what channels are in a chunk.
-				for chanID := range idx.MessageIndexOffsets {
-					if it.channels.Get(chanID) != nil {
-						it.chunkIndexes = append(it.chunkIndexes, idx)
-						break
-					}
-				}
-			}
+			it.chunkIndexes = append(it.chunkIndexes, idx)
 		case TokenStatistics:
 			stats, err := ParseStatistics(record)
 			if err != nil {
@@ -218,10 +208,217 @@ func (it *indexedMessageIterator) parseSummarySection() error {
 	}
 }
 
+func (it *indexedMessageIterator) setChannel(channel *Channel) {
+	if len(it.topics) == 0 || it.topics[channel.Topic] {
+		it.channels.Set(channel.ID, channel)
+	} else {
+		it.otherChannels.Set(channel.ID, channel)
+	}
+}
+
+// selectChunks drops the chunk indexes that have no messages in the requested time range and topics.
+func (it *indexedMessageIterator) selectChunks() error {
+	var selected []*ChunkIndex
+	for _, idx := range it.chunkIndexes {
+		if !it.bounds.overlapsLogTimes(idx.MessageStartTime, idx.MessageEndTime) {
+			continue
+		}
+		hasTopic, err := it.chunkHasSelectedChannel(idx)
+		if err != nil {
+			return err
+		}
+		if hasTopic {
+			selected = append(selected, idx)
+		}
+	}
+	it.chunkIndexes = selected
+	return nil
+}
+
+func (it *indexedMessageIterator) chunkHasSelectedChannel(idx *ChunkIndex) (bool, error) {
+	// Can't infer absence of a topic if there are no message indexes.
+	if len(it.topics) == 0 || len(idx.MessageIndexOffsets) == 0 {
+		return true, nil
+	}
+	// Look for a known channel first, because finding an unknown one can read much of the file.
+	// NB: It would be nice if we had a more compact/direct representation of what channels are in
+	// a chunk.
+	for chanID := range idx.MessageIndexOffsets {
+		if it.channels.Get(chanID) != nil {
+			return true, nil
+		}
+	}
+	// Report a failed lookup only if it matters, so that the result does not depend on the map order.
+	// After one fails, check the other channels without repeating it.
+	var lookupErr error
+	for chanID := range idx.MessageIndexOffsets {
+		selected := it.channels.Get(chanID) != nil
+		if !selected && lookupErr == nil {
+			selected, lookupErr = it.isChannelSelected(chanID)
+		}
+		if selected {
+			return true, nil
+		}
+	}
+	return false, lookupErr
+}
+
+// isChannelSelected returns whether the channel is on a selected topic. If the channel is missing
+// from the summary section, it is looked up in the data section.
+func (it *indexedMessageIterator) isChannelSelected(id uint16) (bool, error) {
+	for {
+		if it.channels.Get(id) != nil {
+			return true, nil
+		}
+		if it.otherChannels.Get(id) != nil {
+			return false, nil
+		}
+		more, err := it.scanForDefinitions()
+		if err != nil {
+			return false, fmt.Errorf("failed to scan for channel %d: %w", id, err)
+		}
+		if !more {
+			return false, fmt.Errorf("no channel record found with ID %d", id)
+		}
+	}
+}
+
+// findSchema returns the schema with the given ID. If it is missing from the summary section, it is
+// looked up in the data section.
+func (it *indexedMessageIterator) findSchema(id uint16) (*Schema, error) {
+	for {
+		if schema := it.schemas.Get(id); schema != nil {
+			return schema, nil
+		}
+		more, err := it.scanForDefinitions()
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan for schema %d: %w", id, err)
+		}
+		if !more {
+			return nil, fmt.Errorf("no schema record found with ID %d", id)
+		}
+	}
+}
+
+// scanForDefinitions finds the next schema, channel or chunk record in the data section, and adds the
+// schemas and channels in it. It returns false at the end of the data section.
+//
+// The spec requires a summary with chunk indexes to repeat the schemas and channels, but some files
+// leave them out. Each call continues where the last one stopped, so a lookup reads only as far as
+// the record it needs. The Python reader does the same.
+func (it *indexedMessageIterator) scanForDefinitions() (bool, error) {
+	if err := it.seekTo(it.definitionOffset); err != nil {
+		return false, err
+	}
+	reader := bufio.NewReader(it.rs)
+	header := make([]byte, 1+8)
+	for {
+		if _, err := io.ReadFull(reader, header); err != nil {
+			return false, fmt.Errorf("failed to read record header: %w", err)
+		}
+		length := binary.LittleEndian.Uint64(header[1:])
+		next, overflow := checkedAdd(it.definitionOffset+1+8, length)
+		if overflow || next >= uint64(it.fileSize) {
+			return false, fmt.Errorf("record at offset %d extends past the data section", it.definitionOffset)
+		}
+		switch OpCode(header[0]) {
+		case OpDataEnd, OpFooter:
+			return false, nil
+		case OpSchema, OpChannel, OpChunk:
+			record := io.MultiReader(bytes.NewReader(header), io.LimitReader(reader, int64(length)))
+			if err := it.readDefinitions(record); err != nil {
+				return false, err
+			}
+			it.definitionOffset = next
+			return true, nil
+		}
+		it.definitionOffset = next
+		// A run of small records, such as message indexes, does not cost a seek each.
+		if length <= uint64(reader.Buffered()) {
+			if _, err := reader.Discard(int(length)); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if err := it.seekTo(next); err != nil {
+			return false, err
+		}
+		reader.Reset(it.rs)
+	}
+}
+
+// readDefinitions adds the schemas and channels in a record, which can be a chunk.
+func (it *indexedMessageIterator) readDefinitions(record io.Reader) error {
+	// Keep the lexer, because a new one allocates a new decompressor.
+	if it.definitionLexer == nil {
+		lexer, err := NewLexer(nil, &LexerOptions{
+			SkipMagic:         true,
+			ValidateChunkCRCs: it.validateChunkCRCs,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to create lexer: %w", err)
+		}
+		it.definitionLexer = lexer
+	}
+	lexer := it.definitionLexer
+	lexer.basereader = record
+	lexer.reset()
+	defer lexer.reset()
+	var buf []byte
+	for {
+		tokenType, content, err := lexer.Next(buf)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to get next token: %w", err)
+		}
+		if cap(content) > cap(buf) {
+			buf = content
+		}
+		switch tokenType {
+		case TokenSchema:
+			err = it.addSchema(content)
+		case TokenChannel:
+			err = it.addChannel(content)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// addSchema adds the schema in a record from the data section, unless its ID is already known.
+func (it *indexedMessageIterator) addSchema(record []byte) error {
+	if id, _, err := getUint16(record, 0); err == nil && it.schemas.Get(id) != nil {
+		return nil
+	}
+	schema, err := ParseSchema(record)
+	if err != nil {
+		return fmt.Errorf("failed to parse schema: %w", err)
+	}
+	it.schemas.Set(schema.ID, schema)
+	return nil
+}
+
+// addChannel adds the channel in a record from the data section, unless its ID is already known.
+func (it *indexedMessageIterator) addChannel(record []byte) error {
+	id, _, err := getUint16(record, 0)
+	if err == nil && (it.channels.Get(id) != nil || it.otherChannels.Get(id) != nil) {
+		return nil
+	}
+	channel, err := ParseChannel(record)
+	if err != nil {
+		return fmt.Errorf("failed to parse channel info: %w", err)
+	}
+	it.setChannel(channel)
+	return nil
+}
+
 // loadChunk seeks to and decompresses a chunk into a chunk slot, then populates it.messageIndexes
 // with the offsets of messages in that chunk.
-func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
-	err := it.seekTo(chunkIndex.ChunkStartOffset)
+func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) {
+	err = it.seekTo(chunkIndex.ChunkStartOffset)
 	if err != nil {
 		return err
 	}
@@ -301,7 +498,7 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 	if it.validateChunkCRCs && parsedChunk.UncompressedCRC != 0 {
 		crc := crc32.ChecksumIEEE(chunkSlot.buf)
 		if crc != parsedChunk.UncompressedCRC {
-			return &errInvalidChunkCrc{expected: parsedChunk.UncompressedCRC, actual: crc}
+			return &errInvalidChunkCRC{expected: parsedChunk.UncompressedCRC, actual: crc}
 		}
 	}
 	// produce message indexes for the newly decompressed chunk data.
@@ -317,6 +514,13 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 		sortingRequired = false
 	}
 	startIdx := len(it.messageIndexes)
+	defer func() {
+		// Drop the messages from a chunk that failed to load, because the next call loads it again.
+		if err != nil {
+			it.messageIndexes = it.messageIndexes[:startIdx]
+			it.chunkSlots[chunkSlotIndex].unreadMessages = 0
+		}
+	}()
 	for offset := uint64(0); offset < bufSize; {
 		if bufSize < offset+1+8 {
 			return fmt.Errorf("expected another record in chunk, but left with %d bytes", bufSize-offset)
@@ -335,25 +539,41 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 				op, recordLen, bufSize-recordStart)
 		}
 		recordContent := chunkSlot.buf[recordStart:recordEnd]
-		if op == OpMessage {
+		switch op {
+		case OpSchema:
+			if err := it.addSchema(recordContent); err != nil {
+				return err
+			}
+		case OpChannel:
+			if err := it.addChannel(recordContent); err != nil {
+				return err
+			}
+		case OpMessage:
 			msg := Message{}
 			if err := msg.PopulateFrom(recordContent, false); err != nil {
 				return fmt.Errorf("could not parse message in chunk: %w", err)
 			}
-			if it.channels.Get(msg.ChannelID) != nil {
-				if it.bounds.includesLogTime(msg.LogTime) {
-					it.messageIndexes = append(it.messageIndexes, messageIndexWithChunkSlot{
-						timestamp:      msg.LogTime,
-						offset:         offset,
-						chunkSlotIndex: chunkSlotIndex,
-					})
-					if msg.LogTime < maxLogTime {
-						sortingRequired = true
-					} else {
-						maxLogTime = msg.LogTime
-					}
-					chunkSlot.unreadMessages++
+			if !it.bounds.includesLogTime(msg.LogTime) {
+				break
+			}
+			selected := it.channels.Get(msg.ChannelID) != nil
+			if !selected && it.otherChannels.Get(msg.ChannelID) == nil {
+				if selected, err = it.isChannelSelected(msg.ChannelID); err != nil {
+					return err
 				}
+			}
+			if selected {
+				it.messageIndexes = append(it.messageIndexes, messageIndexWithChunkSlot{
+					timestamp:      msg.LogTime,
+					offset:         offset,
+					chunkSlotIndex: chunkSlotIndex,
+				})
+				if msg.LogTime < maxLogTime {
+					sortingRequired = true
+				} else {
+					maxLogTime = msg.LogTime
+				}
+				chunkSlot.unreadMessages++
 			}
 		}
 		offset = recordEnd
@@ -514,6 +734,12 @@ func (it *indexedMessageIterator) NextInto(msg *Message) (*Schema, *Channel, *Me
 			}
 		}
 	}
+	if !it.hasSelectedChunks {
+		if err := it.selectChunks(); err != nil {
+			return nil, nil, nil, err
+		}
+		it.hasSelectedChunks = true
+	}
 	for {
 		// if there are no indexed messages to yield, load a chunk
 		if it.curMessageIndex >= len(it.messageIndexes) {
@@ -564,9 +790,12 @@ func (it *indexedMessageIterator) NextInto(msg *Message) (*Schema, *Channel, *Me
 		if channel == nil {
 			return nil, nil, nil, fmt.Errorf("message with unrecognized channel ID %d", msg.ChannelID)
 		}
-		schema := it.schemas.Get(channel.SchemaID)
-		if schema == nil && channel.SchemaID != 0 {
-			return nil, nil, nil, fmt.Errorf("channel %d with unrecognized schema ID %d", msg.ChannelID, channel.SchemaID)
+		if channel.SchemaID == 0 {
+			return nil, channel, msg, nil
+		}
+		schema, err := it.findSchema(channel.SchemaID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to find schema for channel %d: %w", channel.ID, err)
 		}
 		return schema, channel, msg, nil
 	}

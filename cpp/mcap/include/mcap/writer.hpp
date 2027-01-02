@@ -77,6 +77,17 @@ struct MCAP_PUBLIC McapWriterOptions {
    */
   CompressionLevel compressionLevel = CompressionLevel::Default;
   /**
+   * @brief Number of worker threads to use for compressing each Zstd Chunk. 0
+   * (the default) compresses on the calling thread. Writing still waits for
+   * each Chunk to be compressed, so 1 is slower than 0. Each Chunk is split
+   * into about one job per thread, but a job is at least 512 KiB, and about
+   * 8 MiB at `CompressionLevel::Slowest`. Raise `chunkSize` to several MiB to
+   * benefit from more than two threads. Splitting a Chunk makes it slightly
+   * larger. This option has no effect with other compression algorithms, or if
+   * libzstd was built without multithreading support.
+   */
+  uint32_t compressionThreads = 0;
+  /**
    * @brief By default, Chunks that do not benefit from compression will be
    * written uncompressed. This option can be used to force compression on all
    * Chunks. This option is ignored if `noChunking=true`.
@@ -200,6 +211,12 @@ private:
 
 namespace internal {
 
+#ifndef MCAP_COMPRESSION_NO_ZSTD
+struct MCAP_PUBLIC ZStdContextDeleter {
+  void operator()(ZSTD_CCtx_s* context) const;
+};
+#endif
+
 /**
  * @brief A growable byte buffer for building chunks.
  */
@@ -214,6 +231,9 @@ public:
   ByteBuffer& operator=(ByteBuffer&& other) noexcept;
 
   void append(const std::byte* data, size_t n);
+  // Adds n bytes at the end and returns a pointer to them. Their contents are
+  // unspecified, and the caller must write all of them.
+  std::byte* extend(size_t n);
   void reserve(size_t n);
   void clear();
 
@@ -224,6 +244,7 @@ public:
   bool empty() const;
 
 private:
+  MCAP_NOINLINE void grow(size_t n);
   MCAP_NOINLINE void growAndAppend(const std::byte* data, size_t n);
 
   // Bytes past size_ are allocated but unused, so append() only resizes data_
@@ -557,12 +578,10 @@ private:
   IWritable* output_ = nullptr;
   std::unique_ptr<FileWriter> fileOutput_;
   std::unique_ptr<StreamWriter> streamOutput_;
-  std::unique_ptr<BufferWriter> uncompressedChunk_;
-#ifndef MCAP_COMPRESSION_NO_LZ4
-  std::unique_ptr<LZ4Writer> lz4Chunk_;
-#endif
+  internal::ByteBuffer uncompressedChunk_;
+  std::vector<std::byte> compressedChunk_;
 #ifndef MCAP_COMPRESSION_NO_ZSTD
-  std::unique_ptr<ZStdWriter> zstdChunk_;
+  std::unique_ptr<ZSTD_CCtx_s, internal::ZStdContextDeleter> zstdContext_;
 #endif
   std::vector<Schema> schemas_;
   std::vector<Channel> channels_;
@@ -578,9 +597,8 @@ private:
   uint64_t uncompressedSize_ = 0;
   bool opened_ = false;
 
-  IWritable& getOutput();
-  IChunkWriter* getChunkWriter();
-  void writeChunk(IWritable& output, IChunkWriter& chunkData);
+  bool compressChunk();
+  void writeChunk(IWritable& output);
   Status writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
                          std::size_t payloadCount, uint32_t& crc);
 };

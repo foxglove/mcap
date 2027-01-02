@@ -10,6 +10,8 @@ type MessageOffset = [logTime: bigint, offset: bigint];
 type ChunkCursorParams = {
   chunkIndex: TypedMcapRecords["ChunkIndex"];
   relevantChannels: Set<number> | undefined;
+  /** The channels in the summary section. */
+  channelsById: ReadonlyMap<number, TypedMcapRecords["Channel"]>;
   startingAt: bigint | undefined;
   endingAt: bigint | undefined;
   reverse: boolean;
@@ -32,6 +34,7 @@ export class ChunkCursor {
   readonly chunkIndex: TypedMcapRecords["ChunkIndex"];
 
   #relevantChannels?: Set<number>;
+  #channelsById: ReadonlyMap<number, TypedMcapRecords["Channel"]>;
   #startingAt: bigint | undefined;
   #endingAt: bigint | undefined;
   #reverse: boolean;
@@ -45,6 +48,7 @@ export class ChunkCursor {
   constructor(params: ChunkCursorParams) {
     this.chunkIndex = params.chunkIndex;
     this.#relevantChannels = params.relevantChannels;
+    this.#channelsById = params.channelsById;
     this.#startingAt = params.startingAt;
     this.#endingAt = params.endingAt;
     this.#reverse = params.reverse;
@@ -173,6 +177,10 @@ export class ChunkCursor {
           }
           lastLogTime = logTime;
           messageOffsets.push([logTime, BigInt(offset)]);
+        } else if (!this.#channelsById.has(channelId)) {
+          throw new Error(
+            `Cannot filter messages by topic because the summary section has no record for channel ${channelId}, in chunk at offset ${this.chunkIndex.chunkStartOffset}; use McapStreamReader instead`,
+          );
         }
       }
       offset = recordStart + recordLength;

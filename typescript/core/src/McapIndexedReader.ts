@@ -385,6 +385,11 @@ export class McapIndexedReader<TReadOptions = unknown> {
    * because the file was written without chunks. Use `McapStreamReader` to read such a file.
    * If such a file also has no Statistics record, no messages are returned.
    *
+   * Throws if `topics` is given and the summary section has no Channel record for a channel in one of
+   * the chunks to read, because its topic is unknown. Use `McapStreamReader` to read such a file.
+   * If the chunks have no message indexes, this is detected only if another channel matches `topics`,
+   * and messages from earlier chunks can be returned first.
+   *
    * If a file has messages both inside and outside of chunks, only those in chunks are returned.
    */
   async *readMessages(
@@ -421,7 +426,7 @@ export class McapIndexedReader<TReadOptions = unknown> {
       );
     }
 
-    if (startingAt == undefined || endingAt == undefined) {
+    if (startingAt == undefined || endingAt == undefined || startingAt > endingAt) {
       return;
     }
 
@@ -433,9 +438,6 @@ export class McapIndexedReader<TReadOptions = unknown> {
           relevantChannels.add(channel.id);
         }
       }
-      if (relevantChannels.size === 0) {
-        return;
-      }
     }
 
     const chunkCursors = new Heap<ChunkCursor>((a, b) => a.compare(b));
@@ -444,10 +446,20 @@ export class McapIndexedReader<TReadOptions = unknown> {
     const readFullMessageIndexRange = this.#messageIndexReadable !== this.#readable;
     for (const chunkIndex of this.chunkIndexes) {
       if (chunkIndex.messageStartTime <= endingAt && chunkIndex.messageEndTime >= startingAt) {
+        if (topics && topics.length > 0) {
+          for (const channelId of chunkIndex.messageIndexOffsets.keys()) {
+            if (!this.channelsById.has(channelId)) {
+              throw this.#errorWithLibrary(
+                `Cannot filter messages by topic because the summary section has no record for channel ${channelId}; use McapStreamReader instead`,
+              );
+            }
+          }
+        }
         chunkCursors.push(
           new ChunkCursor({
             chunkIndex,
             relevantChannels,
+            channelsById: this.channelsById,
             startingAt,
             endingAt,
             reverse,
@@ -459,6 +471,9 @@ export class McapIndexedReader<TReadOptions = unknown> {
         }
         prevChunkEndTime = chunkIndex.messageEndTime;
       }
+    }
+    if (relevantChannels?.size === 0) {
+      return;
     }
 
     // Holds the decompressed chunk data for "active" chunks. Items are added below when a chunk

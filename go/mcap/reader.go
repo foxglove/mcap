@@ -124,6 +124,7 @@ func (r *Reader) indexedMessageIterator(
 		order:             opts.Order,
 		validateChunkCRCs: opts.ValidateChunkCRCs,
 		metadataCallback:  opts.MetadataCallback,
+		definitionOffset:  uint64(len(Magic)),
 	}
 }
 

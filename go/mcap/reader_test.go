@@ -1895,7 +1895,7 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 	require.ErrorIs(t, err, ErrBadOffset)
 }
 
-func TestValidateChunkCRCs(t *testing.T) {
+func TestValidatingChunkCRCs(t *testing.T) {
 	// The CRC follows the opcode, record length, start time, end time, and uncompressed size.
 	const crcOffset = 1 + 8 + 8 + 8 + 8
 	for _, compression := range []CompressionFormat{CompressionNone, CompressionZSTD, CompressionLZ4} {
@@ -1921,18 +1921,17 @@ func TestValidateChunkCRCs(t *testing.T) {
 					_, _, _, err = it.NextInto(nil)
 					return err
 				}
-				var invalidCRC *errInvalidChunkCrc
 
-				require.NoError(t, read(ValidateChunkCRCs(true)))
+				require.NoError(t, read(ValidatingChunkCRCs(true)))
 
 				crc[0] ^= 1
-				require.ErrorAs(t, read(ValidateChunkCRCs(true)), &invalidCRC)
-				require.NoError(t, read(ValidateChunkCRCs(false)))
-				require.ErrorAs(t, read(ValidateChunkCRCs(true)), &invalidCRC)
+				require.ErrorIs(t, read(ValidatingChunkCRCs(true)), ErrInvalidChunkCRC)
+				require.NoError(t, read(ValidatingChunkCRCs(false)))
+				require.ErrorIs(t, read(ValidatingChunkCRCs(true)), ErrInvalidChunkCRC)
 				require.NoError(t, read(), "the default should be not to check")
 
 				copy(crc, make([]byte, 4))
-				require.NoError(t, read(ValidateChunkCRCs(true)), "a zero CRC should not be checked")
+				require.NoError(t, read(ValidatingChunkCRCs(true)), "a zero CRC should not be checked")
 			})
 		}
 	}
@@ -2000,5 +1999,160 @@ func TestChunkUncompressedSizeMismatch(t *testing.T) {
 				require.NotErrorIs(t, err, io.EOF)
 			})
 		}
+	}
+}
+
+func TestIndexedReadWithIncompleteSummary(t *testing.T) {
+	// Each chunk holds one message. Channel 1 is defined in the first chunk and channel 2 in the
+	// second.
+	write := func(t *testing.T, skipMessageIndexing, omitSchemas bool, omitChannels []uint16) []byte {
+		t.Helper()
+		buf := &bytes.Buffer{}
+		writer, err := NewWriter(buf, &WriterOptions{
+			Chunked:             true,
+			ChunkSize:           1,
+			Compression:         CompressionZSTD,
+			SkipRepeatedSchemas: omitSchemas,
+			SkipMessageIndexing: skipMessageIndexing,
+		})
+		require.NoError(t, err)
+		require.NoError(t, writer.WriteHeader(&Header{}))
+		for logTime := range uint64(4) {
+			id := uint16(1 + logTime%2)
+			if logTime < 2 {
+				require.NoError(t, writer.WriteSchema(&Schema{ID: id, Name: fmt.Sprintf("schema%d", id)}))
+				require.NoError(t, writer.WriteChannel(&Channel{ID: id, SchemaID: id, Topic: fmt.Sprintf("/%d", id)}))
+			}
+			require.NoError(t, writer.WriteMessage(&Message{ChannelID: id, LogTime: logTime}))
+		}
+		for _, id := range omitChannels {
+			delete(writer.channels, id)
+		}
+		require.NoError(t, writer.Close())
+		return buf.Bytes()
+	}
+	files := []struct {
+		name         string
+		omitSchemas  bool
+		omitChannels []uint16
+	}{
+		{"complete", false, nil},
+		{"no schemas", true, nil},
+		{"no channels", false, []uint16{1, 2}},
+		{"no schemas or channels", true, []uint16{1, 2}},
+		{"one channel missing", false, []uint16{2}},
+	}
+	reads := []struct {
+		name     string
+		opts     []ReadOpt
+		expected []uint64
+	}{
+		{"file order", nil, []uint64{0, 1, 2, 3}},
+		{"log time order", []ReadOpt{InOrder(LogTimeOrder)}, []uint64{0, 1, 2, 3}},
+		{"reverse order", []ReadOpt{InOrder(ReverseLogTimeOrder)}, []uint64{3, 2, 1, 0}},
+		{"time range", []ReadOpt{AfterNanos(2)}, []uint64{2, 3}},
+		{"topic", []ReadOpt{WithTopics([]string{"/2"})}, []uint64{1, 3}},
+		{"topic and time range", []ReadOpt{WithTopics([]string{"/2"}), AfterNanos(2)}, []uint64{3}},
+		{"unknown topic", []ReadOpt{WithTopics([]string{"/3"})}, nil},
+	}
+	for _, file := range files {
+		for i := range 2 * len(reads) {
+			read, skipMessageIndexing := reads[i/2], i%2 == 1
+			t.Run(fmt.Sprintf("%s/%s/skipMessageIndexing=%t", file.name, read.name, skipMessageIndexing), func(t *testing.T) {
+				data := write(t, skipMessageIndexing, file.omitSchemas, file.omitChannels)
+				reader, err := NewReader(bytes.NewReader(data))
+				require.NoError(t, err)
+				defer reader.Close()
+				info, err := reader.Info()
+				require.NoError(t, err)
+				assert.Len(t, info.Channels, 2-len(file.omitChannels))
+				assert.Len(t, info.ChunkIndexes, 4)
+				it, err := reader.Messages(read.opts...)
+				require.NoError(t, err)
+				var logTimes []uint64
+				require.NoError(t, Range(it, func(schema *Schema, channel *Channel, message *Message) error {
+					assert.Equal(t, fmt.Sprintf("schema%d", message.ChannelID), schema.Name)
+					assert.Equal(t, fmt.Sprintf("/%d", message.ChannelID), channel.Topic)
+					logTimes = append(logTimes, message.LogTime)
+					return nil
+				}))
+				assert.Equal(t, read.expected, logTimes)
+				if file.name == "complete" {
+					assert.Equal(t, uint64(len(Magic)), it.(*indexedMessageIterator).definitionOffset, "should not scan")
+				}
+			})
+		}
+	}
+}
+
+func TestIndexedReadOfUndefinedChannel(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/a"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	writer.AddChannel(&Channel{ID: 7, Topic: "/b"})
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 7}))
+	delete(writer.channels, 7)
+	require.NoError(t, writer.Close())
+
+	for _, opts := range [][]ReadOpt{nil, {WithTopics([]string{"/a"})}, {WithTopics([]string{"/b"})}} {
+		reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		it, err := reader.Messages(opts...)
+		require.NoError(t, err)
+		// A second call does not return messages from the chunk that failed to load.
+		for range 2 {
+			_, _, _, err = it.NextInto(nil)
+			require.ErrorContains(t, err, "no channel record found with ID 7")
+		}
+		reader.Close()
+	}
+}
+
+func TestIndexedReadWithCorruptRecordBeforeMissingChannel(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, SkipRepeatedChannelInfos: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	metadataOffset := buf.Len()
+	require.NoError(t, writer.WriteMetadata(&Metadata{Name: "a"}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/a"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	// The metadata record claims to take up the rest of the file.
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint64(data[metadataOffset+1:], uint64(len(data)-metadataOffset-9))
+
+	reader, err := NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer reader.Close()
+	it, err := reader.Messages(WithTopics([]string{"/a"}))
+	require.NoError(t, err)
+	_, _, _, err = it.NextInto(nil)
+	require.ErrorContains(t, err, "extends past the data section")
+}
+
+func TestIndexedReadChecksChunkCRCWhenLookingForChannels(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, IncludeCRC: true, SkipRepeatedChannelInfos: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/topic"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	// With a damaged topic, the chunk looks like it has no messages on "/topic".
+	data := buf.Bytes()
+	data[bytes.Index(data, []byte("/topic"))] = '?'
+
+	for validate, expected := range map[bool]error{true: ErrInvalidChunkCRC, false: io.EOF} {
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		it, err := reader.Messages(WithTopics([]string{"/topic"}), ValidatingChunkCRCs(validate))
+		require.NoError(t, err)
+		_, _, _, err = it.NextInto(nil)
+		require.ErrorIs(t, err, expected)
+		reader.Close()
 	}
 }
