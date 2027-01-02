@@ -86,9 +86,6 @@ export class McapWriter {
   #repeatChannels: boolean;
 
   #appendMode = false;
-  // Set in append mode when the summary leaves out records, so the ids they use are unknown.
-  #hasUnknownSchemaIds = false;
-  #hasUnknownChannelIds = false;
 
   // indices
   #chunkIndices: ChunkIndex[] | undefined;
@@ -152,6 +149,10 @@ export class McapWriter {
    * and then rewrite them when the writer is closed. The existing file must be indexed, since
    * existing indexes, channel and schema IDs, etc. are reused when appending to the file.
    *
+   * The summary section must repeat all schemas and channels, otherwise new ones could be given IDs
+   * that are already used in the file. This throws without changing the file if the Statistics
+   * record counts more of them than are repeated. A file without Statistics is not checked.
+   *
    * A writer initialized with this method is already "opened" and does not require a `start()`
    * call, however it does require an eventual call to `end()` to produce a properly indexed MCAP
    * file.
@@ -164,6 +165,17 @@ export class McapWriter {
   ): Promise<McapWriter> {
     const { readOptions, ...writerOptions } = options;
     const reader = await McapIndexedReader.Initialize({ readable: readWrite, readOptions });
+    if (reader.statistics) {
+      const { schemaCount, channelCount } = reader.statistics;
+      const repeatedSchemas = reader.schemasById.size;
+      const repeatedChannels = reader.channelsById.size;
+      if (schemaCount > repeatedSchemas || channelCount > repeatedChannels) {
+        throw new Error(
+          `Cannot append: the summary section repeats only ${repeatedSchemas} of ${schemaCount} schemas and ${repeatedChannels} of ${channelCount} channels. The file was not changed.`,
+        );
+      }
+    }
+
     await readWrite.seek(reader.dataEndOffset);
     await readWrite.truncate();
 
@@ -176,11 +188,6 @@ export class McapWriter {
     writer.#chunkIndices = [...reader.chunkIndexes];
     writer.#attachmentIndices = [...reader.attachmentIndexes];
     writer.#metadataIndices = [...reader.metadataIndexes];
-
-    if (reader.statistics) {
-      writer.#hasUnknownSchemaIds = reader.statistics.schemaCount > reader.schemasById.size;
-      writer.#hasUnknownChannelIds = reader.statistics.channelCount > reader.channelsById.size;
-    }
 
     if (writer.statistics) {
       if (reader.statistics) {
@@ -356,11 +363,6 @@ export class McapWriter {
    * Add a schema and return a generated schema id. The schema id is used when adding channels.
    */
   async registerSchema(info: Omit<Schema, "id">): Promise<number> {
-    if (this.#hasUnknownSchemaIds) {
-      throw new Error(
-        "Cannot register a schema: the file's summary section does not repeat all of its schemas, so their ids are unknown",
-      );
-    }
     const id = this.#nextSchemaId++;
     this.#schemas.set(id, { ...info, id });
     if (this.statistics) {
@@ -373,11 +375,6 @@ export class McapWriter {
    * Add a channel and return a generated channel id. The channel id is used when adding messages.
    */
   async registerChannel(info: Omit<Channel, "id">): Promise<number> {
-    if (this.#hasUnknownChannelIds) {
-      throw new Error(
-        "Cannot register a channel: the file's summary section does not repeat all of its channels, so their ids are unknown",
-      );
-    }
     const id = this.#nextChannelId++;
     this.#channels.set(id, { ...info, id });
     if (this.statistics) {
