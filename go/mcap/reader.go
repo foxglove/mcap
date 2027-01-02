@@ -54,10 +54,12 @@ func getPrefixedMap(data []byte, offset int) (result map[string]string, newoffse
 
 type Reader struct {
 	l        *Lexer
-	r        io.Reader
 	rs       io.ReadSeeker
 	header   *Header
 	channels map[uint16]*Channel
+
+	// dataStart is the offset of the first record after the header, or -1 if the input cannot seek.
+	dataStart int64
 
 	info *Info
 }
@@ -99,7 +101,7 @@ func (r *Reader) unindexedIterator(opts *ReadOptions) *unindexedMessageIterator 
 	return &unindexedMessageIterator{
 		lexer:            r.l,
 		topics:           topicMap,
-		bounds:           opts.logTimeBounds(),
+		bounds:           opts.logTimeBounds().logTimeRange,
 		metadataCallback: opts.MetadataCallback,
 	}
 }
@@ -117,12 +119,20 @@ func (r *Reader) indexedMessageIterator(
 		lexer:            r.l,
 		rs:               r.rs,
 		topics:           topicMap,
-		bounds:           opts.logTimeBounds(),
+		bounds:           opts.logTimeBounds().logTimeRange,
 		order:            opts.Order,
 		metadataCallback: opts.MetadataCallback,
 	}
 }
 
+// Messages returns an iterator over the messages in the MCAP. If the input can seek, every call
+// starts from the first message, even if the input was moved after NewReader. To resume a partial
+// read, keep using the same iterator.
+//
+// An iterator that does not use the index, because of UsingIndex(false) or because the file has no
+// chunk indexes, shares its position with the reader, and can read ahead. Read it to the end before
+// calling GetMetadata or GetAttachmentReader. Do not use it again once the reader or another iterator
+// has been used, and do not use earlier iterators after it.
 func (r *Reader) Messages(
 	opts ...ReadOpt,
 ) (MessageIterator, error) {
@@ -146,30 +156,27 @@ func (r *Reader) Messages(
 		return nil, fmt.Errorf("end cannot come before start")
 	}
 	if options.UseIndex {
-		if rs, ok := r.r.(io.ReadSeeker); ok {
-			r.rs = rs
-		} else {
+		if r.dataStart < 0 {
 			return nil, fmt.Errorf("indexed reader requires a seekable reader")
 		}
-		startPos, err := r.rs.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get current stream position: %w", err)
-		}
+		// Stop the lexer from reading ahead. The indexed iterator seeks the input itself.
+		r.l.reset()
 		info, err := r.Info()
 		if err != nil {
 			return nil, fmt.Errorf("could not get info: %w", err)
 		}
-		if !info.CanReadMessagesUsingIndex() {
-			if options.Order != FileOrder {
-				return nil, fmt.Errorf("no index available, only file-order reads are supported")
-			}
-			_, err = r.rs.Seek(startPos, io.SeekStart)
-			if err != nil {
-				return nil, fmt.Errorf("failed to seek to start: %w", err)
-			}
-			return r.unindexedIterator(&options), nil
+		if info.CanReadMessagesUsingIndex() {
+			return r.indexedMessageIterator(&options), nil
 		}
-		return r.indexedMessageIterator(&options), nil
+		if options.Order != FileOrder {
+			return nil, fmt.Errorf("no index available, only file-order reads are supported")
+		}
+	}
+	if r.dataStart >= 0 {
+		r.l.reset()
+		if _, err := r.rs.Seek(r.dataStart, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to seek to start: %w", err)
+		}
 	}
 	return r.unindexedIterator(&options), nil
 }
@@ -185,9 +192,11 @@ func (r *Reader) Info() (*Info, error) {
 	if r.info != nil {
 		return r.info, nil
 	}
-	if r.rs == nil {
+	if r.dataStart < 0 {
 		return nil, fmt.Errorf("cannot get info from non-seekable reader")
 	}
+	// Stop the lexer from reading ahead while the summary is read.
+	r.l.reset()
 	it := r.indexedMessageIterator(&ReadOptions{
 		UseIndex: true,
 	})
@@ -223,17 +232,21 @@ func (r *Reader) GetAttachmentReader(offset uint64) (*AttachmentReader, error) {
 	return ar, nil
 }
 
+// GetMetadata returns the metadata record located at the specific offset.
 func (r *Reader) GetMetadata(offset uint64) (*Metadata, error) {
 	_, err := r.rs.Seek(int64(offset), io.SeekStart)
 	if err != nil {
 		return nil, err
 	}
-	token, data, err := r.l.Next(nil)
+	// Read the record straight from the stream rather than through the lexer. The lexer tracks
+	// where it is in the file (inside a chunk, or after the footer), and seeking the stream
+	// underneath it would make it misread the record.
+	opcode, data, err := readRecord(r.rs, nil)
 	if err != nil {
 		return nil, err
 	}
-	if token != TokenMetadata {
-		return nil, NewErrUnexpectedToken(fmt.Errorf("expected metadata record, found %q", token))
+	if opcode != OpMetadata {
+		return nil, NewErrUnexpectedToken(fmt.Errorf("expected metadata record, found %q", opcode))
 	}
 	metadata, err := ParseMetadata(data)
 	if err != nil {
@@ -270,11 +283,18 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	dataStart := int64(-1)
+	if rs != nil {
+		// Having a Seek method does not mean it works: os.Stdin has one even when it is a pipe.
+		if pos, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			dataStart = pos
+		}
+	}
 	return &Reader{
-		l:        lexer,
-		r:        r,
-		rs:       rs,
-		header:   header,
-		channels: make(map[uint16]*Channel),
+		l:         lexer,
+		rs:        rs,
+		header:    header,
+		channels:  make(map[uint16]*Channel),
+		dataStart: dataStart,
 	}, nil
 }

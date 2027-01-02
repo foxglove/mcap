@@ -1,3 +1,5 @@
+import { describe, expect, it } from "vitest";
+
 import McapByteReader from "./McapByteReader.ts";
 
 function readerFromBytes(bytes: number[]): McapByteReader {
@@ -26,6 +28,13 @@ describe("McapByteReader", () => {
     expect(Array.from(copied)).toEqual([1, 2]);
     buffer[0] = 9;
     expect(copied[0]).toBe(1);
+  });
+
+  it("string keeps a leading U+FEFF", () => {
+    // "\uFEFFab" in UTF-8, with its uint32 byte length
+    const reader = readerFromBytes([5, 0, 0, 0, 0xef, 0xbb, 0xbf, 0x61, 0x62]);
+    expect(reader.string()).toBe("\uFEFFab");
+    expect(reader.bytesRemaining()).toBe(0);
   });
 
   it.each([

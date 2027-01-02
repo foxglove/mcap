@@ -59,7 +59,10 @@ for lang in $LANGS; do
     go)         require_bin "$GO_WRITE"; require_bin "$GO_READ" ;;
     cpp)        require_bin "$CPP_WRITE"; require_bin "$CPP_READ" ;;
     python)     require_file "$PY_WRITE"; require_file "$PY_READ" ;;
-    typescript) require_file "$TS_WRITE"; require_file "$TS_READ" ;;
+    typescript) require_file "$TS_WRITE"; require_file "$TS_READ"
+                for p in core nodejs support; do
+                  require_file "${SCRIPT_DIR}/../typescript/$p/dist/esm/index.js"
+                done ;;
     *)          echo "ERROR: unknown language in LANGS: $lang" >&2; exit 1 ;;
   esac
 done
@@ -171,6 +174,12 @@ for mode in $MODES; do
     outfile="${BENCH_DIR}/bench_${lang}_${mode}.mcap"
 
     for iter in $(seq 1 "$BENCH_ITERS"); do
+      # Every iteration writes a fresh file. Some filesystems treat
+      # truncate-and-rewrite of an existing file as a replace and flush the
+      # new data to disk on close(), which costs ~100 ms per 100 MB and lands
+      # inside the timed window of any bench that closes the file as part of
+      # finishing.
+      rm -f "$outfile"
       echo -n "  ${lang}/${mode} write iter ${iter}/${BENCH_ITERS}..."
       result=$(eval "$WRAPPER" "$write_cmd" "$outfile" "$mode" "$NUM_MESSAGES" "$PAYLOAD_SIZE" "$BLOB_FILE")
       echo "$result" >> "$RESULTS_FILE"
@@ -344,6 +353,7 @@ for mode in $MIXED_MODES; do
     outfile="${BENCH_DIR}/bench_${lang}_mixed_${mode}.mcap"
 
     for iter in $(seq 1 "$BENCH_ITERS"); do
+      rm -f "$outfile"  # fresh file each iteration; see the fixed-payload loop
       echo -n "  ${lang}/mixed-${mode} write iter ${iter}/${BENCH_ITERS}..."
       result=$(eval "$WRAPPER" "$write_cmd" "$outfile" "$mode" 0 mixed "$BLOB_FILE")
       echo "$result" >> "$MIXED_RESULTS_FILE"

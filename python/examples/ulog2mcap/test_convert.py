@@ -111,6 +111,18 @@ def _complex_data_message() -> dict[str, np.ndarray[Any, Any]]:
     }
 
 
+def _text_topic_data(values: list[bytes]) -> SimpleNamespace:
+    """Data for a topic with one char array field, "text", holding the given raw values.
+    The layout is the one pyulog produces: an int8 array per array element."""
+    data: dict[str, np.ndarray[Any, Any]] = {
+        "timestamp": np.array(range(len(values)), dtype=np.uint64),
+    }
+    for i in range(len(values[0])):
+        column = np.array([value[i] for value in values], dtype=np.uint8)
+        data[f"text[{i}]"] = column.view(np.int8)
+    return _make_data("text_topic", 0, data)
+
+
 def create_ulog_mock(
     *,
     message_formats: dict[str, list[tuple[str, int, str]]],
@@ -298,6 +310,52 @@ class TestMockedMcapWrites:
         assert list(map(attrgetter("msg.text"), messages)) == [
             "Message 1!",
             "Message 2!",
+        ]
+
+    def test_string_fields_end_at_first_nul(self) -> None:
+        """Should end string (char array) fields at the first NUL."""
+        values = [
+            b"Takeoff\0\0\0",  # NUL padded, the usual case
+            b"\0\0\0\0\0\0\0\0\0\0",  # empty
+            b"Message 1!",  # fills the array, so it has no NUL
+            b"Land\0ff\0\0\0",  # "Land" written over "Takeoff"
+        ]
+        mock_ulog = create_ulog_mock(
+            message_formats={
+                "text_topic": [("uint64_t", 0, "timestamp"), ("char", 10, "text")],
+            },
+            data_list=[_text_topic_data(values)],
+        )
+        with _write_mcap_yield_reader(mock_ulog) as reader:
+            messages = list(read_messages(reader))
+        assert list(map(attrgetter("msg.text"), messages)) == [
+            "Takeoff",
+            "",
+            "Message 1!",
+            "Land",
+        ]
+
+    def test_string_fields_decode_as_utf8(self) -> None:
+        """Should decode string (char array) fields as UTF-8, replacing invalid bytes."""
+        values = [
+            "25°C".encode().ljust(8, b"\0"),  # "°" is two bytes
+            "↑↓".encode().ljust(8, b"\0"),  # three bytes each
+            b"25\xb0C\0\0\0\0",  # "25°C" in Latin-1, where "°" is the single byte 0xB0
+            b"1234567\xc2",  # a two byte character cut off by the end of the array
+        ]
+        mock_ulog = create_ulog_mock(
+            message_formats={
+                "text_topic": [("uint64_t", 0, "timestamp"), ("char", 8, "text")],
+            },
+            data_list=[_text_topic_data(values)],
+        )
+        with _write_mcap_yield_reader(mock_ulog) as reader:
+            messages = list(read_messages(reader))
+        assert list(map(attrgetter("msg.text"), messages)) == [
+            "25°C",
+            "↑↓",
+            "25\ufffdC",  # cspell:disable-line
+            "1234567\ufffd",  # cspell:disable-line
         ]
 
     def test_write_logs_to_separate_log_channel(self) -> None:
@@ -590,3 +648,12 @@ class TestFullConversion:
             assert summary is not None
             channel_count = len(summary.channels)
             assert channel_count == 97, f"expected 97 channels, got {channel_count}"
+            # The fixture has one char array field, in its single transponder_report
+            # message, and it holds nine NUL bytes.
+            reports = [
+                msg
+                for _, _, _, msg in reader.iter_decoded_messages(
+                    topics=["/transponder_report"]
+                )
+            ]
+            assert [msg.callsign for msg in reports] == [""]  # cspell:disable-line

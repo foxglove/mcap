@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::{IsTerminal as _, SeekFrom, Write};
+use std::fs::File;
+use std::io::{ErrorKind, IsTerminal as _, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -68,7 +69,6 @@ pub enum InputData {
         #[allow(dead_code)]
         temp_file: NamedTempFile,
     },
-    Buffered(Vec<u8>),
 }
 
 impl std::fmt::Debug for InputData {
@@ -92,7 +92,6 @@ impl InputData {
         match self {
             InputData::Mapped(mmap) => mmap.as_ref(),
             InputData::TempMapped { mmap, .. } => mmap.as_ref(),
-            InputData::Buffered(buf) => buf.as_slice(),
         }
     }
 }
@@ -123,6 +122,11 @@ pub struct MaterializedInput {
 }
 
 impl MaterializedInput {
+    /// The downloaded copy of a remote input, or `None` for a local path.
+    pub(crate) fn into_temp_file(self) -> Option<NamedTempFile> {
+        self.temp_file
+    }
+
     pub fn path(&self) -> &Path {
         if let Some(temp_file) = &self.temp_file {
             temp_file.path()
@@ -156,30 +160,37 @@ impl RemoteMcap {
     }
 }
 
-pub(crate) enum StreamingInput {
-    Local(std::fs::File),
-    Stdin(std::io::Stdin),
-    RemoteMaterialized {
-        file: std::fs::File,
-        #[allow(dead_code)]
-        temp_file: NamedTempFile,
-    },
-}
+/// Checks a newly opened local file for a Git LFS pointer and returns its size.
+/// Successful checks leave the descriptor positioned at the start of the file.
+pub(crate) fn check_local_input(file: &mut File, path: &Path) -> Result<u64> {
+    const LFS_PREFIX: &[u8] = b"version https://git-lfs.github.com";
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("couldn't stat '{}'", path.display()))?;
+    let size = metadata.len();
+    if !metadata.is_file() || size < LFS_PREFIX.len() as u64 {
+        return Ok(size);
+    }
 
-impl std::io::Read for StreamingInput {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            StreamingInput::Local(file) => file.read(buf),
-            StreamingInput::Stdin(stdin) => stdin.read(buf),
-            StreamingInput::RemoteMaterialized { file, .. } => file.read(buf),
+    let mut prefix = [0; LFS_PREFIX.len()];
+    match file.read_exact(&mut prefix) {
+        Ok(()) if prefix.as_slice() == LFS_PREFIX => {
+            bail!(
+                "input '{}' appears to be a Git LFS pointer; run `git lfs pull` and try again",
+                path.display()
+            );
+        }
+        Ok(()) => {}
+        // The file may have shrunk since the metadata was read.
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to read input prefix from '{}'", path.display()));
         }
     }
-}
-
-pub fn map_file(path: &Path) -> anyhow::Result<Mmap> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("couldn't open '{}'", path.display()))?;
-    unsafe { Mmap::map(&file) }.with_context(|| format!("couldn't map '{}'", path.display()))
+    file.rewind()
+        .with_context(|| format!("failed to rewind input '{}'", path.display()))?;
+    Ok(size)
 }
 
 pub fn ensure_distinct_local_input_output(input: &Path, output: &Path) -> Result<()> {
@@ -266,10 +277,6 @@ fn local_paths_have_same_file_id(_input: &Path, _output: &Path) -> Result<bool> 
     Ok(false)
 }
 
-pub fn open_seekable_mcap_source(path: &Path) -> Result<std::fs::File> {
-    std::fs::File::open(path).with_context(|| format!("couldn't open '{}'", path.display()))
-}
-
 pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<ParsedMcap> {
     if is_remote_url(path) {
         match open_remote_range_reader(path)? {
@@ -318,79 +325,19 @@ pub fn parse_mcap_from_path(path: &Path, options: SourceOptions) -> Result<Parse
 }
 
 pub fn load_path(path: &Path, options: SourceOptions) -> Result<InputData> {
-    if is_remote_url(path) {
-        let materialized = materialize_input(path, options)?;
-        let mmap = map_file(materialized.path())?;
-        let temp_file = materialized
-            .temp_file
-            .expect("remote materialized input should have a temp file");
-        return Ok(InputData::TempMapped { temp_file, mmap });
+    let input = materialize_input(path, options)?;
+    let path = input.path();
+    let mut file =
+        File::open(path).with_context(|| format!("couldn't open '{}'", path.display()))?;
+    if input.temp_file.is_none() {
+        check_local_input(&mut file, path)?;
     }
-    Ok(InputData::Mapped(map_file(path)?))
-}
-
-pub fn load_input(file: Option<&Path>, options: SourceOptions) -> Result<InputData> {
-    if let Some(path) = file {
-        return load_path(path, options);
-    }
-
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        bail!("{PLEASE_SUPPLY_FILE}");
-    }
-
-    read_stdin_to_mapped_input(&mut stdin.lock())
-}
-
-/// Spool a non-seekable stdin stream to a temporary file and memory-map it instead of
-/// buffering the whole input in a `Vec`, so piping an arbitrarily large MCAP keeps
-/// process memory bounded (the OS pages a disk-backed mapping on demand).
-///
-/// The temp file lives in `$TMPDIR` (else `/tmp`); if that is a tmpfs — common on modern
-/// Linux — the spool stays in RAM and the paging benefit is lost, so point `$TMPDIR` at
-/// real storage for very large inputs. Mirrors the remote `materialize_input` path.
-fn read_stdin_to_mapped_input(reader: &mut impl std::io::Read) -> Result<InputData> {
-    let mut temp_file = tempfile::Builder::new()
-        .prefix("mcap-cli-stdin-input-")
-        .tempfile()
-        .context("failed to create temporary file for stdin input")?;
-    let bytes_copied = std::io::copy(reader, temp_file.as_file_mut())
-        .context("failed to read input from stdin")?;
-    std::io::Write::flush(temp_file.as_file_mut())
-        .context("failed to flush temporary stdin input file")?;
-    if bytes_copied == 0 {
-        // memmap2 refuses to map a zero-length file, so fall back to an empty buffer.
-        // Callers then get the usual empty-input MCAP parse error.
-        return Ok(InputData::Buffered(Vec::new()));
-    }
-    let mmap = map_file(temp_file.path())?;
-    Ok(InputData::TempMapped { temp_file, mmap })
-}
-
-pub(crate) fn open_streaming_input(
-    file: Option<&Path>,
-    options: SourceOptions,
-) -> Result<StreamingInput> {
-    if let Some(path) = file {
-        if is_remote_url(path) {
-            // Remote clients are async, while recover's reader pipeline is synchronous.
-            // Materializing keeps the recovery path simple and consistently gated by
-            // `--allow-remote-scan` in `materialize_input`.
-            let materialized = materialize_input(path, options)?;
-            let file = open_seekable_mcap_source(materialized.path())?;
-            let temp_file = materialized
-                .temp_file
-                .expect("remote streaming input should have a temp file");
-            return Ok(StreamingInput::RemoteMaterialized { file, temp_file });
-        }
-        return Ok(StreamingInput::Local(open_seekable_mcap_source(path)?));
-    }
-
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        bail!("{PLEASE_SUPPLY_FILE}");
-    }
-    Ok(StreamingInput::Stdin(stdin))
+    let mmap = unsafe { Mmap::map(&file) }
+        .with_context(|| format!("couldn't map '{}'", path.display()))?;
+    Ok(match input.temp_file {
+        Some(temp_file) => InputData::TempMapped { temp_file, mmap },
+        None => InputData::Mapped(mmap),
+    })
 }
 
 pub fn materialize_input(path: &Path, options: SourceOptions) -> Result<MaterializedInput> {
@@ -1230,7 +1177,12 @@ impl RemoteRangeReader {
         })
     }
 
-    fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
+    /// Takes the tail prefetched at open time, if still present, as `(start_offset, bytes)`.
+    pub(crate) fn take_tail(&mut self) -> Option<(u64, Vec<u8>)> {
+        self.tail.take().map(|tail| (tail.start, tail.bytes))
+    }
+
+    pub(crate) fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
         if length == 0 || offset >= self.size {
             return Ok(Vec::new());
         }
@@ -1241,8 +1193,22 @@ impl RemoteRangeReader {
         self.source.get_range(offset..end)
     }
 
-    fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+
+    pub(crate) fn display_url(&self) -> &str {
+        &self.source.display_url
+    }
+
+    /// Describes a failure to read this file's summary section the way every remote read is
+    /// reported: the URL, then the cause. The cause is the server's error when it has stopped
+    /// answering, and otherwise says when the file is not MCAP, has no footer or is truncated.
+    pub(crate) fn summary_read_error(&self, err: anyhow::Error) -> anyhow::Error {
+        remote_read_error(
+            Path::new(self.display_url()),
+            classify_remote_summary_error(self, err),
+        )
     }
 }
 
@@ -1384,7 +1350,7 @@ fn status_from_object_store_message(message: &str) -> Option<String> {
     (!status.is_empty()).then(|| status.to_string())
 }
 
-fn open_remote_range_reader(path: &Path) -> Result<Option<RemoteRangeReader>> {
+pub(crate) fn open_remote_range_reader(path: &Path) -> Result<Option<RemoteRangeReader>> {
     if is_remote_url(path) {
         return RemoteRangeReader::open(path);
     }
@@ -1452,7 +1418,7 @@ fn build_object_store(
     Ok((store, object_path))
 }
 
-fn read_remote_input_to_writer(path: &Path, writer: &mut impl Write) -> Result<()> {
+pub(crate) fn read_remote_input_to_writer(path: &Path, writer: &mut impl Write) -> Result<()> {
     let source = ObjectStoreSource::open_for_download(path)?;
     eprintln!("Warning: reading entire remote file {}", source.display_url);
     source.download_to_writer(writer, REMOTE_DOWNLOAD_CHUNK_BYTES)
@@ -1515,23 +1481,58 @@ pub(crate) fn remote_scan_opt_in_suffix() -> &'static str {
     "pass --allow-remote-scan to continue"
 }
 
+/// Errors when an indexed read of `total_bytes` is over the source's
+/// [indexed-read budget](crate::byte_source::ByteSource::indexed_read_budget). A source without
+/// a budget, such as a local file or a remote opened with `--allow-remote-scan`, is never
+/// capped.
 pub(crate) fn require_remote_indexed_read_budget(
+    source: &dyn crate::byte_source::ByteSource,
+    total_bytes: u64,
+    description: &str,
+) -> Result<()> {
+    match source.indexed_read_budget() {
+        Some(budget) => require_within_indexed_read_budget(total_bytes, budget, description),
+        None => Ok(()),
+    }
+}
+
+/// The most bytes one indexed read may take from a remote source opened with `options`, or
+/// `None` when `--allow-remote-scan` lifts the cap.
+pub(crate) fn remote_indexed_read_budget(options: SourceOptions) -> Option<u64> {
+    (!options.allow_remote_scan).then_some(MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN)
+}
+
+/// The byte-count half of [`require_remote_indexed_read_budget`], for paths that are remote by
+/// construction (e.g. the remote summary fetch) and have no `ByteSource`.
+fn require_remote_read_budget_bytes(
     total_bytes: u64,
     options: SourceOptions,
     description: &str,
 ) -> Result<()> {
-    if options.allow_remote_scan || total_bytes <= MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN {
+    match remote_indexed_read_budget(options) {
+        Some(budget) => require_within_indexed_read_budget(total_bytes, budget, description),
+        None => Ok(()),
+    }
+}
+
+/// Refuses an indexed read of `total_bytes` that is over `budget`, naming the opt-in.
+fn require_within_indexed_read_budget(
+    total_bytes: u64,
+    budget: u64,
+    description: &str,
+) -> Result<()> {
+    if total_bytes <= budget {
         return Ok(());
     }
     bail!(
         "{description} would read {} (exceeds {} cap without --allow-remote-scan); {}",
         human_bytes(total_bytes),
-        human_bytes(MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN),
+        human_bytes(budget),
         remote_scan_opt_in_suffix()
     );
 }
 
-fn require_remote_scan_allowed(path: &Path, options: SourceOptions) -> Result<()> {
+pub(crate) fn require_remote_scan_allowed(path: &Path, options: SourceOptions) -> Result<()> {
     if options.allow_remote_scan {
         return Ok(());
     }
@@ -1540,6 +1541,22 @@ fn require_remote_scan_allowed(path: &Path, options: SourceOptions) -> Result<()
         "remote input {display} requires opt-in because this command must download or scan remote data; {}",
         remote_scan_opt_in_suffix()
     );
+}
+
+/// Errors when `source` may not be scanned: it has an indexed-read budget, so it is a remote
+/// opened without `--allow-remote-scan`. `reason` says why the scan is needed.
+pub(crate) fn require_remote_scan_for_linear(
+    source: &dyn crate::byte_source::ByteSource,
+    reason: &str,
+) -> Result<()> {
+    if source.indexed_read_budget().is_some() {
+        bail!(
+            "{}: {reason}; remote file requires a full scan; {}",
+            source.display_name(),
+            remote_scan_opt_in_suffix()
+        );
+    }
+    Ok(())
 }
 
 fn read_summary_from_remote(
@@ -1626,7 +1643,7 @@ fn read_summary_bytes_from_remote(
     }
     let summary_len = usize::try_from(footer_start - footer.summary_start)
         .context("remote summary section is too large to read on this platform")?;
-    require_remote_indexed_read_budget(summary_len as u64, options, "remote summary section")?;
+    require_remote_read_budget_bytes(summary_len as u64, options, "remote summary section")?;
 
     // `[summary_start, footer_start)` is the summary + summary offset region. The
     // portion at or after `tail.start` is already in the prefetched tail; only the
@@ -1822,29 +1839,6 @@ mod tests {
 
         super::ensure_distinct_local_input_output(&input, &output)
             .expect("missing input should be left to command open errors");
-    }
-
-    #[test]
-    fn stdin_input_is_spooled_to_temp_file_and_mapped() {
-        let (buffer, _) = summary_mcap_with_channel();
-        let mut reader = std::io::Cursor::new(buffer.clone());
-        let input = super::read_stdin_to_mapped_input(&mut reader).expect("stdin spool");
-        assert!(
-            matches!(input, super::InputData::TempMapped { .. }),
-            "non-empty stdin should be memory-mapped from a temp file, not buffered in RAM"
-        );
-        assert_eq!(input.as_slice(), buffer.as_slice());
-    }
-
-    #[test]
-    fn empty_stdin_input_falls_back_to_empty_buffer() {
-        let mut reader = std::io::Cursor::new(Vec::new());
-        let input = super::read_stdin_to_mapped_input(&mut reader).expect("empty stdin spool");
-        assert!(
-            matches!(input, super::InputData::Buffered(ref buf) if buf.is_empty()),
-            "empty stdin cannot be mmap'd and should fall back to an empty buffer"
-        );
-        assert!(input.as_slice().is_empty());
     }
 
     fn serve_http(body: &'static [u8], supports_ranges: bool) -> String {
@@ -2744,6 +2738,85 @@ mod tests {
     }
 
     #[test]
+    fn remote_byte_source_summary_errors_name_the_file_and_the_damage() {
+        let mut complete = Vec::new();
+        {
+            let mut writer =
+                mcap::Writer::new(std::io::Cursor::new(&mut complete)).expect("writer");
+            writer.finish().expect("finish");
+        }
+        let mut footerless = Vec::new();
+        footerless.extend_from_slice(mcap::MAGIC);
+        footerless.extend_from_slice(&[0; 40]);
+        footerless.extend_from_slice(mcap::MAGIC);
+        let cases: [(Vec<u8>, &str); 3] = [
+            (
+                b"hello remote, this is not an MCAP file".to_vec(),
+                "Input does not appear to be an MCAP file",
+            ),
+            (footerless, "MCAP file is missing its footer record"),
+            (
+                complete[..complete.len() - 30].to_vec(),
+                "MCAP file appears truncated or incomplete",
+            ),
+        ];
+        for (body, expected) in cases {
+            let url = serve_http(Box::leak(body.into_boxed_slice()), true);
+            let mut source = crate::byte_source::open_byte_source(
+                Path::new(&url),
+                super::SourceOptions::default(),
+            )
+            .expect("remote open");
+            let err = crate::byte_source::read_summary(source.as_mut())
+                .expect_err("damaged remote input should fail");
+            let message = format!("{err:#}");
+            assert!(
+                message.starts_with(&format!("failed to read {url}\n{expected}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_byte_source_summary_read_keeps_unknown_schema_errors_typed() {
+        // The summary repeats the channel but not its schema. Callers fall back to the raw
+        // summary records on this error, so it has to keep its type.
+        let mut body = Vec::new();
+        {
+            let mut writer = mcap::WriteOptions::new()
+                .repeat_schemas(false)
+                .create(std::io::Cursor::new(&mut body))
+                .expect("writer");
+            let schema_id = writer.add_schema("demo", "json", b"{}").expect("schema");
+            let channel_id = writer
+                .add_channel(schema_id, "/demo", "json", &BTreeMap::new())
+                .expect("channel");
+            writer
+                .write_to_known_channel(
+                    &mcap::records::MessageHeader {
+                        channel_id,
+                        sequence: 1,
+                        log_time: 1,
+                        publish_time: 1,
+                    },
+                    b"{}",
+                )
+                .expect("message");
+            writer.finish().expect("finish");
+        }
+        let url = serve_http(Box::leak(body.into_boxed_slice()), true);
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::default())
+                .expect("remote open");
+        let err = crate::byte_source::read_summary(source.as_mut())
+            .expect_err("summary without its schema should fail");
+        assert!(crate::parse::is_unknown_schema_error(&err), "{err:#}");
+        let attachments: Vec<mcap::records::AttachmentIndex> =
+            crate::parse::top_level_indexes(source.as_mut(), None).expect("lenient fallback");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
     fn remote_http_non_mcap_input_reports_not_mcap() {
         let url = serve_http(b"hello remote", true);
         let err = super::parse_mcap_from_path(Path::new(&url), super::SourceOptions::default())
@@ -2853,8 +2926,15 @@ mod tests {
         assert!(message.contains("Failed while fetching range from"));
     }
 
-    #[test]
-    fn remote_summary_read_requires_scan_for_oversized_summary_section() {
+    /// A file whose footer claims a summary section one byte over the no-opt-in budget. The
+    /// section itself is zeros; only the footer matters, since the cap must trigger before any
+    /// of it is fetched. Built once, since it is as large as the budget.
+    fn oversized_summary_body() -> &'static [u8] {
+        static BODY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BODY.get_or_init(build_oversized_summary_body)
+    }
+
+    fn build_oversized_summary_body() -> Vec<u8> {
         let len = usize::try_from(super::MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN)
             .expect("remote indexed budget should fit usize")
             + crate::parse::FOOTER_RECORD_AND_END_MAGIC_LEN
@@ -2870,8 +2950,37 @@ mod tests {
         body[footer_start + 17..footer_start + 25].copy_from_slice(&0u64.to_le_bytes());
         body[footer_start + 25..footer_start + 29].copy_from_slice(&0u32.to_le_bytes());
         body[len - mcap::MAGIC.len()..].copy_from_slice(mcap::MAGIC);
+        body
+    }
 
-        let url = serve_http(Box::leak(body.into_boxed_slice()), true);
+    #[test]
+    fn remote_summary_driver_requires_scan_for_oversized_summary_section() {
+        // open_byte_source plus the sans-io summary driver: the path a command takes once it
+        // reads a remote source by range. The cap must refuse before fetching the section.
+        let (url, requests) = serve_http_counting(oversized_summary_body(), true);
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::default())
+                .expect("remote open");
+        assert_eq!(
+            source.indexed_read_budget(),
+            Some(super::MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN)
+        );
+        let after_open = requests.load(Ordering::SeqCst);
+        let err = crate::byte_source::read_summary(source.as_mut())
+            .expect_err("oversized remote summary should require scan opt-in");
+        let message = format!("{err:#}");
+        assert!(message.contains("remote summary section"), "{message}");
+        assert!(message.contains("--allow-remote-scan"), "{message}");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            after_open,
+            "the cap must be decided from the prefetched footer without fetching the section"
+        );
+    }
+
+    #[test]
+    fn remote_summary_read_requires_scan_for_oversized_summary_section() {
+        let url = serve_http(oversized_summary_body(), true);
         let err =
             match super::try_open_remote_mcap(Path::new(&url), super::SourceOptions::default()) {
                 Ok(_) => panic!("oversized remote summary should require scan opt-in"),
@@ -2884,7 +2993,7 @@ mod tests {
 
     #[test]
     fn remote_indexed_read_budget_requires_scan_for_oversized_total() {
-        let err = super::require_remote_indexed_read_budget(
+        let err = super::require_remote_read_budget_bytes(
             super::MAX_REMOTE_INDEXED_BYTES_WITHOUT_SCAN + 1,
             super::SourceOptions::default(),
             "remote metadata records",
@@ -3265,5 +3374,176 @@ mod tests {
             .expect("non-range HTTP input should materialize with scan opt-in");
 
         assert!(parsed.channels.contains_key(&channel_id));
+    }
+
+    /// Summaryless, chunked, uncompressed fixture of `message_count` 1 KiB messages.
+    fn linear_mcap_without_summary(message_count: u32) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        {
+            let mut writer = mcap::WriteOptions::new()
+                .chunk_size(Some(16 * 1024))
+                .compression(None)
+                .emit_summary_records(false)
+                .emit_summary_offsets(false)
+                .create(std::io::Cursor::new(&mut buffer))
+                .expect("writer");
+            let schema_id = writer
+                .add_schema("demo_schema", "jsonschema", br#"{"type":"object"}"#)
+                .expect("schema");
+            let channel_id = writer
+                .add_channel(schema_id, "/demo", "json", &BTreeMap::new())
+                .expect("channel");
+            for sequence in 0..message_count {
+                writer
+                    .write_to_known_channel(
+                        &mcap::records::MessageHeader {
+                            channel_id,
+                            sequence,
+                            log_time: u64::from(sequence),
+                            publish_time: u64::from(sequence),
+                        },
+                        &[0u8; 1024],
+                    )
+                    .expect("write message");
+            }
+            writer.finish().expect("finish writer");
+        }
+        buffer
+    }
+
+    /// Scans every top-level record through `read_into`, the way the sans-io readers do.
+    fn count_remote_messages(source: &mut dyn crate::byte_source::ByteSource) -> usize {
+        let mut reader = mcap::sans_io::LinearReader::new();
+        let mut pos = 0u64;
+        let mut messages = 0usize;
+        while let Some(event) = reader.next_event() {
+            match event.expect("remote linear scan") {
+                mcap::sans_io::LinearReadEvent::ReadRequest(need) => {
+                    let buf = reader.insert(need);
+                    let n = source.read_into(pos, buf).expect("remote read_into");
+                    reader.notify_read(n);
+                    pos += n as u64;
+                }
+                mcap::sans_io::LinearReadEvent::Record { opcode, .. } => {
+                    if opcode == mcap::records::op::MESSAGE {
+                        messages += 1;
+                    }
+                }
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn opening_a_remote_for_a_scan_without_opt_in_makes_no_request() {
+        let body: &'static [u8] = Box::leak(linear_mcap_without_summary(10).into_boxed_slice());
+        let (url, requests) = serve_http_counting(body, true);
+        let err = crate::byte_source::open_byte_source_for_scan(
+            Path::new(&url),
+            super::SourceOptions::new(false),
+        )
+        .err()
+        .expect("remote scan should need the opt-in");
+        assert!(
+            err.to_string().contains("requires opt-in"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "refused before any request"
+        );
+    }
+
+    #[test]
+    fn remote_linear_scan_of_a_file_within_the_window_costs_one_request() {
+        // 600 x 1 KiB messages fit in the default window, so the first miss fetches the whole
+        // file and every later read is served from the window.
+        let body: &'static [u8] = Box::leak(linear_mcap_without_summary(600).into_boxed_slice());
+        assert!(body.len() < crate::byte_source::REMOTE_READ_AHEAD_BYTES);
+        let (url, requests) = serve_http_counting(body, true);
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::new(true))
+                .expect("remote open");
+        let after_open = requests.load(Ordering::SeqCst);
+
+        assert_eq!(count_remote_messages(source.as_mut()), 600);
+        let scan_requests = requests.load(Ordering::SeqCst) - after_open;
+        assert_eq!(
+            scan_requests,
+            1,
+            "expected one window fill for {} bytes",
+            body.len()
+        );
+    }
+
+    #[test]
+    fn remote_top_level_walk_reads_record_prefixes_through_the_window() {
+        // About 40 chunks, each followed by a message index, all within the default window. The
+        // walk skips every one of them, and the first miss fetches the window that serves the
+        // rest: a request per record prefix would cost dozens.
+        let body: &'static [u8] = Box::leak(linear_mcap_without_summary(600).into_boxed_slice());
+        assert!(body.len() < crate::byte_source::REMOTE_READ_AHEAD_BYTES);
+        let (url, requests) = serve_http_counting(body, true);
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::new(true))
+                .expect("remote open");
+        let after_open = requests.load(Ordering::SeqCst);
+
+        crate::byte_source::for_each_top_level_record_of(
+            source.as_mut(),
+            mcap::records::op::ATTACHMENT,
+            &[],
+            |_, _| Ok(()),
+        )
+        .expect("walk");
+        assert_eq!(requests.load(Ordering::SeqCst) - after_open, 1);
+    }
+
+    #[test]
+    fn remote_linear_scan_refills_window_across_boundaries() {
+        // Shrink the window so the scan refills it several times, including across record
+        // boundaries.
+        let body: &'static [u8] = Box::leak(linear_mcap_without_summary(600).into_boxed_slice());
+        let (url, requests) = serve_http_counting(body, true);
+        let reader = super::open_remote_range_reader(Path::new(&url))
+            .expect("remote open")
+            .expect("range support");
+        let mut source =
+            crate::byte_source::RemoteRangeSource::new(reader, super::SourceOptions::new(true));
+        let window = 64 * 1024;
+        source.set_read_ahead_bytes(window);
+        let after_open = requests.load(Ordering::SeqCst);
+
+        assert_eq!(count_remote_messages(&mut source), 600);
+        let scan_requests = requests.load(Ordering::SeqCst) - after_open;
+        let minimum = body.len().div_ceil(window);
+        assert!(
+            scan_requests >= minimum && scan_requests <= minimum + 2,
+            "expected about {minimum} window fills for {} bytes, got {scan_requests}",
+            body.len()
+        );
+    }
+
+    #[test]
+    fn remote_summary_read_reuses_prefetched_tail() {
+        let (buffer, channel_id) = summary_mcap_with_channel();
+        let body: &'static [u8] = Box::leak(buffer.into_boxed_slice());
+        let (url, requests) = serve_http_counting(body, true);
+        let mut source =
+            crate::byte_source::open_byte_source(Path::new(&url), super::SourceOptions::default())
+                .expect("remote open");
+        let after_open = requests.load(Ordering::SeqCst);
+        assert_eq!(after_open, 1, "open should cost exactly the tail prefetch");
+
+        let summary = crate::byte_source::read_summary(source.as_mut())
+            .expect("remote summary read")
+            .expect("summary should be present");
+        assert!(summary.channels.contains_key(&channel_id));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            after_open,
+            "the summary should be served from the prefetched tail without another request"
+        );
     }
 }

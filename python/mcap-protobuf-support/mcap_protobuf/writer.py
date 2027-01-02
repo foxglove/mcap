@@ -1,6 +1,6 @@
 import time
 from io import BufferedWriter
-from typing import IO, Any, Dict, Optional, Tuple, Union
+from typing import IO, Any, Dict, Optional, Set, Tuple, Union
 
 from mcap.well_known import MessageEncoding
 from mcap.writer import LIBRARY_IDENTIFIER as MCAP_LIBRARY_IDENTIFIER
@@ -8,7 +8,7 @@ from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
 from . import __version__
-from .schema import register_schema
+from .schema import build_file_descriptor_set, register_schema_with_data
 
 
 def _library_identifier():
@@ -35,7 +35,8 @@ class Writer:
             compression=compression,
             enable_crcs=enable_crcs,
         )
-        self._schemas: Dict[str, Tuple[int, str]] = {}
+        self._schemas: Dict[str, Tuple[str, bytes]] = {}
+        self._message_types: Dict[str, Set[Any]] = {}
         self._channels: Dict[str, int] = {}
         self._finished = False
         self._writer.start(profile=profile, library=_library_identifier())
@@ -54,20 +55,32 @@ class Writer:
         :param message: a Protobuf object to write into the MCAP.
         :param log_time: unix nanosecond timestamp of when this message was written to the MCAP.
         :param publish_time: unix nanosecond timestamp of when this message was originally
-            published.
+            published. Defaults to ``log_time`` if omitted.
         :param sequence: an optional sequence count for messages on this topic.
         """
-        msg_typename: str = type(message).DESCRIPTOR.full_name
+        msg_type = type(message)
         if topic in self._channels:
             channel_id = self._channels[topic]
-            schema_id, schema_name = self._schemas[topic]
-            if msg_typename != schema_name:
-                raise ValueError(
-                    f"topic '{topic}' has type {schema_name}, cannot write a {msg_typename}"
-                )
+            if msg_type not in self._message_types[topic]:
+                msg_typename: str = msg_type.DESCRIPTOR.full_name
+                schema_name, schema_data = self._schemas[topic]
+                if msg_typename != schema_name:
+                    raise ValueError(
+                        f"topic '{topic}' has type {schema_name}, cannot write a {msg_typename}"
+                    )
+                if (
+                    build_file_descriptor_set(msg_type).SerializeToString()
+                    != schema_data
+                ):
+                    raise ValueError(
+                        f"topic '{topic}' already registered a different schema definition "
+                        f"for {schema_name}"
+                    )
+                self._message_types[topic].add(msg_type)
         else:
-            schema_id = register_schema(self._writer, type(message))
-            self._schemas[topic] = (schema_id, msg_typename)
+            schema_id, schema_data = register_schema_with_data(self._writer, msg_type)
+            self._schemas[topic] = (msg_type.DESCRIPTOR.full_name, schema_data)
+            self._message_types[topic] = {msg_type}
             channel_id = self._writer.register_channel(
                 topic=topic,
                 message_encoding=MessageEncoding.Protobuf,
@@ -77,7 +90,7 @@ class Writer:
         if log_time is None:
             log_time = time.time_ns()
         if publish_time is None:
-            publish_time = time.time_ns()
+            publish_time = log_time
         self._writer.add_message(
             channel_id=channel_id,
             log_time=log_time,

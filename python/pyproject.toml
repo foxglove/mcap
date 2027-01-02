@@ -22,6 +22,7 @@ dev = [
     "genmsg",
     "genpy",
     "isort",
+    "numpy",
     "pyright",
     "pytest",
     "pyyaml",

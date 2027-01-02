@@ -380,6 +380,12 @@ export class McapIndexedReader<TReadOptions = unknown> {
    * upper bound (`endingAt` or `endingBefore`). The bounds resolve to a
    * half-open range `[start, end)`. `start > end` throws; `start == end` is a
    * valid empty range.
+   *
+   * Throws if the file's statistics count messages but there are no chunk indexes, for example
+   * because the file was written without chunks. Use `McapStreamReader` to read such a file.
+   * If such a file also has no Statistics record, no messages are returned.
+   *
+   * If a file has messages both inside and outside of chunks, only those in chunks are returned.
    */
   async *readMessages(
     args: {
@@ -408,6 +414,13 @@ export class McapIndexedReader<TReadOptions = unknown> {
       this.#messageEndTime,
     );
 
+    // Only messages in chunks are indexed. Say so rather than reading nothing from the file.
+    if (this.chunkIndexes.length === 0 && (this.statistics?.messageCount ?? 0n) > 0n) {
+      throw this.#errorWithLibrary(
+        "Cannot read messages because the file has no chunk indexes; use McapStreamReader instead",
+      );
+    }
+
     if (startingAt == undefined || endingAt == undefined) {
       return;
     }
@@ -419,6 +432,9 @@ export class McapIndexedReader<TReadOptions = unknown> {
         if (topics.includes(channel.topic)) {
           relevantChannels.add(channel.id);
         }
+      }
+      if (relevantChannels.size === 0) {
+        return;
       }
     }
 
@@ -453,11 +469,20 @@ export class McapIndexedReader<TReadOptions = unknown> {
     for (let cursor; (cursor = chunkCursors.peek()); ) {
       if (!cursor.hasMessageIndexes()) {
         // If we encounter a chunk whose message indexes have not been loaded yet, load them and re-organize the heap.
-        await cursor.loadMessageIndexes(this.#messageIndexReadable, readOptions);
+        const { chunkIndex } = cursor;
+        await cursor.loadMessageIndexes(this.#messageIndexReadable, readOptions, async () => {
+          const chunkView = await this.#loadChunkData(chunkIndex, {
+            validateCrcs: validateCrcs ?? true,
+            readOptions,
+          });
+          chunkViewCache.set(chunkIndex.chunkStartOffset, chunkView);
+          return chunkView;
+        });
         if (cursor.hasMoreMessages()) {
           chunkCursors.replace(cursor);
         } else {
           chunkCursors.pop();
+          chunkViewCache.delete(chunkIndex.chunkStartOffset);
         }
         continue;
       }
@@ -492,6 +517,11 @@ export class McapIndexedReader<TReadOptions = unknown> {
       if (record.logTime !== logTime) {
         throw this.#errorWithLibrary(
           `Message log time ${record.logTime} did not match message index entry (${logTime} at offset ${offset} in chunk at offset ${cursor.chunkIndex.chunkStartOffset})`,
+        );
+      }
+      if (relevantChannels && !relevantChannels.has(record.channelId)) {
+        throw this.#errorWithLibrary(
+          `A Message Index record must list only the messages on its own channel, but one for a different channel lists a message on channel ${record.channelId} (log time ${logTime}, offset ${offset} in chunk at offset ${cursor.chunkIndex.chunkStartOffset})`,
         );
       }
       yield record;
@@ -638,6 +668,11 @@ export class McapIndexedReader<TReadOptions = unknown> {
         throw this.#errorWithLibrary(`Unsupported compression ${chunk.compression}`);
       }
       buffer = decompress(buffer, chunk.uncompressedSize);
+    }
+    if (BigInt(buffer.byteLength) !== chunk.uncompressedSize) {
+      throw this.#errorWithLibrary(
+        `Incorrect chunk uncompressed size ${buffer.byteLength} (expected ${chunk.uncompressedSize})`,
+      );
     }
     if (chunk.uncompressedCrc !== 0 && options?.validateCrcs !== false) {
       const chunkCrc = crc32(buffer);

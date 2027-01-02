@@ -198,6 +198,42 @@ private:
   uint64_t size_ = 0;
 };
 
+namespace internal {
+
+/**
+ * @brief A growable byte buffer for building chunks.
+ */
+class MCAP_PUBLIC ByteBuffer {
+public:
+  ByteBuffer() = default;
+
+  ByteBuffer(const ByteBuffer&) = default;
+  ByteBuffer& operator=(const ByteBuffer&) = default;
+
+  ByteBuffer(ByteBuffer&& other) noexcept;
+  ByteBuffer& operator=(ByteBuffer&& other) noexcept;
+
+  void append(const std::byte* data, size_t n);
+  void reserve(size_t n);
+  void clear();
+
+  std::byte* data();
+  const std::byte* data() const;
+
+  size_t size() const;
+  bool empty() const;
+
+private:
+  MCAP_NOINLINE void growAndAppend(const std::byte* data, size_t n);
+
+  // Bytes past size_ are allocated but unused, so append() only resizes data_
+  // when it runs out of room.
+  std::vector<std::byte> data_;
+  size_t size_ = 0;
+};
+
+}  // namespace internal
+
 /**
  * @brief An abstract interface for writing Chunk data. Chunk data is buffered
  * in memory and written to disk as a single record, to support optimal
@@ -266,7 +302,7 @@ public:
   const std::byte* compressedData() const override;
 
 private:
-  std::vector<std::byte> buffer_;
+  internal::ByteBuffer buffer_;
 };
 
 #ifndef MCAP_COMPRESSION_NO_LZ4
@@ -288,7 +324,7 @@ public:
   const std::byte* compressedData() const override;
 
 private:
-  std::vector<std::byte> uncompressedBuffer_;
+  internal::ByteBuffer uncompressedBuffer_;
   std::vector<std::byte> compressedBuffer_;
   CompressionLevel compressionLevel_;
 };
@@ -314,7 +350,7 @@ public:
   const std::byte* compressedData() const override;
 
 private:
-  std::vector<std::byte> uncompressedBuffer_;
+  internal::ByteBuffer uncompressedBuffer_;
   std::vector<std::byte> compressedBuffer_;
   ZSTD_CCtx_s* zstdContext_ = nullptr;
 };
@@ -412,6 +448,21 @@ public:
   Status write(const Message& message);
 
   /**
+   * @brief Write a message to the output stream, gathering its payload from a
+   * list of buffers.
+   *
+   * The payload written is the concatenation of the spans in `payload`, in
+   * the given order.
+   *
+   * @param header Message header fields to add.
+   * @param payload Pointer to an array of spans making up the message
+   *   payload.
+   * @param payloadCount Number of spans in `payload`.
+   * @return A non-zero error code on failure.
+   */
+  Status write(const MessageHeader& header, const ByteSpan* payload, std::size_t payloadCount);
+
+  /**
    * @brief Write an attachment to the output stream.
    *
    * @param attachment Attachment to add. The `attachment.crc` will be
@@ -419,6 +470,23 @@ public:
    * @return A non-zero error code on failure.
    */
   Status write(Attachment& attachment);
+
+  /**
+   * @brief Write an attachment to the output stream, gathering its payload
+   * from a list of buffers.
+   *
+   * The payload written is the concatenation of the spans in `payload`, in
+   * the given order. A CRC covering `header` and `payload` is calculated
+   * and written to the output if configuration options allow CRC
+   * calculation.
+   *
+   * @param header Attachment header fields to add.
+   * @param payload Pointer to an array of spans making up the attachment
+   *   payload.
+   * @param payloadCount Number of spans in `payload`.
+   * @return A non-zero error code on failure.
+   */
+  Status write(const AttachmentHeader& header, const ByteSpan* payload, std::size_t payloadCount);
 
   /**
    * @brief Write a metadata record to the output stream.
@@ -458,7 +526,11 @@ public:
   static uint64_t write(IWritable& output, const Channel& channel);
   static uint64_t getRecordSize(const Message& message);
   static uint64_t write(IWritable& output, const Message& message);
+  static uint64_t write(IWritable& output, const MessageHeader& header, const ByteSpan* payload,
+                        std::size_t payloadCount);
   static uint64_t write(IWritable& output, const Attachment& attachment);
+  static uint64_t write(IWritable& output, const AttachmentHeader& header, const ByteSpan* payload,
+                        std::size_t payloadCount, uint32_t crc);
   static uint64_t write(IWritable& output, const Metadata& metadata);
   static uint64_t write(IWritable& output, const Chunk& chunk);
   static uint64_t write(IWritable& output, const MessageIndex& index);
@@ -499,7 +571,7 @@ private:
   std::vector<ChunkIndex> chunkIndex_;
   Statistics statistics_{};
   std::unordered_set<SchemaId> writtenSchemas_;
-  std::unordered_map<ChannelId, MessageIndex> currentMessageIndex_;
+  std::vector<MessageIndex> currentMessageIndex_;
   Timestamp currentChunkStart_ = MaxTime;
   Timestamp currentChunkEnd_ = 0;
   Compression compression_ = Compression::None;
@@ -509,6 +581,8 @@ private:
   IWritable& getOutput();
   IChunkWriter* getChunkWriter();
   void writeChunk(IWritable& output, IChunkWriter& chunkData);
+  Status writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
+                         std::size_t payloadCount, uint32_t& crc);
 };
 
 }  // namespace mcap

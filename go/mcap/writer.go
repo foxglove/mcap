@@ -442,6 +442,9 @@ func (w *Writer) WriteDataEnd(e *DataEnd) error {
 }
 
 // WriteChunkWithIndexes writes a chunk record with the associated message indexes to the output.
+// It counts the chunk in the statistics. The statistics' message counts and time range are
+// maintained by WriteMessage, so a caller that passes in a chunk built elsewhere must set them
+// on Statistics itself.
 func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex) error {
 	if c.UncompressedSize == 0 {
 		return nil
@@ -511,13 +514,6 @@ func (w *Writer) WriteChunkWithIndexes(c *Chunk, messageIndexes []*MessageIndex)
 	})
 
 	w.Statistics.ChunkCount++
-
-	if w.Statistics.MessageStartTime == 0 || c.MessageStartTime < w.Statistics.MessageStartTime {
-		w.Statistics.MessageStartTime = c.MessageStartTime
-	}
-	if c.MessageEndTime > w.Statistics.MessageEndTime {
-		w.Statistics.MessageEndTime = c.MessageEndTime
-	}
 
 	return nil
 }

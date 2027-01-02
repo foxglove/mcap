@@ -5,12 +5,9 @@
 
 import { open, stat } from "fs/promises";
 
-import {
-  McapIndexedReader,
-  McapStreamReader,
-} from "../../typescript/core/src/index.ts";
-import { FileHandleReadable } from "../../typescript/nodejs/src/index.ts";
-import { loadDecompressHandlers } from "../../typescript/support/src/decompressHandlers.ts";
+import { McapIndexedReader, McapStreamReader } from "@mcap/core";
+import { FileHandleReadable } from "@mcap/nodejs";
+import { loadDecompressHandlers } from "@mcap/support";
 
 async function main(): Promise<number> {
   if (process.argv.length < 3 || process.argv.length > 7) {
@@ -42,20 +39,21 @@ async function main(): Promise<number> {
       decompressHandlers,
     });
 
+    // Half-open [startingAt, endingBefore) bounds, matching the other languages' benches.
     const readArgs: {
       topics?: string[];
-      startTime?: bigint;
-      endTime?: bigint;
+      startingAt?: bigint;
+      endingBefore?: bigint;
     } = {};
     if (filter === "topic") {
       readArgs.topics = ["/imu"];
     } else if (filter === "timerange") {
-      readArgs.startTime = 3000000000n;
-      readArgs.endTime = 5000000000n;
+      readArgs.startingAt = 3000000000n;
+      readArgs.endingBefore = 5000000000n;
     } else if (filter === "topic_timerange") {
       readArgs.topics = ["/lidar"];
-      readArgs.startTime = 4000000000n;
-      readArgs.endTime = 6000000000n;
+      readArgs.startingAt = 4000000000n;
+      readArgs.endingBefore = 6000000000n;
     }
 
     for await (const message of reader.readMessages(readArgs)) {

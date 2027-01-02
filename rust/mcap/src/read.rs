@@ -173,7 +173,10 @@ pub fn parse_record(op: u8, body: &[u8]) -> McapResult<records::Record<'_>> {
             let data_len = c.read_u64::<LE>()?;
             let header_len = c.position() as usize;
 
-            let mut data = &body[header_len..body.len() - 4];
+            // Leave room for the trailing CRC. If the record is too short to have one,
+            // reading it below returns an error.
+            let rest = &body[header_len..];
+            let mut data = &rest[..rest.len().saturating_sub(4)];
             if data_len > data.len() as u64 {
                 return Err(McapError::BadAttachmentLength {
                     header: data_len,
@@ -713,16 +716,8 @@ impl Summary {
         mcap: &'a [u8],
         index: &records::ChunkIndex,
     ) -> McapResult<impl Iterator<Item = McapResult<Message<'a>>> + 'a> {
-        let end = (index.chunk_start_offset + index.chunk_length) as usize;
-        if mcap.len() < end {
-            return Err(McapError::BadIndex);
-        }
-
         // Get the chunk (as a header and its data) out of the file at the given offset.
-        let chunk_record_buf = &mcap[(index.chunk_start_offset as usize)
-            + 9 // opcode + record length
-            ..end];
-        let chunk = parse_record(op::CHUNK, chunk_record_buf);
+        let chunk = parse_record(op::CHUNK, indexed_chunk(mcap, index)?);
 
         let (h, d) = match chunk {
             Ok(records::Record::Chunk { header, data }) => (header, data),
@@ -789,20 +784,19 @@ impl Summary {
         let mut indexes = HashMap::new();
 
         for (channel_id, offset) in &index.message_index_offsets {
-            let offset = *offset as usize;
-
             // Message indexes are at least 15 bytes:
             const MIN_MESSAGE_INDEX_BYTES: usize = 1  // opcode
                                                  + 8  // record length
                                                  + 2  // channel ID
                                                  + 4; // records array length
 
-            if mcap.len() < offset + MIN_MESSAGE_INDEX_BYTES {
-                return Err(McapError::BadIndex);
-            }
-
             // Get the MessageIndex out of the file at the given offset.
-            let mut reader = LinearReader::sans_magic(&mcap[offset..]);
+            let message_index_buf = usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| mcap.get(offset..))
+                .filter(|buf| buf.len() >= MIN_MESSAGE_INDEX_BYTES)
+                .ok_or(McapError::BadIndex)?;
+            let mut reader = LinearReader::sans_magic(message_index_buf);
             let index = match reader.next().ok_or(McapError::BadIndex)? {
                 Ok(records::Record::MessageIndex(i)) => i,
                 Ok(_other_record) => return Err(McapError::BadIndex),
@@ -846,16 +840,7 @@ impl Summary {
         message: &records::MessageIndexEntry,
     ) -> McapResult<Message<'_>> {
         // Get the chunk (as a header and its data) out of the file at the given offset.
-        let end = (index.chunk_start_offset + index.chunk_length) as usize;
-        if mcap.len() < end {
-            return Err(McapError::BadIndex);
-        }
-        let chunk = parse_record(
-            op::CHUNK,
-            &mcap[(index.chunk_start_offset) as usize
-                  + 9// opcode + record length
-                ..end],
-        );
+        let chunk = parse_record(op::CHUNK, indexed_chunk(mcap, index)?);
         let (h, d) = match chunk {
             Ok(records::Record::Chunk { header, data }) => (header, data),
             Ok(_other_record) => return Err(McapError::BadIndex),
@@ -918,17 +903,30 @@ impl Summary {
     }
 }
 
+/// Get the bytes an index points to, or [`McapError::BadIndex`] if they aren't all in the file.
+fn indexed_bytes(mcap: &[u8], offset: u64, length: u64) -> McapResult<&[u8]> {
+    let end = offset.checked_add(length).ok_or(McapError::BadIndex)?;
+    let start = usize::try_from(offset).map_err(|_| McapError::BadIndex)?;
+    let end = usize::try_from(end).map_err(|_| McapError::BadIndex)?;
+    mcap.get(start..end).ok_or(McapError::BadIndex)
+}
+
+/// Get the body of the chunk record with the given index.
+fn indexed_chunk<'a>(mcap: &'a [u8], index: &records::ChunkIndex) -> McapResult<&'a [u8]> {
+    const RECORD_HEADER_BYTES: usize = 1  // opcode
+                                     + 8; // record length
+
+    indexed_bytes(mcap, index.chunk_start_offset, index.chunk_length)?
+        .get(RECORD_HEADER_BYTES..)
+        .ok_or(McapError::BadIndex)
+}
+
 /// Read the attachment with the given index.
 pub fn attachment<'a>(
     mcap: &'a [u8],
     index: &records::AttachmentIndex,
 ) -> McapResult<Attachment<'a>> {
-    let end = (index.offset + index.length) as usize;
-    if mcap.len() < end {
-        return Err(McapError::BadIndex);
-    }
-
-    let mut reader = LinearReader::sans_magic(&mcap[index.offset as usize..end]);
+    let mut reader = LinearReader::sans_magic(indexed_bytes(mcap, index.offset, index.length)?);
     let (h, d) = match reader.next().ok_or(McapError::BadIndex)? {
         Ok(records::Record::Attachment { header, data, .. }) => (header, data),
         Ok(_other_record) => return Err(McapError::BadIndex),
@@ -951,12 +949,7 @@ pub fn attachment<'a>(
 
 /// Read the metadata with the given index.
 pub fn metadata(mcap: &[u8], index: &records::MetadataIndex) -> McapResult<records::Metadata> {
-    let end = (index.offset + index.length) as usize;
-    if mcap.len() < end {
-        return Err(McapError::BadIndex);
-    }
-
-    let mut reader = LinearReader::sans_magic(&mcap[index.offset as usize..end]);
+    let mut reader = LinearReader::sans_magic(indexed_bytes(mcap, index.offset, index.length)?);
     let m = match reader.next().ok_or(McapError::BadIndex)? {
         Ok(records::Record::Metadata(m)) => m,
         Ok(_other_record) => return Err(McapError::BadIndex),
@@ -975,6 +968,86 @@ pub fn metadata(mcap: &[u8], index: &records::MetadataIndex) -> McapResult<recor
 mod tests {
     use super::*;
     use crate::sans_io::message_reader::test_support::two_channel_mcap;
+
+    #[test]
+    fn malformed_indexes_are_errors() {
+        let file = two_channel_mcap(true);
+        let summary = Summary::read(&file).unwrap().unwrap();
+        let good = &summary.chunk_indexes[0];
+        let message = records::MessageIndexEntry {
+            log_time: 0,
+            offset: 0,
+        };
+
+        // (offset, length) pairs which are not a record in the file.
+        for (offset, length) in [
+            (good.chunk_start_offset, 5), // shorter than the opcode and the record length
+            (good.chunk_start_offset, u64::MAX),
+            (u64::MAX - 4, 18), // the end overflows
+            (u64::MAX, 0),
+            (file.len() as u64, 1),
+        ] {
+            let chunk = records::ChunkIndex {
+                chunk_start_offset: offset,
+                chunk_length: length,
+                ..good.clone()
+            };
+            assert!(
+                matches!(
+                    summary.stream_chunk(&file, &chunk).map(|_| ()),
+                    Err(McapError::BadIndex)
+                ),
+                "stream_chunk at {offset}, length {length}"
+            );
+            assert!(
+                matches!(
+                    summary.seek_message(&file, &chunk, &message),
+                    Err(McapError::BadIndex)
+                ),
+                "seek_message at {offset}, length {length}"
+            );
+        }
+
+        for offset in [u64::MAX, u64::MAX - 4, file.len() as u64 - 1] {
+            let mut chunk = good.clone();
+            for message_index_offset in chunk.message_index_offsets.values_mut() {
+                *message_index_offset = offset;
+            }
+            assert!(
+                matches!(
+                    summary.read_message_indexes(&file, &chunk),
+                    Err(McapError::BadIndex)
+                ),
+                "read_message_indexes at {offset}"
+            );
+        }
+
+        for (offset, length) in [(u64::MAX - 4, 18), (0, u64::MAX), (file.len() as u64, 1)] {
+            let index = records::AttachmentIndex {
+                offset,
+                length,
+                log_time: 0,
+                create_time: 0,
+                data_size: 0,
+                name: String::new(),
+                media_type: String::new(),
+            };
+            assert!(
+                matches!(attachment(&file, &index), Err(McapError::BadIndex)),
+                "attachment at {offset}, length {length}"
+            );
+
+            let index = records::MetadataIndex {
+                offset,
+                length,
+                name: String::new(),
+            };
+            assert!(
+                matches!(metadata(&file, &index), Err(McapError::BadIndex)),
+                "metadata at {offset}, length {length}"
+            );
+        }
+    }
 
     #[test]
     fn accumulator_seeded_from_summary_checks_chunk_definitions_against_it() {
@@ -1000,15 +1073,115 @@ mod tests {
             .add_channel(matching.clone())
             .expect("a matching redefinition is accepted");
 
-        // ...and rejected when it conflicts.
+        // ...and rejected when it conflicts, whether in its topic...
         let conflicting = records::Channel {
             topic: "/renamed".to_string(),
-            ..matching
+            ..matching.clone()
         };
         assert!(matches!(
             accumulator.add_channel(conflicting),
             Err(McapError::ConflictingChannels(topic)) if topic == "/renamed"
         ));
+
+        // ...or only in its metadata.
+        let conflicting = records::Channel {
+            metadata: BTreeMap::from([("key".to_string(), "changed".to_string())]),
+            ..matching
+        };
+        assert!(matches!(
+            accumulator.add_channel(conflicting),
+            Err(McapError::ConflictingChannels(topic)) if topic == summary_channel.topic
+        ));
+    }
+
+    /// An uncompressed chunk holding `records`, with no CRC to check.
+    fn uncompressed_chunk(records: Vec<u8>) -> (records::ChunkHeader, Vec<u8>) {
+        let header = records::ChunkHeader {
+            message_start_time: 0,
+            message_end_time: 0,
+            uncompressed_size: records.len() as u64,
+            uncompressed_crc: 0,
+            compression: String::new(),
+            compressed_size: records.len() as u64,
+        };
+        (header, records)
+    }
+
+    fn raw_record(opcode: u8, body: &[u8]) -> Vec<u8> {
+        let mut record = vec![opcode];
+        record.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        record.extend_from_slice(body);
+        record
+    }
+
+    /// A message record for channel 0 carrying `data`.
+    fn raw_message(data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u16.to_le_bytes()); // channel id
+        body.extend_from_slice(&0u32.to_le_bytes()); // sequence
+        body.extend_from_slice(&0u64.to_le_bytes()); // log time
+        body.extend_from_slice(&0u64.to_le_bytes()); // publish time
+        body.extend_from_slice(data);
+        raw_record(op::MESSAGE, &body)
+    }
+
+    #[test]
+    fn chunk_reader_ends_after_a_record_it_cannot_skip() {
+        // The first record claims far more bytes than the chunk holds, so the reader can never
+        // reach the message behind it.
+        let mut records = vec![op::CHANNEL];
+        records.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
+        records.extend_from_slice(&raw_message(b"hi"));
+        let (header, data) = uncompressed_chunk(records);
+
+        let mut reader = ChunkReader::new(header, &data).expect("chunk reader");
+        assert!(matches!(
+            reader.next(),
+            Some(Err(
+                McapError::UnexpectedEoc | McapError::RecordTooLarge { .. }
+            ))
+        ));
+        assert!(reader.next().is_none(), "the reader ends after the error");
+        assert!(reader.next().is_none(), "and stays ended");
+    }
+
+    #[test]
+    fn chunk_reader_continues_after_a_record_that_fails_to_parse() {
+        // A channel record whose body ends after the id, then a complete message.
+        let mut records = raw_record(op::CHANNEL, &[0, 0]);
+        records.extend_from_slice(&raw_message(b"hi"));
+        let (header, data) = uncompressed_chunk(records);
+
+        let mut reader = ChunkReader::new(header, &data).expect("chunk reader");
+        assert!(matches!(reader.next(), Some(Err(_))));
+        assert!(matches!(
+            reader.next(),
+            Some(Ok(Record::Message { data, .. })) if data.as_ref() == b"hi"
+        ));
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn truncated_attachment_record_is_an_error() {
+        for payload in [b"".as_slice(), b"payload"] {
+            // log_time, create_time, empty name, empty media_type, data length, data, CRC.
+            let mut body = vec![0; 24];
+            body.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            body.extend_from_slice(payload);
+            body.extend_from_slice(&0u32.to_le_bytes());
+
+            assert!(matches!(
+                parse_record(op::ATTACHMENT, &body),
+                Ok(Record::Attachment { data, crc: 0, .. }) if data.as_ref() == payload
+            ));
+            for len in 0..body.len() {
+                assert!(
+                    parse_record(op::ATTACHMENT, &body[..len]).is_err(),
+                    "{len} of {} bytes",
+                    body.len()
+                );
+            }
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ export function parseRecord(
     return undefined;
   }
   const start = reader.offset;
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- raw byte from the file; unknown opcodes reach the default case
   const opcode: Opcode = reader.uint8();
   const recordLength = reader.uint64();
 
@@ -116,7 +117,7 @@ function parseUnknown(
   recordLength: number,
   opcode: number,
 ): TypedMcapRecord {
-  const data = reader.u8ArrayBorrow(recordLength);
+  const data = reader.u8ArrayCopy(recordLength);
   return {
     type: "Unknown",
     opcode,

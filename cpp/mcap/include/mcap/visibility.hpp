@@ -37,3 +37,10 @@
 #  define MCAP_DIAGNOSTIC_POP _Pragma("GCC diagnostic pop")
 #  define MCAP_IGNORE_DEPRECATED _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"")
 #endif
+
+/** Keeps a function out of line, such as a rarely taken slow path. */
+#if defined(_MSC_VER)
+#  define MCAP_NOINLINE __declspec(noinline)
+#else
+#  define MCAP_NOINLINE __attribute__((noinline))
+#endif

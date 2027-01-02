@@ -1,6 +1,6 @@
 import time
 from io import BufferedWriter, BytesIO
-from typing import IO, Any, Dict, Optional, Union
+from typing import IO, Any, Dict, Optional, Tuple, Union
 
 from mcap.writer import LIBRARY_IDENTIFIER as MCAP_LIBRARY_IDENTIFIER
 from mcap.writer import CompressionType
@@ -27,8 +27,8 @@ class Writer:
             compression=compression,
             enable_crcs=enable_crcs,
         )
-        self.__schema_ids: Dict[str, int] = {}
-        self.__channel_ids: Dict[str, int] = {}
+        self.__schema_ids: Dict[Tuple[str, str], int] = {}
+        self.__channel_ids: Dict[Tuple[str, int], int] = {}
         self.__writer.start(profile="ros1", library=_library_identifier())
         self.__finished = False
 
@@ -60,23 +60,27 @@ class Writer:
             timestamp. Will default to ``log_time`` if not specified.
         :param sequence: An optional sequence number.
         """
-        if message._type not in self.__schema_ids:
+        # A ROS type name can refer to different definitions across recordings.
+        definition = message.__class__._full_text
+        schema_key = (message._type, definition)
+        schema_id = self.__schema_ids.get(schema_key)
+        if schema_id is None:
             schema_id = self.__writer.register_schema(
                 name=message._type,
-                data=message.__class__._full_text.encode(),
+                data=definition.encode(),
                 encoding="ros1msg",
             )
-            self.__schema_ids[message._type] = schema_id
-        schema_id = self.__schema_ids[message._type]
+            self.__schema_ids[schema_key] = schema_id
 
-        if topic not in self.__channel_ids:
+        channel_key = (topic, schema_id)
+        channel_id = self.__channel_ids.get(channel_key)
+        if channel_id is None:
             channel_id = self.__writer.register_channel(
                 topic=topic,
                 message_encoding="ros1",
                 schema_id=schema_id,
             )
-            self.__channel_ids[topic] = channel_id
-        channel_id = self.__channel_ids[topic]
+            self.__channel_ids[channel_key] = channel_id
 
         buffer = BytesIO()
         message.serialize(buffer)

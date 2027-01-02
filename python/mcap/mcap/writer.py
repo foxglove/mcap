@@ -27,15 +27,15 @@ from ._chunk_builder import ChunkBuilder
 from .data_stream import RecordBuilder
 from .opcode import Opcode
 from .records import (
+    MESSAGE_FIELDS_SIZE,
+    MESSAGE_RECORD,
     Attachment,
     AttachmentIndex,
     Channel,
-    Chunk,
     ChunkIndex,
     DataEnd,
     Footer,
     Header,
-    Message,
     Metadata,
     MetadataIndex,
     Schema,
@@ -44,6 +44,7 @@ from .records import (
 )
 
 MCAP0_MAGIC = struct.pack("<8B", 137, 77, 67, 65, 80, 48, 13, 10)
+_OPCODE_MESSAGE = int(Opcode.MESSAGE)
 LIBRARY_IDENTIFIER = f"mcap-python/{__version__}"
 
 
@@ -68,15 +69,19 @@ class Writer:
     """
     Writes MCAP data.
 
-    :param output: A filename or stream to write to.
+    :param output: A filename or blocking binary stream, including a pipe. Offsets are
+        relative to the start of the MCAP, so write all records through this writer.
     :param chunk_size: The maximum size of individual data chunks in a chunked file.
     :param compression: Compression to apply to chunk data, if any.
     :param index_types: Indexes to write to the file. See IndexType for possibilities.
-    :param repeat_channels: Repeat channel information at the end of the file.
-    :param repeat_schemas: Repeat schemas at the end of the file.
+    :param repeat_channels: Repeat channel information at the end of the file. The spec requires
+        this when chunk indexes or statistics are written, and some readers cannot read indexed
+        files without it.
+    :param repeat_schemas: Repeat schemas at the end of the file. The spec requires this when chunk
+        indexes are written, and some readers cannot read indexed files without it.
     :param use_chunking: Group data in chunks.
     :param use_statistics: Write statistics record.
-    :param use_summary_offsets: Write summary offset records.
+    :param use_summary_offsets: Write summary offset records if there are summary records.
     """
 
     def __init__(
@@ -94,13 +99,16 @@ class Writer:
         enable_data_crcs: bool = False,
     ):
         self.__should_close = False
+        self.__owned_buffer = None
         if isinstance(output, str):
             self.__stream = open(output, "wb")
             self.__should_close = True
         elif isinstance(output, RawIOBase):
-            self.__stream = BufferedWriter(output)
+            self.__owned_buffer = BufferedWriter(output)
+            self.__stream = self.__owned_buffer
         else:
             self.__stream = output
+        self.__offset = 0
         self.__record_builder = RecordBuilder()
         self.__attachment_indexes: list[AttachmentIndex] = []
         self.__metadata_indexes: list[MetadataIndex] = []
@@ -138,6 +146,8 @@ class Writer:
         elif self.__compression == CompressionType.ZSTD:
             if zstandard is None:
                 raise UnsupportedCompressionError("zstandard")
+            # One compressor for the whole file: its context is reused across chunks.
+            self.__zstd_compressor = zstandard.ZstdCompressor()
 
     def add_attachment(
         self, create_time: int, log_time: int, name: str, media_type: str, data: bytes
@@ -153,7 +163,7 @@ class Writer:
         :param data: Attachment data.
         """
         self.__flush()
-        offset = self.__stream.tell()
+        offset = self.__offset
         self.__statistics.attachment_count += 1
         attachment = Attachment(
             create_time=create_time,
@@ -169,7 +179,7 @@ class Writer:
                 length=self.__record_builder.count,
                 create_time=attachment.create_time,
                 log_time=attachment.log_time,
-                data_size=len(attachment.data),
+                data_size=memoryview(attachment.data).nbytes,  # cspell:disable-line
                 name=attachment.name,
                 media_type=attachment.media_type,
             )
@@ -196,30 +206,39 @@ class Writer:
             user-understood epoch (i.e unix epoch, robot boot time, etc.).
         :param data: Message data, to be decoded according to the schema of the channel.
         """
-        message = Message(
-            channel_id=channel_id,
-            log_time=log_time,
-            data=data,
-            publish_time=publish_time,
-            sequence=sequence,
-        )
-        if self.__statistics.message_count == 0:
-            self.__statistics.message_start_time = log_time
-        else:
-            self.__statistics.message_start_time = min(
-                log_time, self.__statistics.message_start_time
+        # Hot path: keep per-message work to one header pack and a few comparisons.
+        statistics = self.__statistics
+        if statistics.message_count == 0:
+            statistics.message_start_time = log_time
+        elif log_time < statistics.message_start_time:
+            statistics.message_start_time = log_time
+        if log_time > statistics.message_end_time:
+            statistics.message_end_time = log_time
+        statistics.channel_message_counts[channel_id] += 1
+        statistics.message_count += 1
+        chunk_builder = self.__chunk_builder
+        if chunk_builder is not None:
+            chunk_size = chunk_builder.add_message_fields(
+                channel_id, sequence, log_time, publish_time, data
             )
-        self.__statistics.message_end_time = max(
-            log_time, self.__statistics.message_end_time
-        )
-        self.__statistics.channel_message_counts[message.channel_id] += 1
-        self.__statistics.message_count += 1
-        if self.__chunk_builder:
-            self.__chunk_builder.add_message(message)
-            self.__maybe_finalize_chunk()
+            if chunk_size > self.__chunk_size:
+                self.__finalize_chunk()
         else:
-            message.write(self.__record_builder)
-            self.__flush()
+            # Unchunked: flush anything buffered (a channel, say), then write the record
+            # straight to the stream.
+            if self.__record_builder.count:
+                self.__flush()
+            # Byte count, not len(): len() counts elements for numpy and array.array.
+            header = MESSAGE_RECORD.pack(
+                _OPCODE_MESSAGE,
+                MESSAGE_FIELDS_SIZE + memoryview(data).nbytes,  # cspell:disable-line
+                channel_id,
+                sequence,
+                log_time,
+                publish_time,
+            )
+            self.__write_data(header)
+            self.__write_data(data)
 
     def add_metadata(self, name: str, data: Dict[str, str]):
         """
@@ -229,7 +248,7 @@ class Writer:
         :param data: Key-value metadata.
         """
         self.__flush()
-        offset = self.__stream.tell()
+        offset = self.__offset
         self.__statistics.metadata_count += 1
         metadata = Metadata(name=name, metadata=data)
         metadata.write(self.__record_builder)
@@ -246,11 +265,20 @@ class Writer:
         not close the underlying output stream.
         """
         self.__finalize_chunk()
+        # Unchunked channels and schemas are buffered until the next flush. Write them first so
+        # they are part of the data section CRC stored in the DataEnd record.
+        self.__flush()
+        # Schemas and channels registered since the last chunk was written have no message to
+        # share a chunk with, and a chunk with no messages is not written. Write them to the
+        # data section directly, so that they are not left out of it.
+        if self.__chunk_builder and self.__chunk_builder.count:
+            self.__write_data(self.__chunk_builder.end())
+            self.__chunk_builder.reset()
 
         DataEnd(self.__data_section_crc).write(self.__record_builder)
         self.__flush()
 
-        summary_start = self.__stream.tell()
+        summary_start = self.__offset
         summary_builder = RecordBuilder()
 
         if self.__repeat_schemas:
@@ -325,9 +353,12 @@ class Writer:
             )
 
         summary_offset_start = (
-            summary_start + summary_builder.count if self.__use_summary_offsets else 0
+            summary_start + summary_builder.count
+            if self.__use_summary_offsets and summary_builder.count
+            else 0
         )
-        if self.__use_summary_offsets:
+        # With no summary records, every group is empty and needs no offset.
+        if summary_offset_start:
             for offset in self.__summary_offsets:
                 offset.write(summary_builder)
 
@@ -348,7 +379,7 @@ class Writer:
                 summary_crc,
             )
 
-        self.__stream.write(summary_data)
+        self.__write(summary_data)
 
         Footer(
             summary_start=0 if summary_length == 0 else summary_start,
@@ -357,9 +388,12 @@ class Writer:
         ).write(self.__record_builder)
 
         self.__flush()
-        self.__stream.write(MCAP0_MAGIC)
+        self.__write(MCAP0_MAGIC)
         if self.__should_close:
             self.__stream.close()
+        elif self.__owned_buffer is not None:
+            # Flush our buffer and leave the caller's raw stream open.
+            self.__owned_buffer.detach()
 
     def register_channel(
         self,
@@ -384,7 +418,7 @@ class Writer:
             topic=topic,
             message_encoding=message_encoding,
             schema_id=schema_id,
-            metadata=metadata,
+            metadata=dict(metadata),
         )
         self.__channels[channel_id] = channel
         self.__statistics.channel_count += 1
@@ -425,17 +459,25 @@ class Writer:
         :param library: Free-form string for writer to specify its name, version, or other
             information for use in debugging.
         """
-        self.__stream.write(MCAP0_MAGIC)
+        self.__write(MCAP0_MAGIC)
         if self.__enable_data_crcs:
             self.__data_section_crc = zlib.crc32(MCAP0_MAGIC, self.__data_section_crc)
         Header(profile, library).write(self.__record_builder)
         self.__flush()
 
     def __flush(self):
-        data = self.__record_builder.end()
+        self.__write_data(self.__record_builder.end())
+
+    def __write(self, data: Union[bytes, bytearray]):
+        self.__stream.write(data)
+        # Byte count, not len(): unchunked message data can be a numpy array or array.array.
+        self.__offset += memoryview(data).nbytes  # cspell:disable-line
+
+    def __write_data(self, data: Union[bytes, bytearray]):
+        """Writes to the data section, keeping its CRC up to date."""
         if self.__enable_data_crcs:
             self.__data_section_crc = zlib.crc32(data, self.__data_section_crc)
-        self.__stream.write(data)
+        self.__write(data)
 
     def __finalize_chunk(self):
         if not self.__chunk_builder:
@@ -449,41 +491,53 @@ class Writer:
         chunk_data = self.__chunk_builder.end()
         if self.__compression == CompressionType.LZ4:
             compression = "lz4"
-            compressed_data: bytes = lz4.frame.compress(chunk_data)  # type: ignore
+            compressed_data = lz4.frame.compress(chunk_data)  # type: ignore
         elif self.__compression == CompressionType.ZSTD:
             compression = "zstd"
-            compressed_data: bytes = zstandard.compress(chunk_data)  # type: ignore
+            compressed_data = self.__zstd_compressor.compress(chunk_data)
         else:
             compression = ""
             compressed_data = chunk_data
-        chunk = Chunk(
-            compression=compression,
-            data=compressed_data,
-            message_start_time=self.__chunk_builder.message_start_time,
-            message_end_time=self.__chunk_builder.message_end_time,
-            uncompressed_crc=zlib.crc32(chunk_data) if self.__enable_crcs else 0,
-            uncompressed_size=len(chunk_data),
-        )
+        message_start_time = self.__chunk_builder.message_start_time
+        message_end_time = self.__chunk_builder.message_end_time
+        uncompressed_size = len(chunk_data)
+        uncompressed_crc = zlib.crc32(chunk_data) if self.__enable_crcs else 0
 
         self.__flush()
-        chunk_start_offset = self.__stream.tell()
-        chunk.write(self.__record_builder)
-        chunk_size = self.__record_builder.count
+        chunk_start_offset = self.__offset
+        # The chunk header goes through the record builder and the (large) data straight
+        # to the stream.
+        record_builder = self.__record_builder
+        compression_bytes = compression.encode()
+        header_length = 8 + 8 + 8 + 4 + 4 + len(compression_bytes) + 8
+        record_builder.write(
+            struct.pack("<BQ", Opcode.CHUNK, header_length + len(compressed_data))
+        )
+        record_builder.write8(message_start_time)
+        record_builder.write8(message_end_time)
+        record_builder.write8(uncompressed_size)
+        record_builder.write4(uncompressed_crc)
+        record_builder.write4(len(compression_bytes))
+        record_builder.write(compression_bytes)
+        record_builder.write8(len(compressed_data))
+        chunk_size = record_builder.count + len(compressed_data)
+        self.__flush()
+        self.__write_data(compressed_data)
 
         chunk_index = ChunkIndex(
-            message_start_time=chunk.message_start_time,
-            message_end_time=chunk.message_end_time,
+            message_start_time=message_start_time,
+            message_end_time=message_end_time,
             chunk_start_offset=chunk_start_offset,
             chunk_length=chunk_size,
             message_index_offsets={},
             message_index_length=0,
-            compression=chunk.compression,
+            compression=compression,
             compressed_size=len(compressed_data),
-            uncompressed_size=chunk.uncompressed_size,
+            uncompressed_size=uncompressed_size,
         )
 
         self.__flush()
-        message_index_start_offset = self.__stream.tell()
+        message_index_start_offset = self.__offset
 
         if self.__index_types & IndexType.MESSAGE:
             for id, index in self.__chunk_builder.message_indices.items():

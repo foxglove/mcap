@@ -200,7 +200,14 @@ public final class MCAPWriter {
   }
 
   private func _closeChunk() async {
-    guard let chunkBuilder = chunkBuilder, chunkBuilder.messageCount > 0 else {
+    guard let chunkBuilder = chunkBuilder else {
+      return
+    }
+    guard chunkBuilder.messageCount > 0 else {
+      // Schemas and channels added since the last chunk was written have no message to share a
+      // chunk with. Write them to the data section directly so that they are not lost.
+      buffer.append(chunkBuilder.buffer)
+      chunkBuilder.reset()
       return
     }
 
@@ -311,7 +318,8 @@ public final class MCAPWriter {
     }
 
     var summaryOffsetStart: UInt64 = 0
-    if options.useSummaryOffsets {
+    // With no summary records, every group is empty and needs no offset.
+    if options.useSummaryOffsets, _position() != summaryStart {
       summaryOffsetStart = _position()
       for record in summaryOffsets {
         record.serialize(to: &buffer)

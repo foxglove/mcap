@@ -82,6 +82,7 @@ export function buildPackedElementField(builder: Builder, json: PackedElementFie
   FbPackedElementField.startPackedElementField(builder);
   FbPackedElementField.addName(builder, name);
   FbPackedElementField.addOffset(builder, json.offset);
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- the two NumericType enums have the same values
   FbPackedElementField.addType(builder, json.type);
   return FbPackedElementField.endPackedElementField(builder);
 }

@@ -238,6 +238,9 @@ func getTopics(db *sql.DB) ([]topicsRecord, error) {
 			topics = append(topics, record)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read topics: %w", err)
+	}
 	return topics, nil
 }
 
@@ -262,6 +265,9 @@ func transformMessages(db *sql.DB, f func(*sql.Rows) error) error {
 			return err
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to read messages: %w", err)
+	}
 	return nil
 }
 
@@ -270,7 +276,7 @@ func DB3ToMCAP(w io.Writer,
 	opts *mcap.WriterOptions,
 	searchdirs []string,
 	callbacks ...func([]byte) error,
-) error {
+) (err error) {
 	topics, err := getTopics(db)
 	if err != nil {
 		return err
@@ -289,7 +295,12 @@ func DB3ToMCAP(w io.Writer,
 	if err != nil {
 		return err
 	}
-	defer writer.Close()
+	defer func() {
+		// Close writes the last chunk and the summary, so its error must not be lost.
+		if closeErr := writer.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 	err = writer.WriteHeader(&mcap.Header{
 		Profile: "ros2",
 	})
@@ -297,6 +308,7 @@ func DB3ToMCAP(w io.Writer,
 		return err
 	}
 	// for each topic, write a schema and channel info to the output.
+	channelIDs := make(map[uint16]bool, len(topics))
 	for i, t := range topics {
 		schemaID := uint16(i + 1)
 		schema, ok := schemas[t.typ]
@@ -326,6 +338,7 @@ func DB3ToMCAP(w io.Writer,
 		if err != nil {
 			return fmt.Errorf("failed to write channel info: %w", err)
 		}
+		channelIDs[t.id] = true
 	}
 	seq := make(map[uint16]uint32)
 	err = transformMessages(db, func(rows *sql.Rows) error {
@@ -339,6 +352,11 @@ func DB3ToMCAP(w io.Writer,
 		)
 		if err != nil {
 			return err
+		}
+		// getTopics skips topics that are not message topics, such as action
+		// topics, so their messages have no channel to be written to.
+		if !channelIDs[topicID] {
+			return nil
 		}
 		err = writer.WriteMessage(&mcap.Message{
 			ChannelID:   topicID,

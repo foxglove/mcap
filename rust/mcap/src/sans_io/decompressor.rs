@@ -49,6 +49,20 @@ pub trait Decompressor: Send {
     /// Called after each chunk, not before the first. On failure the error is returned and the
     /// instance stays registered.
     fn reset(&mut self) -> McapResult<()>;
+    /// Decodes a chunk that is fully in memory.
+    ///
+    /// `src` holds the chunk's whole compressed payload and `dst` is its declared uncompressed
+    /// size. Fills `dst` and stops there, so input past that point is never seen: an oversize
+    /// frame is truncated silently and a compressor's trailing checksum goes unverified. The
+    /// chunk's `uncompressed_crc` is the integrity check, and it is in a header the indexed
+    /// reader, the caller of this method, never sees. When `src` runs out before `dst` is full,
+    /// return an error: `dst` holds whatever the buffer held before, and the reader would parse
+    /// that as records. The default streams through [`decompress`](Self::decompress) and
+    /// reports that case as no progress; override it when the format has a cheaper whole-buffer
+    /// path, keeping those semantics. [`reset`](Self::reset) is still called afterwards.
+    fn decompress_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> McapResult<()> {
+        stream_chunk(self, src, dst)
+    }
     /// The chunk `compression` string this decompressor handles.
     ///
     /// Must be non-empty. An empty string means the chunk is not compressed, and registering this
@@ -87,15 +101,10 @@ impl Decompressors {
         Ok(())
     }
 
-    /// Decodes a chunk that is fully in memory into `dst`, then resets the decompressor.
+    /// Decodes a chunk that is fully in memory into `dst` through
+    /// [`Decompressor::decompress_chunk`], then resets the decompressor.
     ///
-    /// A `decompress` call that makes no progress is an error, since no more input can arrive.
     /// `reset` runs after a decompression error too, and the decompression error wins.
-    ///
-    /// Input past the point where `dst` is full is not passed on, per the [`Decompressor`]
-    /// contract and like the linear reader. An oversize frame is truncated silently and a
-    /// compressor's trailing checksum goes unverified; the chunk's `uncompressed_crc` is the
-    /// integrity check, and it is in a header the indexed reader never sees.
     pub(crate) fn decompress_chunk(
         &mut self,
         name: &str,
@@ -107,29 +116,20 @@ impl Decompressors {
             Some(i) => self.0[i].as_mut(),
             None => return Err(McapError::UnsupportedCompression(name.into())),
         };
+        // The size comes from the file, so check it before allocating.
+        if let Some(ratio) = max_compression_ratio(name) {
+            if uncompressed_size / ratio > src.len() {
+                return Err(McapError::DecompressionError(format!(
+                    "{} bytes of {name} data cannot decompress to {uncompressed_size} bytes",
+                    src.len()
+                )));
+            }
+        }
         dst.clear();
         dst.resize(uncompressed_size, 0);
-        let mut input_pos = 0;
-        let mut output_pos = 0;
-        let decompressed = (|| {
-            while output_pos < uncompressed_size {
-                let input = &src[input_pos..];
-                let output = &mut dst[output_pos..uncompressed_size];
-                let output_len = output.len();
-                let res = check_decompress_result(
-                    decompressor.decompress(input, output)?,
-                    input.len(),
-                    output_len,
-                )?;
-                if res.consumed == 0 && res.wrote == 0 {
-                    return Err(no_progress_error());
-                }
-                input_pos += res.consumed;
-                output_pos += res.wrote;
-            }
-            Ok(())
-        })();
-        decompressed.and(decompressor.reset())
+        decompressor
+            .decompress_chunk(src, dst)
+            .and(decompressor.reset())
     }
 
     /// Removes the decompressor named `name`, for a reader that streams a chunk across calls.
@@ -163,6 +163,46 @@ impl Decompressors {
     }
 }
 
+/// The most bytes that one compressed byte can decompress to, for the formats in the MCAP spec.
+fn max_compression_ratio(compression: &str) -> Option<usize> {
+    match compression {
+        // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
+        "zstd" => Some(128 * 1024 / 4),
+        // Each byte of a match length adds at most 255 bytes.
+        "lz4" => Some(255),
+        _ => None,
+    }
+}
+
+/// The default [`Decompressor::decompress_chunk`]: streams `src` through
+/// [`Decompressor::decompress`] until `dst` is full.
+///
+/// A call that makes no progress is an error, since no more input can arrive.
+pub(crate) fn stream_chunk<D: Decompressor + ?Sized>(
+    decompressor: &mut D,
+    src: &[u8],
+    dst: &mut [u8],
+) -> McapResult<()> {
+    let mut input_pos = 0;
+    let mut output_pos = 0;
+    while output_pos < dst.len() {
+        let input = &src[input_pos..];
+        let output = &mut dst[output_pos..];
+        let output_len = output.len();
+        let res = check_decompress_result(
+            decompressor.decompress(input, output)?,
+            input.len(),
+            output_len,
+        )?;
+        if res.consumed == 0 && res.wrote == 0 {
+            return Err(no_progress_error());
+        }
+        input_pos += res.consumed;
+        output_pos += res.wrote;
+    }
+    Ok(())
+}
+
 /// Rejects a [`DecompressResult`] that reports more bytes than the buffers it was given.
 pub(crate) fn check_decompress_result(
     result: DecompressResult,
@@ -179,4 +219,45 @@ pub(crate) fn check_decompress_result(
 
 pub(crate) fn no_progress_error() -> McapError {
     McapError::DecompressionError("decompressor made no progress".into())
+}
+
+#[cfg(all(test, feature = "zstd", feature = "lz4"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_impossible_uncompressed_size_is_rejected_before_it_is_allocated() {
+        for name in ["zstd", "lz4"] {
+            for size in [usize::MAX / 2, usize::MAX] {
+                let mut dst = Vec::new();
+                let err = Decompressors::builtin()
+                    .decompress_chunk(name, &[0; 100], &mut dst, size)
+                    .unwrap_err();
+                assert!(matches!(err, McapError::DecompressionError(_)), "{err:?}");
+                assert_eq!(dst.capacity(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_most_compressible_chunks_still_decompress() {
+        // Zeros come close to the highest ratio that each format allows.
+        let data = vec![0; 32 << 20];
+        let mut encoder = lz4::EncoderBuilder::new()
+            .level(12)
+            .build(Vec::new())
+            .unwrap();
+        std::io::Write::write_all(&mut encoder, &data).unwrap();
+        let chunks = [
+            ("lz4", encoder.finish().0),
+            ("zstd", zstd::encode_all(&data[..], 19).unwrap()),
+        ];
+        for (name, compressed) in chunks {
+            let mut dst = Vec::new();
+            Decompressors::builtin()
+                .decompress_chunk(name, &compressed, &mut dst, data.len())
+                .unwrap();
+            assert!(dst == data, "{name}");
+        }
+    }
 }

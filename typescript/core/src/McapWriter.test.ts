@@ -1,4 +1,5 @@
 import { crc32 } from "@foxglove/crc";
+import { describe, expect, it, vi } from "vitest";
 
 import McapByteReader from "./McapByteReader.ts";
 import { McapIndexedReader } from "./McapIndexedReader.ts";
@@ -39,6 +40,24 @@ describe("McapWriter", () => {
     expect(VERSION).toMatch(/^\d+\.\d+\.\d+/);
     expect(LIBRARY_IDENTIFIER).toBe(`mcap-typescript/${VERSION}`);
     expect(LIBRARY_IDENTIFIER).toMatch(/^mcap-typescript\/.+/);
+  });
+
+  it("reads back metadata keys that differ only by a leading U+FEFF", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer });
+    const metadata = new Map([
+      ["key", "value"],
+      ["\uFEFFkey", "\uFEFFvalue"],
+    ]);
+
+    await writer.start();
+    await writer.addMetadata({ name: "name", metadata });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    expect(await collect(reader.readMetadata())).toEqual([
+      { type: "Metadata", name: "name", metadata },
+    ]);
   });
 
   it("supports messages with logTime 0", async () => {
@@ -90,6 +109,7 @@ describe("McapWriter", () => {
         publishTime: 1n,
       },
     ]);
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- covers the deprecated alias
     await expect(collect(reader.readMessages({ endTime: 0n }))).resolves.toEqual([
       {
         type: "Message",
@@ -100,6 +120,7 @@ describe("McapWriter", () => {
         publishTime: 0n,
       },
     ]);
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- covers the deprecated alias
     await expect(collect(reader.readMessages({ startTime: 1n }))).resolves.toEqual([
       {
         type: "Message",
@@ -373,6 +394,148 @@ describe("McapWriter", () => {
         summaryStart: expect.any(BigInt) as bigint,
       },
     ]);
+  });
+
+  it("gives compressChunk an exact-size copy the callback may keep", async () => {
+    const inputs: Uint8Array[] = [];
+    const snapshots: Uint8Array[] = [];
+    const writer = new McapWriter({
+      writable: new TempBuffer(),
+      chunkSize: 1, // every message closes a chunk
+      compressChunk: (data) => {
+        inputs.push(data);
+        snapshots.push(data.slice());
+        return { compression: "", compressedData: data };
+      },
+    });
+    await writer.start();
+    const channelId = await writer.registerChannel({
+      topic: "test",
+      schemaId: 0,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    for (let i = 0; i < 3; i++) {
+      await writer.addMessage({
+        channelId,
+        sequence: i,
+        logTime: BigInt(i),
+        publishTime: BigInt(i),
+        data: new Uint8Array(64).fill(i + 1),
+      });
+    }
+    await writer.end();
+
+    expect(inputs).toHaveLength(3);
+    for (const [i, input] of inputs.entries()) {
+      // a private, exact-size backing buffer: safe to transfer or read via .buffer
+      expect(input.byteOffset).toBe(0);
+      expect(input.buffer.byteLength).toBe(input.byteLength);
+      // not overwritten by the chunks finalized after it
+      expect(input).toEqual(snapshots[i]);
+    }
+  });
+
+  it("indexes attachments and metadata added after messages without chunks", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer, useChunks: false });
+    await writer.start();
+    const channelId = await writer.registerChannel({
+      topic: "test",
+      schemaId: 0,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    await writer.addMessage({
+      channelId,
+      sequence: 0,
+      logTime: 0n,
+      publishTime: 0n,
+      data: new Uint8Array(),
+    });
+    await writer.addAttachment({
+      name: "attachment",
+      logTime: 0n,
+      createTime: 0n,
+      mediaType: "text/plain",
+      data: new TextEncoder().encode("foo"),
+    });
+    await writer.addMessage({
+      channelId,
+      sequence: 1,
+      logTime: 1n,
+      publishTime: 1n,
+      data: new Uint8Array(),
+    });
+    await writer.addMetadata({ name: "metadata", metadata: new Map([["key", "value"]]) });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    expect((await collect(reader.readAttachments())).map((a) => a.name)).toEqual(["attachment"]);
+    expect((await collect(reader.readMetadata())).map((m) => m.name)).toEqual(["metadata"]);
+  });
+
+  it("flushes unchunked records as they accumulate and keeps indexes and data section CRC correct", async () => {
+    const tempBuffer = new TempBuffer();
+    const writeSpy = vi.spyOn(tempBuffer, "write");
+    const writer = new McapWriter({ writable: tempBuffer, useChunks: false });
+    await writer.start();
+    const channelId = await writer.registerChannel({
+      topic: "test",
+      schemaId: 0,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    // Each message alone exceeds the 1 MiB write buffer, so every message is written out as it
+    // is added, exercising the mid-stream write path.
+    const writesBeforeMessages = writeSpy.mock.calls.length;
+    for (let i = 0; i < 3; i++) {
+      await writer.addMessage({
+        channelId,
+        sequence: i,
+        logTime: BigInt(i),
+        publishTime: BigInt(i),
+        data: new Uint8Array(1024 * 1024).fill(i),
+      });
+    }
+    expect(writeSpy.mock.calls.length - writesBeforeMessages).toBe(3);
+    // A small message stays buffered rather than being written out immediately
+    await writer.addMessage({
+      channelId,
+      sequence: 3,
+      logTime: 3n,
+      publishTime: 3n,
+      data: new Uint8Array([3]),
+    });
+    expect(writeSpy.mock.calls.length - writesBeforeMessages).toBe(3);
+    await writer.addAttachment({
+      name: "attachment",
+      logTime: 0n,
+      createTime: 0n,
+      mediaType: "text/plain",
+      data: new TextEncoder().encode("foo"),
+    });
+    await writer.addMetadata({ name: "metadata", metadata: new Map([["key", "value"]]) });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    expect(reader.dataSectionCrc).toEqual(
+      crc32(tempBuffer.get().slice(0, Number(reader.dataEndOffset))),
+    );
+    expect((await collect(reader.readAttachments())).map((a) => a.name)).toEqual(["attachment"]);
+    expect((await collect(reader.readMetadata())).map((m) => m.name)).toEqual(["metadata"]);
+    // unchunked messages are only visible to a streaming read
+    const messages = readAsMcapStream(tempBuffer.get()).filter((rec) => rec.type === "Message");
+    expect(messages.map((rec) => rec.data.byteLength)).toEqual([
+      1024 * 1024,
+      1024 * 1024,
+      1024 * 1024,
+      1,
+    ]);
+    // (avoid toEqual on the full arrays, which is very slow for 1 MiB typed arrays)
+    messages.forEach((rec, i) => {
+      expect(rec.data.every((byte) => byte === i)).toBe(true);
+    });
   });
 
   it("supports append mode", async () => {

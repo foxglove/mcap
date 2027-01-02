@@ -73,6 +73,8 @@ private func readStreamed(file: FileHandle) throws -> Data {
       }
     }
   }
+  reader.end()
+  _ = try reader.nextRecord()
   let data = try JSONSerialization.data(withJSONObject: ["records": records.map(toJson)], options: .prettyPrinted)
   return data
 }

@@ -5,11 +5,11 @@ sidebar_position: 1
 
 # MCAP Format Specification
 
-[compression_formats]: ./registry.md#well-known-compression-formats
-[message_encodings]: ./registry.md#well-known-message-encodings
-[schema_encodings]: ./registry.md#well-known-schema-encodings
-[profiles]: ./registry.md#well-known-profiles
-[feature_explanations]: ./notes.md#feature-explanations
+[compression_formats]: ./registry.md#compression-formats
+[message_encodings]: ./registry.md#message-encodings
+[schema_encodings]: ./registry.md#schema-encodings
+[profiles]: ./registry.md#profiles
+[feature_explanations]: ./notes.md
 
 ## Overview
 
@@ -18,6 +18,10 @@ MCAP is a modular container file format for recording timestamped [pub/sub](http
 MCAP files are designed to work well under various workloads, resource constraints, and durability requirements.
 
 A [Kaitai Struct](http://kaitai.io) description for the MCAP format is provided at [mcap.ksy](https://github.com/foxglove/mcap/blob/main/website/docs/spec/mcap.ksy).
+
+## Media Type
+
+The registered [media type](https://en.wikipedia.org/wiki/Media_type) for MCAP files is [`application/vnd.mcap`](https://www.iana.org/assignments/media-types/application/vnd.mcap), and the file extension is `.mcap`. Applications that transfer MCAP files over protocols carrying a media type, such as HTTP, should use this value.
 
 ## File Structure
 
@@ -257,6 +261,8 @@ Attachment records must not appear within a chunk.
 | 4 + N | media_type  | String                       | [Media type](https://en.wikipedia.org/wiki/Media_type) (e.g "text/plain").                                               |
 | 8 + N | data        | uint64 length-prefixed Bytes | Attachment data.                                                                                                         |
 | 4     | crc         | uint32                       | CRC32 checksum of preceding fields in the record. A value of zero indicates that CRC validation should not be performed. |
+
+The `media_type` field should use a registered media type where one exists.
 
 ### Metadata (op=0x0C)
 

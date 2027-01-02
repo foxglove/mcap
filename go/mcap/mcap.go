@@ -328,12 +328,20 @@ type Info struct {
 	Footer            *Footer
 }
 
-// ChannelCounts counts the number of messages on each channel in an Info.
+// ChannelCounts counts the number of messages on each topic in an Info, adding up the channels
+// that share a topic. The result is empty if the file has no Statistics record, and leaves out
+// counts for channels that have no Channel record in the summary section.
 func (i *Info) ChannelCounts() map[string]uint64 {
 	counts := make(map[string]uint64)
+	if i.Statistics == nil {
+		return counts
+	}
 	for k, v := range i.Statistics.ChannelMessageCounts {
 		channel := i.Channels[k]
-		counts[channel.Topic] = v
+		if channel == nil {
+			continue
+		}
+		counts[channel.Topic] += v
 	}
 	return counts
 }

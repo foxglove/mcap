@@ -6,8 +6,7 @@ use anyhow::{bail, Context, Result};
 use regex::Regex;
 
 use crate::cli::{
-    parse_timestamp_or_nanos, CommonRewriteArgs, CompressionFormat, FilterCommand, MessageOrder,
-    SortCommand,
+    CommonRewriteArgs, CompressionFormat, FilterCommand, MessageOrder, SortCommand, TimeRangeArgs,
 };
 
 #[derive(Debug, Clone)]
@@ -17,12 +16,7 @@ pub(crate) struct RewriteOptions {
     pub(crate) include_topic_regex: Vec<String>,
     pub(crate) exclude_topic_regex: Vec<String>,
     pub(crate) last_per_channel_topic_regex: Vec<String>,
-    pub(crate) start: Option<String>,
-    pub(crate) start_secs: u64,
-    pub(crate) start_nsecs: u64,
-    pub(crate) end: Option<String>,
-    pub(crate) end_secs: u64,
-    pub(crate) end_nsecs: u64,
+    pub(crate) time_range: TimeRangeArgs,
     pub(crate) include_metadata: bool,
     pub(crate) include_attachments: bool,
     pub(crate) compression: Option<mcap::Compression>,
@@ -48,12 +42,7 @@ impl From<&CommonRewriteArgs> for RewriteOptions {
             include_topic_regex: Vec::new(),
             exclude_topic_regex: Vec::new(),
             last_per_channel_topic_regex: Vec::new(),
-            start: None,
-            start_secs: 0,
-            start_nsecs: 0,
-            end: None,
-            end_secs: 0,
-            end_nsecs: 0,
+            time_range: TimeRangeArgs::default(),
             include_metadata: true,
             include_attachments: true,
             compression: Some(mcap::Compression::Zstd),
@@ -71,12 +60,7 @@ impl From<&FilterCommand> for RewriteOptions {
             include_topic_regex: args.include_topic_regex.clone(),
             exclude_topic_regex: args.exclude_topic_regex.clone(),
             last_per_channel_topic_regex: args.last_per_channel_topic_regex.clone(),
-            start: args.start.clone(),
-            start_secs: args.start_secs,
-            start_nsecs: args.start_nsecs,
-            end: args.end.clone(),
-            end_secs: args.end_secs,
-            end_nsecs: args.end_nsecs,
+            time_range: args.time_range.clone(),
             include_metadata: !args.exclude_metadata,
             include_attachments: !args.exclude_attachments,
             compression: args
@@ -137,16 +121,8 @@ pub(crate) struct ResolvedOptions {
 }
 
 pub(crate) fn resolve_options(args: &RewriteOptions) -> Result<ResolvedOptions> {
-    let start = parse_timestamp_args(args.start.as_deref(), args.start_nsecs, args.start_secs)
-        .context("invalid start")?;
-    let mut end = parse_timestamp_args(args.end.as_deref(), args.end_nsecs, args.end_secs)
-        .context("invalid end")?;
-    if end == 0 {
-        end = u64::MAX;
-    }
-    if end < start {
-        bail!("invalid time range query, end-time is before start-time");
-    }
+    let (start, end) = args.time_range.resolve()?;
+    let end = end.unwrap_or(u64::MAX);
 
     if !args.include_topic_regex.is_empty() && !args.exclude_topic_regex.is_empty() {
         bail!("can only use one of --include-topic-regex and --exclude-topic-regex");
@@ -170,26 +146,6 @@ pub(crate) fn resolve_options(args: &RewriteOptions) -> Result<ResolvedOptions> 
         include_crc: args.include_crc,
         order: args.order,
     })
-}
-
-fn parse_timestamp_args(
-    date_or_nanos: Option<&str>,
-    nanoseconds: u64,
-    seconds: u64,
-) -> Result<u64> {
-    // Preserve timestamp precedence:
-    // --start/--end (string RFC3339 or nanos) > --*-nsecs > --*-secs.
-    // --*-secs and --*-nsecs are mutually exclusive via clap's conflicts_with.
-    // If both somehow arrive, this precedence order still applies as a fallback.
-    if let Some(value) = date_or_nanos {
-        return parse_timestamp_or_nanos(value);
-    }
-    if nanoseconds != 0 {
-        return Ok(nanoseconds);
-    }
-    seconds
-        .checked_mul(1_000_000_000)
-        .context("seconds timestamp overflows nanoseconds")
 }
 
 fn compile_matchers(regex_strings: &[String]) -> Result<Vec<Regex>> {
@@ -233,6 +189,7 @@ mod tests {
     use super::{build_filter_options, include_topic, ResolvedOptions, RewriteOptions};
     use crate::cli::{
         CommonRewriteArgs, CompressionFormat, FilterCommand, MessageOrder, SortCommand,
+        TimeRangeArgs,
     };
 
     fn default_filter_command() -> FilterCommand {
@@ -247,12 +204,7 @@ mod tests {
             include_topic_regex: Vec::new(),
             exclude_topic_regex: Vec::new(),
             last_per_channel_topic_regex: Vec::new(),
-            start: None,
-            start_secs: 0,
-            start_nsecs: 0,
-            end: None,
-            end_secs: 0,
-            end_nsecs: 0,
+            time_range: TimeRangeArgs::default(),
             exclude_metadata: false,
             exclude_attachments: false,
             include_metadata: false,
@@ -276,16 +228,16 @@ mod tests {
     }
 
     #[test]
-    fn build_filter_options_parses_timestamps_with_precedence() {
+    fn build_filter_options_accepts_exact_timestamps() {
         let mut args = default_filter_command();
-        args.start = Some("10".to_string());
-        args.start_nsecs = 50;
-        args.start_secs = 2;
-        args.end_nsecs = 200;
-        args.end_secs = 1;
+        args.time_range.start = Some("250ms".to_string());
+        args.time_range.end = Some("1.5".to_string());
         let opts = build_filter_options(&args).expect("options");
-        assert_eq!(opts.start, 10);
-        assert_eq!(opts.end, 200);
+        assert_eq!((opts.start, opts.end), (250_000_000, 1_500_000_000));
+
+        args.time_range.end = Some("0ns".to_string());
+        let opts = build_filter_options(&args).expect("options");
+        assert_eq!(opts.end, u64::MAX);
     }
 
     #[test]

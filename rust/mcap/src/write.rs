@@ -55,6 +55,18 @@ enum WriteMode<W: Write + Seek> {
     Failed(W),
 }
 
+impl<W: Write + Seek> WriteMode<W> {
+    /// Peels away all the layers of the writer to get the underlying stream.
+    fn into_inner(self) -> W {
+        match self {
+            WriteMode::Raw(w) => w.finalize().0,
+            WriteMode::Attachment(w) => w.writer.finalize().0.finalize().0,
+            WriteMode::Chunk(w) => w.compressor.finalize().0.into_inner().finalize().0.inner,
+            WriteMode::Failed(w) => w,
+        }
+    }
+}
+
 #[derive(EnumSetType, Debug)]
 pub enum PrivateRecordOptions {
     /// If set and chunking is enabled, the private record will be written into a chunk. Otherwise, the record will be written directly to the file.
@@ -537,7 +549,7 @@ impl<W: Write + Seek> Writer<W> {
             self.next_schema_id += 1;
         }
         let id = self.next_schema_id;
-        self.next_schema_id += 1;
+        self.next_schema_id = self.next_schema_id.saturating_add(1);
         self.write_schema(Schema {
             id,
             name: name.into(),
@@ -629,9 +641,9 @@ impl<W: Write + Seek> Writer<W> {
             data: schema.data,
         };
         if self.options.use_chunks {
-            self.start_chunk()?.write_record(&record)
+            self.write_in_chunk(|c| c.write_record(&record))
         } else {
-            Ok(write_record(&mut self.finish_chunk()?, &record)?)
+            self.write_raw(|w| Ok(write_record(w, &record)?))
         }
     }
 
@@ -673,7 +685,7 @@ impl<W: Write + Seek> Writer<W> {
             self.next_channel_id += 1;
         }
         let id = self.next_channel_id;
-        self.next_channel_id += 1;
+        self.next_channel_id = self.next_channel_id.saturating_add(1);
         self.write_channel(records::Channel {
             id,
             schema_id,
@@ -762,16 +774,38 @@ impl<W: Write + Seek> Writer<W> {
     fn write_channel(&mut self, channel: records::Channel) -> McapResult<()> {
         let record = Record::Channel(channel);
         if self.options.use_chunks {
-            self.start_chunk()?.write_record(&record)
+            self.write_in_chunk(|c| c.write_record(&record))
         } else {
-            Ok(write_record(self.finish_chunk()?, &record)?)
+            self.write_raw(|w| Ok(write_record(w, &record)?))
         }
     }
 
-    /// Write the given message (and its provided channel, if not already added).
-    /// The provided channel ID and schema ID will be used as IDs in the resulting MCAP.
+    /// Write the given message, adding its channel (and schema) the first time its channel ID is
+    /// seen. The provided channel ID and schema ID will be used as IDs in the resulting MCAP.
+    ///
+    /// If the channel ID is already known from an earlier `write`, [`Self::add_channel`], or
+    /// [`Self::add_channel_with_id`], the message is written to that channel without comparing its
+    /// channel or schema content. When combining sources whose IDs may collide, remap them to
+    /// distinct IDs before writing.
+    ///
+    /// Returns [`McapError::ConflictingSchemas`] if a new channel's schema ID is already used by a
+    /// schema with different content.
     pub fn write(&mut self, message: &Message) -> McapResult<()> {
-        if let Some(schema) = message.channel.schema.as_ref() {
+        if !self.all_channel_ids.contains_key(&message.channel.id) {
+            self.add_message_channel(&message.channel)?;
+        }
+        let header = MessageHeader {
+            channel_id: message.channel.id,
+            sequence: message.sequence,
+            log_time: message.log_time,
+            publish_time: message.publish_time,
+        };
+        self.write_to_known_channel(&header, &message.data)
+    }
+
+    /// Adds a channel whose ID is not yet known, and its schema if the schema ID is also new.
+    fn add_message_channel(&mut self, channel: &Channel) -> McapResult<()> {
+        if let Some(schema) = channel.schema.as_ref() {
             let content = SchemaContent {
                 name: Cow::Borrowed(&schema.name),
                 encoding: Cow::Borrowed(&schema.encoding),
@@ -781,9 +815,7 @@ impl<W: Write + Seek> Writer<W> {
             match self.all_schema_ids.entry(schema.id) {
                 Entry::Occupied(other) => {
                     // ensure that this message schema does not conflict with the existing one's content
-                    let canonical_schema_id = canonical_schema_id
-                        .expect("all values in all_schema_ids should be canonical schema IDs");
-                    if *other.get() != *canonical_schema_id {
+                    if canonical_schema_id != Some(other.get()) {
                         return Err(McapError::ConflictingSchemas(schema.name.clone()));
                     }
                 }
@@ -801,57 +833,33 @@ impl<W: Write + Seek> Writer<W> {
                 }
             }
         }
-        let schema_id = match message.channel.schema.as_ref() {
-            None => 0,
-            Some(schema) => schema.id,
-        };
+        let schema_id = channel.schema.as_ref().map(|s| s.id).unwrap_or(0);
         let channel_content = ChannelContent {
-            topic: Cow::Borrowed(&message.channel.topic),
+            topic: Cow::Borrowed(&channel.topic),
             schema_id,
-            message_encoding: Cow::Borrowed(&message.channel.message_encoding),
-            metadata: Cow::Borrowed(&message.channel.metadata),
+            message_encoding: Cow::Borrowed(&channel.message_encoding),
+            metadata: Cow::Borrowed(&channel.metadata),
         };
-        let canonical_channel_id = self.canonical_channels.get_by_left(&channel_content);
-        match self.all_channel_ids.entry(message.channel.id) {
-            Entry::Occupied(other) => {
-                let canonical_channel_id = canonical_channel_id
-                    .expect("values in all_channel_ids should be valid canonical channel IDs");
-                if *canonical_channel_id != *other.get() {
-                    return Err(McapError::ConflictingChannels(
-                        message.channel.topic.clone(),
-                    ));
-                }
+        self.write_channel(records::Channel {
+            id: channel.id,
+            schema_id,
+            topic: channel.topic.clone(),
+            message_encoding: channel.message_encoding.clone(),
+            metadata: channel.metadata.clone(),
+        })?;
+        // Identical content may already be registered under another ID; this ID then maps to it.
+        let canonical_channel_id = match self.canonical_channels.get_by_left(&channel_content) {
+            Some(&id) => id,
+            None => {
+                self.canonical_channels
+                    .insert_no_overwrite(channel_content.into_owned(), channel.id)
+                    .expect("a channel ID absent from all_channel_ids is not canonical");
+                channel.id
             }
-            Entry::Vacant(entry) => {
-                // no previous channel has been written with this ID, but one may have with the same content.
-                // this is OK.
-                if let Some(canonical_channel_id) = canonical_channel_id {
-                    entry.insert(*canonical_channel_id);
-                } else {
-                    self.canonical_channels
-                        .insert_no_overwrite(channel_content.into_owned(), message.channel.id)
-                        .expect(
-                            "all values in all_channel_ids should be valid canonical channel IDs",
-                        );
-                    entry.insert(message.channel.id);
-                }
-                self.write_channel(records::Channel {
-                    id: message.channel.id,
-                    schema_id: message.channel.schema.as_ref().map(|s| s.id).unwrap_or(0),
-                    topic: message.channel.topic.clone(),
-                    message_encoding: message.channel.message_encoding.clone(),
-                    metadata: message.channel.metadata.clone(),
-                })?;
-            }
-        }
-        let header = MessageHeader {
-            channel_id: message.channel.id,
-            sequence: message.sequence,
-            log_time: message.log_time,
-            publish_time: message.publish_time,
         };
-        let data: &[u8] = &message.data;
-        self.write_to_known_channel(&header, data)
+        self.all_channel_ids
+            .insert(channel.id, canonical_channel_id);
+        Ok(())
     }
 
     /// Write a message to an added channel, given its ID.
@@ -889,17 +897,14 @@ impl<W: Write + Seek> Writer<W> {
         }
 
         if self.options.use_chunks {
-            self.start_chunk()?.write_message(header, data)?;
+            self.write_in_chunk(|c| c.write_message(header, data))
         } else {
-            write_record(
-                self.finish_chunk()?,
-                &Record::Message {
-                    header: *header,
-                    data: Cow::Borrowed(data),
-                },
-            )?;
+            let record = Record::Message {
+                header: *header,
+                data: Cow::Borrowed(data),
+            };
+            self.write_raw(|w| Ok(write_record(w, &record)?))
         }
-        Ok(())
     }
 
     /// Write a private record using the provided options.
@@ -921,12 +926,10 @@ impl<W: Write + Seek> Writer<W> {
         };
 
         if self.options.use_chunks && options.contains(PrivateRecordOptions::IncludeInChunks) {
-            self.start_chunk()?.write_record(&record)?;
+            self.write_in_chunk(|c| c.write_record(&record))
         } else {
-            write_record(self.finish_chunk()?, &record)?;
+            self.write_raw(|w| Ok(write_record(w, &record)?))
         }
-
-        Ok(())
     }
 
     /// Start writing an attachment.
@@ -1008,13 +1011,15 @@ impl<W: Write + Seek> Writer<W> {
     ///
     /// Before calling this method call [`Self::start_attachment`].
     pub fn put_attachment_bytes(&mut self, bytes: &[u8]) -> McapResult<()> {
+        if let Some(WriteMode::Failed(_)) = self.writer {
+            return Err(McapError::AttemptedWriteAfterFailure);
+        }
         let Some(WriteMode::Attachment(writer)) = &mut self.writer else {
             return Err(McapError::AttachmentNotInProgress);
         };
 
-        writer.put_bytes(bytes)?;
-
-        Ok(())
+        let result = writer.put_bytes(bytes);
+        self.fail_on_io_error(result)
     }
 
     /// Finish the current attachment.
@@ -1028,6 +1033,9 @@ impl<W: Write + Seek> Writer<W> {
     /// been written. The attachment stays open, so you can write the remaining bytes and call
     /// this again.
     pub fn finish_attachment(&mut self) -> McapResult<()> {
+        if let Some(WriteMode::Failed(_)) = self.writer {
+            return Err(McapError::AttemptedWriteAfterFailure);
+        }
         let Some(WriteMode::Attachment(writer)) = &self.writer else {
             return Err(McapError::AttachmentNotInProgress);
         };
@@ -1075,13 +1083,13 @@ impl<W: Write + Seek> Writer<W> {
     /// Write a [Metadata](https://mcap.dev/spec#metadata-op0x0c) record to the MCAP file. This
     /// finishes any current chunk before writing the metadata.
     pub fn write_metadata(&mut self, metadata: &Metadata) -> McapResult<()> {
-        let w = self.finish_chunk()?;
-        let offset = w.stream_position()?;
-
-        // Should we specialize this to avoid taking a clone of the map?
-        write_record(w, &Record::Metadata(metadata.clone()))?;
-
-        let length = w.stream_position()? - offset;
+        let (offset, length) = self.write_raw(|w| {
+            let offset = w.stream_position()?;
+            // Should we specialize this to avoid taking a clone of the map?
+            write_record(w, &Record::Metadata(metadata.clone()))?;
+            let length = w.stream_position()? - offset;
+            Ok((offset, length))
+        })?;
 
         self.metadata_count += 1;
         if self.options.emit_metadata_indexes {
@@ -1111,8 +1119,43 @@ impl<W: Write + Seek> Writer<W> {
     /// A stream of zeroes will compress great at any chunk size, and a stream
     /// of random data will compress terribly at any chunk size.)
     pub fn flush(&mut self) -> McapResult<()> {
-        self.finish_chunk()?.flush()?;
-        Ok(())
+        self.write_raw(|w| Ok(w.flush()?))
+    }
+
+    /// Runs `f` on the current chunk, starting one if needed. See [`Self::fail_on_io_error`].
+    fn write_in_chunk(
+        &mut self,
+        f: impl FnOnce(&mut ChunkWriter<W>) -> McapResult<()>,
+    ) -> McapResult<()> {
+        let result = self.start_chunk().and_then(f);
+        self.fail_on_io_error(result)
+    }
+
+    /// Runs `f` on the raw stream, finishing the current chunk if needed. See
+    /// [`Self::fail_on_io_error`].
+    fn write_raw<T>(
+        &mut self,
+        f: impl FnOnce(&mut CountingCrcWriter<W>) -> McapResult<T>,
+    ) -> McapResult<T> {
+        let result = self.finish_chunk().and_then(f);
+        self.fail_on_io_error(result)
+    }
+
+    /// Parks the stream in [`WriteMode::Failed`] if `result` is an I/O error.
+    ///
+    /// Once part of a record (or of a compressed chunk) has failed to reach the stream, nothing
+    /// written after it can be read back, and a summary section would describe a file that is
+    /// not there. So after an I/O error every later call, including [`Self::finish`], reports
+    /// [`McapError::AttemptedWriteAfterFailure`] instead of writing anything more. Other errors
+    /// are reported as they are: those paths return before touching the stream, so the caller can
+    /// correct the input and carry on.
+    fn fail_on_io_error<T>(&mut self, result: McapResult<T>) -> McapResult<T> {
+        if let Err(McapError::Io(_)) = &result {
+            if let Some(mode) = self.writer.take() {
+                self.writer = Some(WriteMode::Failed(mode.into_inner()));
+            }
+        }
+        result
     }
 
     fn assert_not_finished(&self) {
@@ -1125,6 +1168,11 @@ impl<W: Write + Seek> Writer<W> {
 
     /// Starts a new chunk if we haven't done so already.
     fn start_chunk(&mut self) -> McapResult<&mut ChunkWriter<W>> {
+        // Checked before the finished assertion: a finish() whose footer failed to reach the
+        // stream leaves the writer both finished and failed, and the failure is what matters.
+        if let Some(WriteMode::Failed(_)) = self.writer {
+            return Err(McapError::AttemptedWriteAfterFailure);
+        }
         self.assert_not_finished();
 
         // It is not possible to start writing a chunk if we're still writing an attachment. Return
@@ -1195,6 +1243,10 @@ impl<W: Write + Seek> Writer<W> {
 
     /// Finish the current chunk, if we have one.
     fn finish_chunk(&mut self) -> McapResult<&mut CountingCrcWriter<W>> {
+        // See start_chunk() for why this comes before the finished assertion.
+        if let Some(WriteMode::Failed(_)) = self.writer {
+            return Err(McapError::AttemptedWriteAfterFailure);
+        }
         self.assert_not_finished();
         // If we're currently writing an attachment then we're not writing a chunk. Return an
         // error instead.
@@ -1236,10 +1288,21 @@ impl<W: Write + Seek> Writer<W> {
     ///
     /// Returns a [`Summary`] of data written to the file.  Subsequent calls to other methods will
     /// panic.
+    ///
+    /// If an I/O error occurs while writing the summary section or footer, the file is not a
+    /// complete MCAP, and the error is returned. The write is not retried: every later call to
+    /// this method or to a write method, including the `finish()` made on drop, returns
+    /// [`McapError::AttemptedWriteAfterFailure`] instead of panicking. Use
+    /// [`Self::into_inner()`] to get the underlying stream back.
     pub fn finish(&mut self) -> McapResult<Summary> {
         if let Some(summary) = &self.finished_summary {
             // We already called finish().
             // Maybe we're dropping after the user called it?
+            if let Some(WriteMode::Failed(_)) = self.writer {
+                // The summary section or footer never reached the stream, so the file is not a
+                // complete MCAP. Say so again rather than hand back a summary describing one.
+                return Err(McapError::AttemptedWriteAfterFailure);
+            }
             return Ok(summary.clone());
         }
         // Finish any chunk we were working on and update stats, indexes, etc.
@@ -1256,27 +1319,35 @@ impl<W: Write + Seek> Writer<W> {
         let summary = self.take_summary();
         self.finished_summary = Some(summary.clone());
 
-        // Grab the writer - self.writer becoming None makes subsequent writes fail.
-        let writer = match &mut self.writer {
-            // We called finish_chunk() above, so we're back to raw writes for
-            // the summary section.
-            Some(WriteMode::Raw(w)) => w,
-            _ => unreachable!(),
+        // Take the writer out while writing the summary section. See start_chunk() for why we
+        // use take() here. On error the stream is parked in Failed, so that a later finish()
+        // reports the failure instead of the cached summary, and into_inner() still works.
+        let Some(WriteMode::Raw(mut writer)) = self.writer.take() else {
+            // We called finish_chunk() above, so we're back to raw writes for the summary section.
+            unreachable!("finish_chunk() leaves the writer in raw mode")
         };
         let data_section_crc = writer.current_checksum();
-        let writer = writer.get_mut();
+        let stream = writer.get_mut();
         // We're done with the data section!
-        write_record(
-            writer,
+        let result = write_record(
+            stream,
             &Record::DataEnd(records::DataEnd { data_section_crc }),
-        )?;
-        write_summary_and_footer_magic(
-            writer,
-            &summary,
-            &self.all_schema_ids,
-            &self.all_channel_ids,
-            &self.options,
-        )?;
+        )
+        .map_err(McapError::from)
+        .and_then(|()| {
+            write_summary_and_footer_magic(
+                stream,
+                &summary,
+                &self.all_schema_ids,
+                &self.all_channel_ids,
+                &self.options,
+            )
+        });
+        self.writer = Some(match &result {
+            Ok(()) => WriteMode::Raw(writer),
+            Err(_) => WriteMode::Failed(writer.finalize().0),
+        });
+        result?;
         Ok(summary)
     }
 
@@ -1350,14 +1421,10 @@ impl<W: Write + Seek> Writer<W> {
         if self.finished_summary.is_none() {
             self.finished_summary = Some(self.take_summary());
         }
-        // Peel away all the layers of the writer to get the underlying stream.
-        match self.writer.take() {
-            Some(WriteMode::Raw(w)) => w.finalize().0,
-            Some(WriteMode::Attachment(w)) => w.writer.finalize().0.finalize().0,
-            Some(WriteMode::Chunk(w)) => w.compressor.finalize().0.into_inner().finalize().0.inner,
-            Some(WriteMode::Failed(w)) => w,
-            None => unreachable!("self.writer is put back after every write, failed or not"),
-        }
+        self.writer
+            .take()
+            .expect("self.writer is put back after every write, failed or not")
+            .into_inner()
     }
 }
 
@@ -1666,7 +1733,7 @@ impl<W: Write + Seek> ChunkWriter<W> {
                 Ok(offsets) => offsets,
                 Err(err) => return Err((sink.inner, err)),
             };
-        let sink = CountingCrcWriter::new(sink, calculate_chunk_crcs);
+        let sink = CountingCrcWriter::new(sink, pre_chunk_crc.is_some());
 
         let compressor = match compression {
             #[cfg(feature = "zstd")]
@@ -1766,6 +1833,9 @@ impl<W: Write + Seek> ChunkWriter<W> {
                 // Enable multithreaded encoding on non-WASM targets.
                 #[cfg(not(target_arch = "wasm32"))]
                 enc.set_parameter(zraw::CParameter::NbWorkers(compression_threads))?;
+                // zstd has no worker threads on wasm, so the setting is unused there.
+                #[cfg(target_arch = "wasm32")]
+                let _ = compression_threads;
                 Ok(enc)
             }
         }
@@ -2141,6 +2211,43 @@ mod tests {
             panic!("should not be able to add another channel");
         };
         assert!(matches!(too_many, McapError::TooManySchemas));
+    }
+
+    #[test]
+    fn add_schema_allocates_u16_max_without_overflow() {
+        let mut writer = WriteOptions::new()
+            .use_chunks(false)
+            .create(Cursor::new(Vec::new()))
+            .expect("failed to construct writer");
+        for expected_id in 1..=u16::MAX {
+            let id = writer
+                .add_schema(&format!("s{expected_id}"), "jsonschema", &[])
+                .expect("could not add schema");
+            assert_eq!(id, expected_id);
+        }
+        let err = writer
+            .add_schema("overflow", "jsonschema", &[])
+            .expect_err("should not allocate past u16::MAX");
+        assert_matches!(err, McapError::TooManySchemas);
+    }
+
+    #[test]
+    fn add_channel_allocates_u16_max_without_overflow() {
+        let mut writer = WriteOptions::new()
+            .use_chunks(false)
+            .create(Cursor::new(Vec::new()))
+            .expect("failed to construct writer");
+        let metadata = BTreeMap::new();
+        for expected_id in 1..=u16::MAX {
+            let id = writer
+                .add_channel(0, &format!("t{expected_id}"), "json", &metadata)
+                .expect("could not add channel");
+            assert_eq!(id, expected_id);
+        }
+        let err = writer
+            .add_channel(0, "overflow", "json", &metadata)
+            .expect_err("should not allocate past u16::MAX");
+        assert_matches!(err, McapError::TooManyChannels);
     }
 
     #[test]
@@ -2920,6 +3027,98 @@ mod tests {
         assert_eq!(summary.schemas.len(), 2);
     }
 
+    fn message_on(channel: crate::Channel<'static>, sequence: u32) -> crate::Message<'static> {
+        crate::Message {
+            channel: Arc::new(channel),
+            sequence,
+            log_time: sequence.into(),
+            publish_time: sequence.into(),
+            data: Vec::new().into(),
+        }
+    }
+
+    #[test]
+    fn write_skips_content_checks_for_known_channel_id() {
+        let file = std::io::Cursor::new(Vec::new());
+        let mut writer = Writer::new(file).expect("failed to construct writer");
+        let schema = Arc::new(crate::Schema {
+            id: 1,
+            name: "schema".into(),
+            encoding: "jsonschema".into(),
+            data: br#"{}"#.to_vec().into(),
+        });
+        let channel = crate::Channel {
+            id: 1,
+            topic: "/a".into(),
+            schema: Some(schema),
+            message_encoding: "json".into(),
+            metadata: Default::default(),
+        };
+        let conflicting_channel = crate::Channel {
+            topic: "/b".into(),
+            schema: Some(Arc::new(crate::Schema {
+                id: 2,
+                name: "other".into(),
+                encoding: "jsonschema".into(),
+                data: br#"{"type":"object"}"#.to_vec().into(),
+            })),
+            ..channel.clone()
+        };
+        writer
+            .write(&message_on(channel, 0))
+            .expect("failed to write first message");
+        writer
+            .write(&message_on(conflicting_channel, 1))
+            .expect("a known channel ID should be written as-is");
+
+        writer.finish().expect("failed in finish");
+        let buf = writer.into_inner().into_inner();
+        let summary = crate::Summary::read(&buf)
+            .expect("failed to parse summary")
+            .expect("expected a summary");
+        assert_eq!(summary.channels.len(), 1);
+        assert_eq!(summary.channels[&1].topic, "/a");
+        assert_eq!(summary.schemas.len(), 1);
+        let topics: Vec<String> = crate::MessageStream::new(&buf)
+            .expect("failed to read messages")
+            .map(|message| message.expect("message").channel.topic.clone())
+            .collect();
+        assert_eq!(topics, vec!["/a", "/a"]);
+    }
+
+    #[test]
+    fn write_rejects_new_channel_with_conflicting_schema_id() {
+        let file = std::io::Cursor::new(Vec::new());
+        let mut writer = Writer::new(file).expect("failed to construct writer");
+        let schema = |data: &[u8]| {
+            Some(Arc::new(crate::Schema {
+                id: 1,
+                name: "schema".into(),
+                encoding: "jsonschema".into(),
+                data: data.to_vec().into(),
+            }))
+        };
+        let first_channel = crate::Channel {
+            id: 1,
+            topic: "/a".into(),
+            schema: schema(br#"{}"#),
+            message_encoding: "json".into(),
+            metadata: Default::default(),
+        };
+        let second_channel = crate::Channel {
+            id: 2,
+            schema: schema(br#"{"type":"object"}"#),
+            ..first_channel.clone()
+        };
+        writer
+            .write(&message_on(first_channel, 0))
+            .expect("failed to write first message");
+        let err = writer
+            .write(&message_on(second_channel, 1))
+            .expect_err("a new channel reusing a schema ID with different content should fail");
+        assert_matches!(err, McapError::ConflictingSchemas(_));
+    }
+
     #[test]
     fn test_writes_private_record_to_chunk() {
         let mut file = vec![];
@@ -3179,11 +3378,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unseekable_writer_round_trips_a_small_chunk_after_a_large_one() {
+        // Without seeking, each chunk is built in a reused in-memory buffer. A small chunk
+        // written after a large one must not carry the large chunk's leftover bytes.
+        let mut writer = WriteOptions::new()
+            .disable_seeking(true)
+            .compression(None)
+            .chunk_size(None)
+            .create(NoSeek::new(Cursor::new(Vec::new())))
+            .expect("writer should construct");
+
+        let large = vec![b'x'; 1024];
+        writer.write(&message(&large)).unwrap();
+        writer.flush().unwrap();
+        writer.write(&message(b"small")).unwrap();
+        writer.finish().unwrap();
+        let file = writer.into_inner().into_inner().into_inner();
+
+        let messages = crate::MessageStream::new(&file)
+            .unwrap()
+            .collect::<McapResult<Vec<_>>>()
+            .expect("file written without seeking should read back");
+        let data: Vec<&[u8]> = messages.iter().map(|m| &m.data[..]).collect();
+        assert_eq!(data, [&large[..], b"small"]);
+    }
+
     /// How many bytes a new writer plus `f` write; a budget of that size fails the next write.
     fn bytes_written_by(f: impl FnOnce(&mut Writer<Cursor<Vec<u8>>>)) -> u64 {
-        let mut writer = Writer::new(Cursor::new(Vec::new())).unwrap();
+        bytes_written_with(WriteOptions::new(), f)
+    }
+
+    fn bytes_written_with(
+        options: WriteOptions,
+        f: impl FnOnce(&mut Writer<Cursor<Vec<u8>>>),
+    ) -> u64 {
+        let mut writer = options.create(Cursor::new(Vec::new())).unwrap();
         f(&mut writer);
         writer.into_inner().get_ref().len() as u64
+    }
+
+    fn message<'a>(data: &'a [u8]) -> Message<'a> {
+        Message {
+            channel: Arc::new(Channel {
+                id: 0,
+                topic: "/chat".into(),
+                schema: None,
+                message_encoding: "json".into(),
+                metadata: Default::default(),
+            }),
+            sequence: 0,
+            log_time: 0,
+            publish_time: 0,
+            data: Cow::Borrowed(data),
+        }
     }
 
     fn attachment_header() -> AttachmentHeader {
@@ -3261,6 +3509,75 @@ mod tests {
         assert_matches!(writer.finish(), Err(McapError::Io(_)));
         assert_failed(&mut writer);
         assert_eq!(writer.into_inner().inner.get_ref().len() as u64, budget);
+    }
+
+    #[test]
+    fn io_error_writing_the_footer_is_reported_by_every_finish() {
+        // One byte short of a complete file, so the end magic (written in one go) is rejected
+        // and the file ends after the footer.
+        let complete = bytes_written_by(|w| w.finish().map(drop).unwrap());
+        let budget = complete - 1;
+        let mut writer = Writer::new(FullDisk::new(budget)).unwrap();
+        assert_matches!(writer.finish(), Err(McapError::Io(_)));
+        // The summary was computed, but the file is not a complete MCAP, so a second finish()
+        // (including the one Drop makes) must not hand the summary back as if it were, and a
+        // write must report the failure rather than panic because the file is "finished".
+        assert_failed(&mut writer);
+        let written = writer.into_inner().inner.into_inner();
+        assert_eq!(written.len() as u64, complete - MAGIC.len() as u64);
+        assert!(!written.ends_with(MAGIC));
+    }
+
+    #[test]
+    fn io_error_inside_a_chunk_fails_the_writer() {
+        // Without compression the message goes straight to the stream, so the error surfaces on
+        // the write itself rather than when the chunk is finished.
+        let options = WriteOptions::new().compression(None);
+        let budget = bytes_written_with(options.clone(), |w| {
+            w.add_channel(0, "/chat", "json", &BTreeMap::new()).unwrap();
+        });
+        let mut writer = options.create(FullDisk::new(budget)).unwrap();
+        writer
+            .add_channel(0, "/chat", "json", &BTreeMap::new())
+            .unwrap();
+        assert_matches!(writer.write(&message(b"hello")), Err(McapError::Io(_)));
+        assert_failed(&mut writer);
+        writer.into_inner();
+    }
+
+    #[test]
+    fn io_error_outside_a_chunk_fails_the_writer() {
+        let options = WriteOptions::new().use_chunks(false);
+        let budget = bytes_written_with(options.clone(), |w| {
+            w.add_channel(0, "/chat", "json", &BTreeMap::new()).unwrap();
+        });
+        let mut writer = options.create(FullDisk::new(budget)).unwrap();
+        writer
+            .add_channel(0, "/chat", "json", &BTreeMap::new())
+            .unwrap();
+        assert_matches!(writer.write(&message(b"hello")), Err(McapError::Io(_)));
+        assert_failed(&mut writer);
+        writer.into_inner();
+    }
+
+    #[test]
+    fn io_error_writing_attachment_bytes_fails_the_writer() {
+        let budget = bytes_written_by(|w| w.start_attachment(4, attachment_header()).unwrap());
+        let mut writer = Writer::new(FullDisk::new(budget)).unwrap();
+        writer.start_attachment(4, attachment_header()).unwrap();
+        assert_matches!(writer.put_attachment_bytes(b"1234"), Err(McapError::Io(_)));
+        // The attachment calls report the failure like every other write, not a missing
+        // attachment, which would send the caller back to start_attachment.
+        assert_matches!(
+            writer.put_attachment_bytes(b"1234"),
+            Err(McapError::AttemptedWriteAfterFailure)
+        );
+        assert_matches!(
+            writer.finish_attachment(),
+            Err(McapError::AttemptedWriteAfterFailure)
+        );
+        assert_failed(&mut writer);
+        writer.into_inner();
     }
 
     #[test]

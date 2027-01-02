@@ -1,6 +1,6 @@
 import warnings
 from collections import Counter
-from typing import Any, Callable, Dict, Optional, Type
+from typing import Any, Callable, Dict, Optional, Tuple, Type
 
 from google.protobuf.descriptor_pb2 import FileDescriptorProto, FileDescriptorSet
 from google.protobuf.descriptor_pool import DescriptorPool
@@ -24,7 +24,7 @@ class DecoderFactory(McapDecoderFactory):
     """
 
     def __init__(self) -> None:
-        self._types: Dict[int, Type[Any]] = {}
+        self._types: Dict[int, Tuple[str, bytes, Type[Any]]] = {}
 
     def decoder_for(
         self, message_encoding: str, schema: Optional[Schema]
@@ -36,7 +36,11 @@ class DecoderFactory(McapDecoderFactory):
         ):
             return None
 
-        generated = self._types.get(schema.id)
+        # Schema IDs are local to a file. A factory can serve multiple readers.
+        cached = self._types.get(schema.id)
+        generated = None
+        if cached is not None and cached[0] == schema.name and cached[1] == schema.data:
+            generated = cached[2]
         if generated is None:
             fds = FileDescriptorSet.FromString(schema.data)
             for name, count in Counter(fd.name for fd in fds.file).most_common(1):
@@ -81,7 +85,7 @@ class DecoderFactory(McapDecoderFactory):
 
             for name, klass in messages.items():
                 if name == schema.name:
-                    self._types[schema.id] = klass
+                    self._types[schema.id] = (schema.name, schema.data, klass)
                     generated = klass
         if generated is None:
             raise McapError(

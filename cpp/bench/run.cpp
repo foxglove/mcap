@@ -19,6 +19,12 @@ static std::string TempFilename() {
   return temp.string();
 }
 
+static void NextMessage(mcap::Message& msg) {
+  msg.sequence++;
+  msg.publishTime += 1'000'000;
+  msg.logTime = msg.publishTime + 50'000;
+}
+
 static void BM_CRC32(benchmark::State& state) {
   size_t size = state.range(0);
   auto data = std::make_unique<uint8_t[]>(size);
@@ -76,9 +82,11 @@ static void BM_McapWriterBufferWriterUnchunkedUnindexed(benchmark::State& state)
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -120,9 +128,11 @@ static void BM_McapWriterBufferWriterUnchunked(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -164,9 +174,11 @@ static void BM_McapWriterBufferWriterChunked(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -209,9 +221,11 @@ static void BM_McapWriterBufferWriterChunkedNoCRC(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -254,9 +268,11 @@ static void BM_McapWriterBufferWriterChunkedUnindexed(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -300,9 +316,11 @@ static void BM_McapWriterBufferWriterLZ4(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -346,9 +364,11 @@ static void BM_McapWriterBufferWriterZStd(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -393,9 +413,11 @@ static void BM_McapWriterBufferWriterZStdNoCRC(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
+    out.clear();
   }
 
   // Finish writing the file to memory
@@ -438,6 +460,7 @@ static void BM_McapWriterStreamWriterUnchunked(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
@@ -484,6 +507,7 @@ static void BM_McapWriterStreamWriterChunked(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
@@ -529,6 +553,7 @@ static void BM_McapWriterFileWriterChunked(benchmark::State& state) {
 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
@@ -581,6 +606,7 @@ static void BM_McapWriterFileWriterChunkedManyChannels(benchmark::State& state) 
   while (state.KeepRunning()) {
     for (size_t i = 0; i < WriteIterations; i++) {
       msg.channelId = channelIds[i % channelCount];
+      NextMessage(msg);
       (void)writer.write(msg);
       benchmark::ClobberMemory();
     }
@@ -589,6 +615,61 @@ static void BM_McapWriterFileWriterChunkedManyChannels(benchmark::State& state) 
   // Finish writing the file and delete it
   writer.close();
   std::remove(filename.c_str());
+}
+
+static void BM_McapWriterBufferWriterChunkedManyChannels(benchmark::State& state) {
+  // Create a message payload
+  std::array<std::byte, 4 + 13> payload;
+  const uint32_t length = 13;
+  std::memcpy(payload.data(), &length, 4);
+  std::memcpy(payload.data() + 4, "Hello, world!", 13);
+
+  // Create a chunked writer using the ros1 profile, with compression and chunk CRCs disabled
+  mcap::McapWriter writer;
+  auto options = mcap::McapWriterOptions("ros1");
+  options.compression = mcap::Compression::None;
+  options.noChunkCRC = true;
+  options.chunkSize = uint64_t(state.range(0));
+
+  // Open an output memory buffer and write the file header
+  mcap::BufferWriter out{};
+  writer.open(out, options);
+
+  // Register a Schema record
+  mcap::Schema stdMsgsString("std_msgs/String", "ros1msg", StringSchema);
+  writer.addSchema(stdMsgsString);
+
+  uint16_t channelCount = uint16_t(state.range(1));
+
+  mcap::Channel topic("/chatter", "ros1", stdMsgsString.id);
+  std::vector<uint16_t> channelIds;
+  for (uint16_t i = 0; i < channelCount; ++i) {
+    // Register a Channel record
+    writer.addChannel(topic);
+    channelIds.push_back(topic.id);
+  }
+
+  // Create a message
+  mcap::Message msg;
+  msg.channelId = topic.id;
+  msg.sequence = 0;
+  msg.publishTime = 0;
+  msg.logTime = msg.publishTime;
+  msg.data = payload.data();
+  msg.dataSize = payload.size();
+
+  while (state.KeepRunning()) {
+    for (size_t i = 0; i < WriteIterations; i++) {
+      msg.channelId = channelIds[i % channelCount];
+      NextMessage(msg);
+      (void)writer.write(msg);
+      benchmark::ClobberMemory();
+    }
+    out.clear();
+  }
+
+  // Finish writing the file to memory
+  writer.close();
 }
 
 int main(int argc, char* argv[]) {
@@ -683,6 +764,13 @@ int main(int argc, char* argv[]) {
     ->Args({mcap::DefaultChunkSize * 10, 100})
     ->Args({mcap::DefaultChunkSize * 10, 1000})
     ->Args({mcap::DefaultChunkSize * 10, 10000});
+  benchmark::RegisterBenchmark("BM_McapWriterBufferWriterChunkedManyChannels",
+                               BM_McapWriterBufferWriterChunkedManyChannels)
+    ->Args({mcap::DefaultChunkSize, 1})
+    ->Args({mcap::DefaultChunkSize, 10})
+    ->Args({mcap::DefaultChunkSize, 100})
+    ->Args({mcap::DefaultChunkSize, 1000})
+    ->Args({mcap::DefaultChunkSize, 10000});
   benchmark::Initialize(&argc, argv);
   benchmark::RunSpecifiedBenchmarks();
 

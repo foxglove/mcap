@@ -150,6 +150,8 @@ pub enum McapError {
     TooManySchemas,
     #[error("indexed reader received chunk data with unexpected offset or length")]
     UnexpectedChunkDataInserted,
+    #[error("Chunk record found in the summary section")]
+    UnexpectedChunkInSummary,
     #[error("attempted another write after a write method failed")]
     AttemptedWriteAfterFailure,
     #[error("file has more bytes after end magic")]
