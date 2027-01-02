@@ -387,7 +387,8 @@ export class McapIndexedReader<TReadOptions = unknown> {
    *
    * Throws if `topics` is given and the summary section has no Channel record for a channel in one of
    * the chunks to read, because its topic is unknown. Use `McapStreamReader` to read such a file.
-   * If the chunks have no message indexes, this is detected only if another channel matches `topics`.
+   * If the chunks have no message indexes, this is detected only if another channel matches `topics`,
+   * and messages from earlier chunks can be returned first.
    *
    * If a file has messages both inside and outside of chunks, only those in chunks are returned.
    */
