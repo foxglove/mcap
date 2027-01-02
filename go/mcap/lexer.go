@@ -591,13 +591,9 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	l.chunkRecordLen = recordLen
 	lr := io.LimitReader(&l.chunkRecord, int64(recordsLength))
 
-	// Check the size before a decoder starts to read the data.
+	// Do this before a decoder starts to read the data.
 	if l.validateChunkCRCs {
-		err = checkUncompressedSize(compression, recordsLength, uncompressedSize)
-		if l.maxDecompressedChunkSize > 0 && uncompressedSize > uint64(l.maxDecompressedChunkSize) {
-			err = ErrChunkTooLarge
-		}
-		if err != nil {
+		if err := l.growChunkBuffer(compression, recordsLength, uncompressedSize); err != nil {
 			// With no data to read, the next call to Next moves past the chunk.
 			l.setNoneDecoder(nil)
 			l.inChunk = true
@@ -633,14 +629,6 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	// decompression for the chunk's data, which may be beneficial to streaming
 	// readers.
 	if l.validateChunkCRCs {
-		if uint64(len(l.uncompressedChunk)) < uncompressedSize {
-			// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
-			l.uncompressedChunk, err = makeSafe(max(uncompressedSize, uncompressedSize*2))
-			if err != nil {
-				return fmt.Errorf("failed to allocate chunk buffer: %w", err)
-			}
-		}
-
 		if err := readExactly(l.reader, l.uncompressedChunk[:uncompressedSize]); err != nil {
 			return fmt.Errorf("failed to decompress chunk: %w", err)
 		}
@@ -650,6 +638,33 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 			return &errInvalidChunkCrc{expected: uncompressedCRC, actual: crc}
 		}
 		l.setNoneDecoder(l.uncompressedChunk[:uncompressedSize])
+	}
+	return nil
+}
+
+// growChunkBuffer makes room for a chunk's data, unless its compression or its declared size is
+// not valid.
+func (l *Lexer) growChunkBuffer(compression CompressionFormat, compressedSize, uncompressedSize uint64) error {
+	switch compression {
+	case CompressionNone, CompressionZSTD, CompressionLZ4:
+	default:
+		if l.decompressors[compression] == nil {
+			return fmt.Errorf("unsupported compression: %s", compression)
+		}
+	}
+	if l.maxDecompressedChunkSize > 0 && uncompressedSize > uint64(l.maxDecompressedChunkSize) {
+		return ErrChunkTooLarge
+	}
+	if err := checkUncompressedSize(compression, compressedSize, uncompressedSize); err != nil {
+		return err
+	}
+	if uint64(len(l.uncompressedChunk)) < uncompressedSize {
+		// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
+		buf, err := makeSafe(max(uncompressedSize, uncompressedSize*2))
+		if err != nil {
+			return fmt.Errorf("failed to allocate chunk buffer: %w", err)
+		}
+		l.uncompressedChunk = buf
 	}
 	return nil
 }

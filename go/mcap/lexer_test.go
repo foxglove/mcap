@@ -85,38 +85,51 @@ func TestRejectsTooLargeChunks(t *testing.T) {
 	require.ErrorIs(t, err, ErrChunkTooLarge)
 }
 
-func TestLexerMovesPastChunkWithRejectedSize(t *testing.T) {
-	for _, compression := range []CompressionFormat{CompressionNone, CompressionZSTD, CompressionLZ4} {
-		for _, tc := range []struct {
-			name         string
-			maxChunkSize int
-			wantError    string
-		}{
-			{"impossible", 0, "1073741824"},
-			{"over the maximum", 1000, ErrChunkTooLarge.Error()},
-		} {
-			t.Run(fmt.Sprintf("%q/%s", compression, tc.name), func(t *testing.T) {
-				badChunk := chunk(t, compression, true, channelInfo(), message())
-				binary.LittleEndian.PutUint64(badChunk[1+8+8+8:], 1<<30)
-				goodChunk := chunk(t, compression, true, message())
-				lexer, err := NewLexer(bytes.NewReader(file(header(), badChunk, goodChunk, footer())), &LexerOptions{
-					MaxDecompressedChunkSize: tc.maxChunkSize,
-					ValidateChunkCRCs:        true,
-				})
-				require.NoError(t, err)
-				defer lexer.Close()
-				token, _, err := lexer.Next(nil)
-				require.NoError(t, err)
-				require.Equal(t, TokenHeader, token)
-				_, _, err = lexer.Next(nil)
-				require.ErrorContains(t, err, tc.wantError)
-				for _, expected := range []TokenType{TokenMessage, TokenFooter} {
-					token, _, err = lexer.Next(nil)
-					require.NoError(t, err)
-					require.Equal(t, expected, token)
-				}
+func TestLexerMovesPastRejectedChunk(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		compression  CompressionFormat
+		declaredSize uint64
+		maxChunkSize int
+		wantError    string
+	}{
+		{"none impossible", CompressionNone, 1 << 20, 0, "uncompressed chunk declares"},
+		{"zstd impossible", CompressionZSTD, math.MaxUint64, 0, "cannot decompress to"},
+		{"lz4 impossible", CompressionLZ4, math.MaxUint64, 0, "cannot decompress to"},
+		{"none over the maximum", CompressionNone, 1 << 20, 1000, ErrChunkTooLarge.Error()},
+		{"zstd over the maximum", CompressionZSTD, 1 << 20, 1000, ErrChunkTooLarge.Error()},
+		{"lz4 over the maximum", CompressionLZ4, 1 << 20, 1000, ErrChunkTooLarge.Error()},
+		{"zstd too large to allocate", CompressionZSTD, 1200 << 20, 0, "failed to allocate chunk buffer"},
+		{"unsupported", "foo", 1 << 20, 0, "unsupported compression: foo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			writer, err := NewWriter(buf, &WriterOptions{})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
+				UncompressedSize: tc.declaredSize,
+				Compression:      string(tc.compression),
+				Records:          make([]byte, 64<<10), // enough for 1200 MiB, if it were zstd data
+			}, nil))
+			require.NoError(t, writer.WriteMetadata(&Metadata{Name: "after"}))
+			require.NoError(t, writer.Close())
+
+			lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{
+				MaxDecompressedChunkSize: tc.maxChunkSize,
+				ValidateChunkCRCs:        true,
 			})
-		}
+			require.NoError(t, err)
+			defer lexer.Close()
+			token, _, err := lexer.Next(nil)
+			require.NoError(t, err)
+			require.Equal(t, TokenHeader, token)
+			_, _, err = lexer.Next(nil)
+			require.ErrorContains(t, err, tc.wantError)
+			token, _, err = lexer.Next(nil)
+			require.NoError(t, err)
+			require.Equal(t, TokenMetadata, token)
+		})
 	}
 }
 
