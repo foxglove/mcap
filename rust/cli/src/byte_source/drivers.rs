@@ -78,6 +78,55 @@ pub fn record_length_limit(source: &dyn ByteSource) -> Option<usize> {
 /// [indexed-read budget](ByteSource::indexed_read_budget), a section over the budget is refused
 /// before any of it is fetched.
 pub fn read_summary_section(source: &mut dyn ByteSource) -> Result<Option<Vec<u8>>> {
+    let Some((summary_start, footer_start)) = summary_section_bounds(source)? else {
+        return Ok(None);
+    };
+    let summary_len =
+        usize::try_from(footer_start - summary_start).context("summary section is too large")?;
+    let summary = source.read_at(summary_start, summary_len)?;
+    if summary.len() != summary_len {
+        return Err(McapError::UnexpectedEof.into());
+    }
+    Ok(Some(summary))
+}
+
+/// Visits each record of the summary section in file order, reading one record at a time
+/// rather than the whole section. A chunk found there is decompressed and its records visited.
+/// Returns `Ok(false)` when the file has no summary section. The section is held to the
+/// source's budget as in [`read_summary_section`].
+pub fn for_each_summary_record(
+    source: &mut dyn ByteSource,
+    mut visit: impl FnMut(u8, &[u8]) -> Result<()>,
+) -> Result<bool> {
+    let Some((summary_start, footer_start)) = summary_section_bounds(source)? else {
+        return Ok(false);
+    };
+    let remaining = |pos: u64| usize::try_from(footer_start - pos).unwrap_or(usize::MAX);
+    let mut reader = LinearReader::new_with_options(
+        LinearReaderOptions::default()
+            .with_skip_start_magic(true)
+            .with_skip_end_magic(true)
+            .with_record_length_limit(remaining(summary_start)),
+    );
+    let mut pos = summary_start;
+    while let Some(event) = reader.next_event() {
+        match event? {
+            LinearReadEvent::ReadRequest(need) => {
+                // The section ends at the footer, which is not part of it.
+                let buf = reader.insert(need.min(remaining(pos)));
+                let n = source.read_into(pos, buf)?;
+                reader.notify_read(n);
+                pos += n as u64;
+            }
+            LinearReadEvent::Record { opcode, data } => visit(opcode, data)?,
+        }
+    }
+    Ok(true)
+}
+
+/// The start and end offsets of the summary section, from the footer. `Ok(None)` when the file
+/// has no summary section. A section over the source's indexed-read budget is refused.
+fn summary_section_bounds(source: &mut dyn ByteSource) -> Result<Option<(u64, u64)>> {
     let (footer_start, footer) = read_footer(source)?;
     if footer.summary_start == 0 {
         return Ok(None);
@@ -86,13 +135,41 @@ pub fn read_summary_section(source: &mut dyn ByteSource) -> Result<Option<Vec<u8
         return Err(McapError::UnexpectedEof.into());
     }
     require_summary_len_within_budget(source, footer_start - footer.summary_start)?;
-    let summary_len = usize::try_from(footer_start - footer.summary_start)
-        .context("summary section is too large")?;
-    let summary = source.read_at(footer.summary_start, summary_len)?;
-    if summary.len() != summary_len {
+    Ok(Some((footer.summary_start, footer_start)))
+}
+
+/// Reads the leading [`Header`](mcap::records::Header) record, if present, in one forward
+/// pass. A first record of another kind is recognized from its prefix and not read.
+pub fn read_header(source: &mut dyn ByteSource) -> Result<Option<mcap::records::Header>> {
+    let mut start = [0u8; mcap::MAGIC.len() + RECORD_PREFIX_LEN];
+    let n = read_into_full(source, 0, &mut start)?;
+    let Some((magic, prefix)) = start[..n].split_at_checked(mcap::MAGIC.len()) else {
+        return Err(McapError::UnexpectedEof.into());
+    };
+    if magic != mcap::MAGIC {
+        return Err(McapError::BadMagic.into());
+    }
+    let Some((opcode, len, _)) = split_record_prefix(prefix) else {
+        return Err(McapError::UnexpectedEof.into());
+    };
+    if opcode != op::HEADER {
+        return Ok(None);
+    }
+    let limit = record_length_limit(source);
+    let body_len = usize::try_from(len)
+        .ok()
+        .filter(|body_len| limit.is_none_or(|limit| *body_len <= limit));
+    let Some(body_len) = body_len else {
+        return Err(McapError::RecordTooLarge { opcode, len }.into());
+    };
+    let body = source.read_at(start.len() as u64, body_len)?;
+    if body.len() < body_len {
         return Err(McapError::UnexpectedEof.into());
     }
-    Ok(Some(summary))
+    match mcap::parse_record(opcode, &body)? {
+        Record::Header(header) => Ok(Some(header)),
+        _ => Ok(None),
+    }
 }
 
 /// Load the MCAP summary section via [`SummaryReader`].
