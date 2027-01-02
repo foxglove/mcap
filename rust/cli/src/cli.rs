@@ -500,13 +500,14 @@ pub enum MessageOrder {
     #[default]
     #[value(name = "preserve")]
     Preserve,
-    /// Sort messages by ascending log time.
+    /// Sort messages by ascending log time. Without a usable index, large sorts
+    /// use temporary disk space for the uncompressed messages.
     #[value(name = "log_time", alias = "log-time")]
     LogTime,
     /// Group each channel's messages together (channels ordered by topic name, then channel ID),
     /// placing every channel in its own chunk(s) with its messages in ascending log time. This lets
     /// a single-topic reader fetch one contiguous byte range instead of scanning the whole file.
-    /// Buffers all selected messages in memory while reordering.
+    /// Large sorts use temporary disk space for the uncompressed messages.
     #[value(name = "topic")]
     Topic,
 }
