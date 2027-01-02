@@ -621,6 +621,9 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 		if l.maxDecompressedChunkSize > 0 && uncompressedSize > uint64(l.maxDecompressedChunkSize) {
 			return ErrChunkTooLarge
 		}
+		if err := checkUncompressedSize(compression, recordsLength, uncompressedSize); err != nil {
+			return err
+		}
 		if uint64(len(l.uncompressedChunk)) < uncompressedSize {
 			// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
 			l.uncompressedChunk, err = makeSafe(max(uncompressedSize, uncompressedSize*2))

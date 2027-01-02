@@ -366,3 +366,24 @@ func makeSafe(n uint64) ([]byte, error) {
 	}
 	return nil, ErrLengthOutOfRange
 }
+
+// checkUncompressedSize returns an error if compressedSize bytes cannot decompress to
+// uncompressedSize bytes. The size comes from the file, so callers check it before allocating.
+func checkUncompressedSize(compression CompressionFormat, compressedSize, uncompressedSize uint64) error {
+	var maxRatio uint64
+	switch compression {
+	case CompressionNone:
+		maxRatio = 1
+	case CompressionZSTD:
+		maxRatio = 128 * 1024 / 4 // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
+	case CompressionLZ4:
+		maxRatio = 255 // Each byte of a match length adds at most 255 bytes.
+	default:
+		return nil
+	}
+	if uncompressedSize/maxRatio > compressedSize {
+		return fmt.Errorf("%d bytes of %q data cannot decompress to %d bytes",
+			compressedSize, compression, uncompressedSize)
+	}
+	return nil
+}

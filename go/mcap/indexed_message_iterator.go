@@ -438,6 +438,11 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	if err != nil {
 		return fmt.Errorf("failed to parse chunk: %w", err)
 	}
+	err = checkUncompressedSize(
+		CompressionFormat(parsedChunk.Compression), uint64(len(parsedChunk.Records)), parsedChunk.UncompressedSize)
+	if err != nil {
+		return err
+	}
 	// decompress the chunk data
 	chunkSlotIndex := -1
 	for i, chunkSlot := range it.chunkSlots {
@@ -465,12 +470,16 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 		copy(chunkSlot.buf, parsedChunk.Records)
 	case CompressionZSTD:
 		if it.zstdDecoder == nil {
-			it.zstdDecoder, err = zstd.NewReader(nil)
+			// Without the limit, DecodeAll would grow the buffer for as long as the data decompresses.
+			it.zstdDecoder, err = zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
 			if err != nil {
 				return fmt.Errorf("failed to instantiate zstd decoder: %w", err)
 			}
 		}
 		chunkSlot.buf, err = it.zstdDecoder.DecodeAll(parsedChunk.Records, chunkSlot.buf[:0])
+		if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			return fmt.Errorf("chunk has more than the expected %d bytes", bufSize)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to decode chunk data: %w", err)
 		}

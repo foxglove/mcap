@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -996,7 +997,7 @@ func TestCorruptRecordLengths(t *testing.T) {
 		it, err := reader.Messages()
 		require.NoError(t, err)
 		_, _, _, err = it.NextInto(nil)
-		require.ErrorIs(t, err, ErrLengthOutOfRange)
+		require.ErrorContains(t, err, "cannot decompress to")
 	})
 	t.Run("chunk uncompressed size with CRC validation", func(t *testing.T) {
 		data := bytes.Clone(buf.Bytes())
@@ -1008,7 +1009,7 @@ func TestCorruptRecordLengths(t *testing.T) {
 		for err == nil {
 			_, _, err = lexer.Next(nil)
 		}
-		require.ErrorIs(t, err, ErrLengthOutOfRange)
+		require.ErrorContains(t, err, "cannot decompress to")
 	})
 	// A length below 9 cannot hold the chunk's opcode and record length.
 	for _, length := range []uint64{8, uint64(buf.Len()), math.MaxUint64} {
@@ -2069,4 +2070,80 @@ func TestIndexedReadWithCorruptRecordBeforeMissingChannel(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = it.NextInto(nil)
 	require.ErrorContains(t, err, "extends past the data section")
+}
+
+func TestImpossibleChunkUncompressedSize(t *testing.T) {
+	zstdEncoder, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer zstdEncoder.Close()
+	for _, tc := range []struct {
+		name         string
+		compression  CompressionFormat
+		records      []byte
+		declaredSize uint64
+		wantError    string
+	}{
+		{"none 1 GiB", CompressionNone, make([]byte, 100), 1 << 30, "1073741824"},
+		{"zstd 1 GiB", CompressionZSTD, make([]byte, 100), 1 << 30, "cannot decompress to"},
+		{"zstd max", CompressionZSTD, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
+		{"lz4 1 GiB", CompressionLZ4, make([]byte, 100), 1 << 30, "cannot decompress to"},
+		{"lz4 max", CompressionLZ4, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
+		// The size is possible, but the data decompresses to far more.
+		{"zstd 64 MiB of data", CompressionZSTD, zstdEncoder.EncodeAll(make([]byte, 64<<20), nil), 100,
+			"chunk has more than the expected 100 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			writer, err := NewWriter(buf, &WriterOptions{})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
+				UncompressedSize: tc.declaredSize,
+				Compression:      string(tc.compression),
+				Records:          tc.records,
+			}, nil))
+			require.NoError(t, writer.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			defer reader.Close()
+			it, err := reader.Messages()
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
+			require.ErrorContains(t, err, tc.wantError)
+
+			lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+			require.NoError(t, err)
+			defer lexer.Close()
+			_, _, err = lexer.Next(nil) // header
+			require.NoError(t, err)
+			_, _, err = lexer.Next(nil)
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+func TestMostCompressibleChunks(t *testing.T) {
+	// Zeros come close to the highest ratio that each format allows.
+	data := make([]byte, 32<<20)
+	for _, compression := range []CompressionFormat{CompressionZSTD, CompressionLZ4} {
+		t.Run(string(compression), func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: compression})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+			require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: data}))
+			require.NoError(t, writer.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			defer reader.Close()
+			it, err := reader.Messages()
+			require.NoError(t, err)
+			_, _, message, err := it.NextInto(nil)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(data, message.Data))
+		})
+	}
 }
