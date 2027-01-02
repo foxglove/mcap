@@ -99,7 +99,7 @@ func TestLexerMovesPastRejectedChunk(t *testing.T) {
 		{"none over the maximum", CompressionNone, 1 << 20, 1000, ErrChunkTooLarge.Error()},
 		{"zstd over the maximum", CompressionZSTD, 1 << 20, 1000, ErrChunkTooLarge.Error()},
 		{"lz4 over the maximum", CompressionLZ4, 1 << 20, 1000, ErrChunkTooLarge.Error()},
-		{"zstd too large to allocate", CompressionZSTD, 1200 << 20, 0, "failed to allocate chunk buffer"},
+		{"zstd too large to allocate", CompressionZSTD, 2 << 30, 0, "failed to allocate chunk buffer"},
 		{"unsupported", "foo", 1 << 20, 0, "unsupported compression: foo"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +110,7 @@ func TestLexerMovesPastRejectedChunk(t *testing.T) {
 			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
 				UncompressedSize: tc.declaredSize,
 				Compression:      string(tc.compression),
-				Records:          make([]byte, 64<<10), // enough for 1200 MiB, if it were zstd data
+				Records:          make([]byte, 64<<10), // enough for 2 GiB, if it were zstd data
 			}, nil))
 			require.NoError(t, writer.WriteMetadata(&Metadata{Name: "after"}))
 			require.NoError(t, writer.Close())

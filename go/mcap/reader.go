@@ -98,6 +98,7 @@ func (r *Reader) unindexedIterator(opts *ReadOptions) *unindexedMessageIterator 
 		topicMap[topic] = true
 	}
 	r.l.emitChunks = false
+	r.l.validateChunkCRCs = opts.ValidateChunkCRCs
 	return &unindexedMessageIterator{
 		lexer:            r.l,
 		topics:           topicMap,
@@ -116,13 +117,14 @@ func (r *Reader) indexedMessageIterator(
 	}
 	r.l.emitChunks = true
 	return &indexedMessageIterator{
-		lexer:            r.l,
-		rs:               r.rs,
-		topics:           topicMap,
-		bounds:           opts.logTimeBounds().logTimeRange,
-		order:            opts.Order,
-		metadataCallback: opts.MetadataCallback,
-		definitionOffset: uint64(len(Magic)),
+		lexer:             r.l,
+		rs:                r.rs,
+		topics:            topicMap,
+		bounds:            opts.logTimeBounds().logTimeRange,
+		order:             opts.Order,
+		validateChunkCRCs: opts.ValidateChunkCRCs,
+		metadataCallback:  opts.MetadataCallback,
+		definitionOffset:  uint64(len(Magic)),
 	}
 }
 

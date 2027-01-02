@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/bits"
 	"slices"
@@ -48,6 +49,8 @@ type indexedMessageIterator struct {
 	topics map[string]bool
 	bounds logTimeRange
 	order  ReadOrder
+
+	validateChunkCRCs bool
 
 	// channels holds the channels on selected topics, and otherChannels the rest. A channel in neither
 	// has not been found yet: it is missing from the summary section.
@@ -348,7 +351,10 @@ func (it *indexedMessageIterator) scanForDefinitions() (bool, error) {
 func (it *indexedMessageIterator) readDefinitions(record io.Reader) error {
 	// Keep the lexer, because a new one allocates a new decompressor.
 	if it.definitionLexer == nil {
-		lexer, err := NewLexer(nil, &LexerOptions{SkipMagic: true})
+		lexer, err := NewLexer(nil, &LexerOptions{
+			SkipMagic:         true,
+			ValidateChunkCRCs: it.validateChunkCRCs,
+		})
 		if err != nil {
 			return fmt.Errorf("failed to create lexer: %w", err)
 		}
@@ -499,6 +505,12 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 		}
 		if err := readExactly(it.lz4Reader, chunkSlot.buf); err != nil {
 			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
+		}
+	}
+	if it.validateChunkCRCs && parsedChunk.UncompressedCRC != 0 {
+		crc := crc32.ChecksumIEEE(chunkSlot.buf)
+		if crc != parsedChunk.UncompressedCRC {
+			return fmt.Errorf("%w: %x != %x", ErrInvalidChunkCRC, crc, parsedChunk.UncompressedCRC)
 		}
 	}
 	// produce message indexes for the newly decompressed chunk data.

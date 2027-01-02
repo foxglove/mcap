@@ -13,15 +13,6 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
-type errInvalidChunkCrc struct {
-	expected uint32
-	actual   uint32
-}
-
-func (e *errInvalidChunkCrc) Error() string {
-	return fmt.Sprintf("invalid chunk CRC: %x != %x", e.actual, e.expected)
-}
-
 type magicLocation int
 
 const (
@@ -196,11 +187,8 @@ func (l *Lexer) Next(p []byte) (TokenType, []byte, error) {
 			if !l.emitChunks {
 				err := loadChunk(l, recordLen)
 				if err != nil {
-					if l.emitInvalidChunks {
-						var invalidCrc *errInvalidChunkCrc
-						if errors.As(err, &invalidCrc) {
-							return TokenInvalidChunk, nil, err
-						}
+					if l.emitInvalidChunks && errors.Is(err, ErrInvalidChunkCRC) {
+						return TokenInvalidChunk, nil, err
 					}
 					return TokenError, nil, err
 				}
@@ -635,7 +623,7 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 
 		crc := crc32.ChecksumIEEE(l.uncompressedChunk[:uncompressedSize])
 		if uncompressedCRC > 0 && crc != uncompressedCRC {
-			return &errInvalidChunkCrc{expected: uncompressedCRC, actual: crc}
+			return fmt.Errorf("%w: %x != %x", ErrInvalidChunkCRC, crc, uncompressedCRC)
 		}
 		l.setNoneDecoder(l.uncompressedChunk[:uncompressedSize])
 	}
@@ -659,8 +647,9 @@ func (l *Lexer) growChunkBuffer(compression CompressionFormat, compressedSize, u
 		return err
 	}
 	if uint64(len(l.uncompressedChunk)) < uncompressedSize {
-		// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
-		buf, err := makeSafe(max(uncompressedSize, uncompressedSize*2))
+		// Leave room for larger chunks, up to the most that makeSafe allows. If doubling the size
+		// overflows, max passes the size itself, which makeSafe rejects.
+		buf, err := makeSafe(max(uncompressedSize, min(uncompressedSize*2, math.MaxInt32-1)))
 		if err != nil {
 			return fmt.Errorf("failed to allocate chunk buffer: %w", err)
 		}

@@ -1896,6 +1896,73 @@ func TestFooterOffsetErrorDetected(t *testing.T) {
 	require.ErrorIs(t, err, ErrBadOffset)
 }
 
+func TestValidatingChunkCRCs(t *testing.T) {
+	// The CRC follows the opcode, record length, start time, end time, and uncompressed size.
+	const crcOffset = 1 + 8 + 8 + 8 + 8
+	for _, compression := range []CompressionFormat{CompressionNone, CompressionZSTD, CompressionLZ4} {
+		for _, useIndex := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%q index=%t", compression, useIndex), func(t *testing.T) {
+				buf := &bytes.Buffer{}
+				writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: compression, IncludeCRC: true})
+				require.NoError(t, err)
+				require.NoError(t, writer.WriteHeader(&Header{}))
+				require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+				require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+				require.NoError(t, writer.Close())
+				crc := buf.Bytes()[writer.ChunkIndexes[0].ChunkStartOffset+crcOffset:][:4]
+				require.NotEqual(t, make([]byte, 4), crc)
+
+				// All reads share one Reader, to check that the option does not carry over to later reads.
+				reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+				require.NoError(t, err)
+				defer reader.Close()
+				read := func(opts ...ReadOpt) error {
+					it, err := reader.Messages(append(opts, UsingIndex(useIndex))...)
+					require.NoError(t, err)
+					_, _, _, err = it.NextInto(nil)
+					return err
+				}
+
+				require.NoError(t, read(ValidatingChunkCRCs(true)))
+
+				crc[0] ^= 1
+				require.ErrorIs(t, read(ValidatingChunkCRCs(true)), ErrInvalidChunkCRC)
+				require.NoError(t, read(ValidatingChunkCRCs(false)))
+				require.ErrorIs(t, read(ValidatingChunkCRCs(true)), ErrInvalidChunkCRC)
+				require.NoError(t, read(), "the default should be not to check")
+
+				copy(crc, make([]byte, 4))
+				require.NoError(t, read(ValidatingChunkCRCs(true)), "a zero CRC should not be checked")
+			})
+		}
+	}
+}
+
+func TestValidatingChunkOfOneGiB(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: CompressionZSTD})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	// Random data does not compress, so that a declared size of 1 GiB is possible for this chunk.
+	data := make([]byte, 64*1024)
+	_, err = rand.Read(data)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: data}))
+	require.NoError(t, writer.Close())
+	// Only the declared size is 1 GiB. Reaching the mismatch means that the buffer was allocated.
+	sizeField := buf.Bytes()[writer.ChunkIndexes[0].ChunkStartOffset+9+8+8:]
+	binary.LittleEndian.PutUint64(sizeField, 1<<30)
+
+	lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+	require.NoError(t, err)
+	defer lexer.Close()
+	_, _, err = lexer.Next(nil) // header
+	require.NoError(t, err)
+	_, _, err = lexer.Next(nil)
+	require.ErrorContains(t, err, "chunk has")
+}
+
 func TestChunkUncompressedSizeMismatch(t *testing.T) {
 	const messageRecordLen = 9 + 22
 	for _, compression := range []CompressionFormat{CompressionZSTD, CompressionLZ4} {
@@ -2070,6 +2137,29 @@ func TestIndexedReadWithCorruptRecordBeforeMissingChannel(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = it.NextInto(nil)
 	require.ErrorContains(t, err, "extends past the data section")
+}
+
+func TestIndexedReadChecksChunkCRCWhenLookingForChannels(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{Chunked: true, IncludeCRC: true, SkipRepeatedChannelInfos: true})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/topic"}))
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1}))
+	require.NoError(t, writer.Close())
+	// With a damaged topic, the chunk looks like it has no messages on "/topic".
+	data := buf.Bytes()
+	data[bytes.Index(data, []byte("/topic"))] = '?'
+
+	for validate, expected := range map[bool]error{true: ErrInvalidChunkCRC, false: io.EOF} {
+		reader, err := NewReader(bytes.NewReader(data))
+		require.NoError(t, err)
+		it, err := reader.Messages(WithTopics([]string{"/topic"}), ValidatingChunkCRCs(validate))
+		require.NoError(t, err)
+		_, _, _, err = it.NextInto(nil)
+		require.ErrorIs(t, err, expected)
+		reader.Close()
+	}
 }
 
 func TestImpossibleChunkUncompressedSize(t *testing.T) {
