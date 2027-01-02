@@ -81,6 +81,79 @@ struct MCAPTests {
     #expect(error == MCAPReadError.invalidCRC(expected: 12345, actual: 1_438_416_925))
   }
 
+  @Test(arguments: [("zstd", UInt64(32768)), ("lz4", UInt64(255))])
+  func acceptsLargestPossibleUncompressedSize(compression: String, ratio: UInt64) throws {
+    var buffer = Data()
+    buffer.append(mcapMagic)
+    Chunk(
+      messageStartTime: 0,
+      messageEndTime: 0,
+      uncompressedSize: 100 * ratio,
+      uncompressedCRC: 0,
+      compression: compression,
+      records: Data(repeating: 0, count: 100)
+    ).serialize(to: &buffer)
+    DataEnd(dataSectionCRC: 0).serialize(to: &buffer)
+
+    let handlers: DecompressHandlers = [
+      compression: { _, size in
+        #expect(size == 100 * ratio)
+        return Data()
+      },
+    ]
+    let reader = MCAPStreamedReader(decompressHandlers: handlers)
+    reader.append(buffer)
+    #expect(try reader.nextRecord() is DataEnd)
+  }
+
+  @Test(arguments: ["zstd", "lz4"], [1 << 30, UInt64.max])
+  func rejectsImpossibleUncompressedSize(compression: String, uncompressedSize: UInt64) throws {
+    let records = Data(repeating: 0, count: 100)
+    let buffer = Buffer()
+    buffer.data.append(mcapMagic)
+    Header(profile: "", library: "").serialize(to: &buffer.data)
+    let chunkStartOffset = UInt64(buffer.data.count)
+    Chunk(
+      messageStartTime: 0,
+      messageEndTime: 0,
+      uncompressedSize: uncompressedSize,
+      uncompressedCRC: 0,
+      compression: compression,
+      records: records
+    ).serialize(to: &buffer.data)
+    let chunkLength = UInt64(buffer.data.count) - chunkStartOffset
+    DataEnd(dataSectionCRC: 0).serialize(to: &buffer.data)
+    let summaryStart = UInt64(buffer.data.count)
+    ChunkIndex(
+      messageStartTime: 0,
+      messageEndTime: 0,
+      chunkStartOffset: chunkStartOffset,
+      chunkLength: chunkLength,
+      messageIndexOffsets: [:],
+      messageIndexLength: 0,
+      compression: compression,
+      compressedSize: UInt64(records.count),
+      uncompressedSize: uncompressedSize
+    ).serialize(to: &buffer.data)
+    Footer(summaryStart: summaryStart, summaryOffsetStart: 0, summaryCRC: 0).serialize(to: &buffer.data)
+    buffer.data.append(mcapMagic)
+
+    let expected = MCAPReadError.invalidUncompressedSize(compressedSize: 100, uncompressedSize: uncompressedSize)
+    let handlers: DecompressHandlers = [
+      compression: { _, _ in
+        Issue.record("the decompress handler was called")
+        return Data()
+      },
+    ]
+    let streamedReader = MCAPStreamedReader(decompressHandlers: handlers)
+    streamedReader.append(buffer.data)
+    #expect(try streamedReader.nextRecord() is Header)
+    #expect(throws: expected) { try streamedReader.nextRecord() }
+
+    let messages = try MCAPRandomAccessReader(buffer, decompressHandlers: handlers).messageIterator()
+    #expect(throws: expected) { try messages.next() }
+  }
+
   /// Builds a file whose only chunk holds `chunkRecords`, then returns the opcodes the streamed reader emits.
   private func streamedOpcodes(chunkRecords: Data) throws -> [Opcode] {
     var buffer = Data()
@@ -191,7 +264,7 @@ struct MCAPTests {
         .extraneousDataAfterMagic(length: extraRecord.count - buffer.data.count)
     )
     // The trailing magic bytes are all that remains after the Footer.
-    #expect(try errorAfterEnd(buffer.data.dropLast(3)) == .unexpectedEndOfInput(bytesRemaining: 5))
+    #expect(try errorAfterEnd(buffer.data.dropLast(3)) == .unexpectedEndOfInput(unparsedBytes: 5))
 
     var badMagic = buffer.data
     badMagic[badMagic.count - 1] = 0
@@ -206,7 +279,7 @@ struct MCAPTests {
     reader.append(data)
     reader.end()
     #expect(try reader.nextRecord() is Header)
-    #expect(throws: MCAPReadError.unexpectedEndOfInput(bytesRemaining: 0)) { try reader.nextRecord() }
+    #expect(throws: MCAPReadError.unexpectedEndOfInput(unparsedBytes: 0)) { try reader.nextRecord() }
   }
 
   @Test

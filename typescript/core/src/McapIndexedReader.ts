@@ -5,6 +5,7 @@ import { CachedReadable } from "./CachedReadable.ts";
 import { ChunkCursor } from "./ChunkCursor.ts";
 import McapByteReader from "./McapByteReader.ts";
 import { MCAP_MAGIC } from "./constants.ts";
+import { isPossibleChunkSize } from "./isPossibleChunkSize.ts";
 import { parseMagic, parseRecord } from "./parse.ts";
 import type { DecompressHandlers, IReadable, TypedMcapRecords } from "./types.ts";
 
@@ -681,6 +682,11 @@ export class McapIndexedReader<TReadOptions = unknown> {
       const decompress = this.#decompressHandlers?.[chunk.compression];
       if (!decompress) {
         throw this.#errorWithLibrary(`Unsupported compression ${chunk.compression}`);
+      }
+      if (!isPossibleChunkSize(chunk)) {
+        throw this.#errorWithLibrary(
+          `${buffer.byteLength} bytes of ${chunk.compression} data cannot decompress to ${chunk.uncompressedSize} bytes`,
+        );
       }
       buffer = decompress(buffer, chunk.uncompressedSize);
     }

@@ -81,7 +81,7 @@ public class MCAPStreamedReader {
         return nil
       }
       guard readFooter, try recordReader.readMagic() else {
-        throw MCAPReadError.unexpectedEndOfInput(bytesRemaining: recordReader.bytesRemaining)
+        throw MCAPReadError.unexpectedEndOfInput(unparsedBytes: recordReader.bytesRemaining)
       }
       readTrailingMagic = true
     }
@@ -138,6 +138,7 @@ public class MCAPStreamedReader {
     if chunk.compression.isEmpty {
       decompressedData = chunk.records
     } else if let decompress = decompressHandlers[chunk.compression] {
+      try chunk.checkUncompressedSize()
       decompressedData = try decompress(chunk.records, chunk.uncompressedSize)
     } else {
       throw MCAPReadError.unsupportedCompression(chunk.compression)
