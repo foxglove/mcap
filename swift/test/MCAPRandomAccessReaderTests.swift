@@ -283,6 +283,45 @@ struct MCAPRandomAccessReaderTests {
     #expect(try reader.messageIterator(startTime: 2).readAll() == Array(messages[4...]))
   }
 
+  @Test(arguments: [true, false])
+  func rejectsTopicFilterWhenSummaryIsMissingAChannel(useMessageIndex: Bool) async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer, .init(useMessageIndex: useMessageIndex, chunkSize: 1))
+    await writer.start(library: "lib", profile: "prof")
+    let missing = await writer.addChannel(schemaID: 0, topic: "a", messageEncoding: "enc", metadata: [:])
+    let known = await writer.addChannel(schemaID: 0, topic: "b", messageEncoding: "enc", metadata: [:])
+    let messages = [(known, 1), (known, 2), (missing, 3)].map {
+      Message(channelID: $0.0, sequence: 0, logTime: $0.1, publishTime: 0, data: Data())
+    }
+    for message in messages {
+      await writer.addMessage(message)
+    }
+    await writer.end()
+
+    // Give the Channel record in the summary an unknown opcode, and clear the summary CRC. The two records
+    // have the same length, and can be in either order.
+    let channels = try #require(MCAPRandomAccessReader(buffer).summaryOffsetsByOpcode[Opcode.channel.rawValue])
+    let firstID = ChannelID(buffer.data[Int(channels.groupStart) + 9])
+    buffer.data[Int(channels.groupStart + (firstID == missing ? 0 : channels.groupLength / 2))] = 0x80
+    let crcEnd = buffer.data.count - mcapMagic.count
+    buffer.data.replaceSubrange(crcEnd - 4 ..< crcEnd, with: [0, 0, 0, 0])
+
+    let reader = try MCAPRandomAccessReader(buffer)
+    #expect(Array(reader.channelsById.keys) == [known])
+    #expect(throws: MCAPReadError.missingChannelInSummary(missing)) {
+      try reader.messageIterator(topics: ["b"]).readAll()
+    }
+    // These reads do not depend on the topic of the missing channel.
+    #expect(try reader.messageIterator().readAll() == messages)
+    #expect(try reader.messageIterator(topics: ["b"], endTime: 2).readAll() == Array(messages[..<2]))
+    #expect(try reader.messageIterator(topics: []).readAll() == [])
+    if useMessageIndex {
+      #expect(throws: MCAPReadError.missingChannelInSummary(missing)) {
+        try reader.messageIterator(topics: ["a"]).readAll()
+      }
+    }
+  }
+
   @Test
   func filtersByTime() async throws {
     let buffer = Buffer()
