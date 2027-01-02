@@ -331,6 +331,14 @@ public:
    * if readOrder == FileOrder, messages will be returned in the order they appear in the MCAP file.
    * if readOrder == LogTimeOrder, messages will be returned in ascending log time order.
    * if readOrder == ReverseLogTimeOrder, messages will be returned in descending log time order.
+   *
+   * LogTimeOrder and ReverseLogTimeOrder keep each chunk decompressed in memory from its first
+   * message to its last, so memory use grows with the number of chunks whose time ranges overlap.
+   * For a file written far out of log time order, that can be close to the uncompressed size of
+   * the whole file. The memory stays allocated at its peak until the iteration reaches the end or
+   * the iterator is destroyed. FileOrder keeps one chunk in memory at a time. To read such a file
+   * in time order more than once, rewrite it once with `mcap sort`, which needs at least as much
+   * memory.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
 
