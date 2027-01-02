@@ -6,10 +6,11 @@ import (
 )
 
 // Small writes are hashed in batches of at least this size (except before a
-// large write or when the CRC is read), so the hasher's hardware-accelerated fast path gets bulk input even
-// when the writer receives many small writes. Record serialization emits a
-// 9-byte record header plus the record body per record; hashing at that
-// granularity keeps hash/crc32 well below its bulk throughput.
+// large write or when the CRC is read), so the hasher's hardware-accelerated
+// fast path gets bulk input even when the writer receives many small writes.
+// Record serialization emits a 9-byte record header plus the record body per
+// record; hashing at that granularity keeps hash/crc32 well below its bulk
+// throughput.
 const crcHashBatchSize = 32 * 1024
 
 // Writes of at least this size are hashed directly, because copying them costs more than batching
