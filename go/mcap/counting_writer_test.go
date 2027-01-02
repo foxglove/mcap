@@ -29,6 +29,7 @@ func TestCountingCRCWriterBatchedHashMatchesReference(t *testing.T) {
 	cases := [][]int{
 		{1, 2, 4, 8},
 		{9, 100},
+		{crcDirectHashSize - 1, crcDirectHashSize, crcDirectHashSize + 1, 5},
 		{crcHashBatchSize - 1},
 		{crcHashBatchSize},
 		{crcHashBatchSize + 1},

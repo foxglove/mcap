@@ -5,12 +5,16 @@ import (
 	"io"
 )
 
-// Bytes are hashed in batches of at least this size (except when the CRC is
-// read), so the hasher's hardware-accelerated fast path gets bulk input even
+// Small writes are hashed in batches of at least this size (except before a
+// large write or when the CRC is read), so the hasher's hardware-accelerated fast path gets bulk input even
 // when the writer receives many small writes. Record serialization emits a
 // 9-byte record header plus the record body per record; hashing at that
 // granularity keeps hash/crc32 well below its bulk throughput.
 const crcHashBatchSize = 32 * 1024
+
+// Writes of at least this size are hashed directly, because copying them costs more than batching
+// saves.
+const crcDirectHashSize = 4 * 1024
 
 // batchedCRC computes a CRC from many small pieces. It only delays the hashing: its users pass each
 // write on immediately.
@@ -26,9 +30,8 @@ func (b *batchedCRC) drainPending() {
 }
 
 func (b *batchedCRC) add(p []byte) {
-	if len(p) >= crcHashBatchSize {
-		// Large writes are hashed directly (after any pending bytes, to
-		// keep the hashed stream in write order), skipping the copy.
+	if len(p) >= crcDirectHashSize {
+		// Hash any pending bytes first, to keep the hashed stream in write order.
 		b.drainPending()
 		b.crc = crc32.Update(b.crc, crc32.IEEETable, p)
 		return
