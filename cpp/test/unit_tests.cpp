@@ -453,6 +453,25 @@ TEST_CASE("Messages can be written after a chunk was lost", "[writer]") {
   output.fail = true;
   REQUIRE_THROWS(WriteMsg(writer, channel.id, 0, 0, 0, data));
   output.fail = false;
+
+  SECTION("no more messages") {
+    writer.close();
+    mcap::McapReader reader;
+    requireOk(reader.open(output.buffer));
+    size_t chunkCount = 0;
+    mcap::TypedRecordReader records(output.buffer, sizeof(mcap::Magic));
+    records.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
+      REQUIRE(chunk.messageStartTime == 0);
+      REQUIRE(chunk.messageEndTime == 0);
+      ++chunkCount;
+    };
+    while (records.next()) {
+      requireOk(records.status());
+    }
+    REQUIRE(chunkCount == 1);
+    return;
+  }
+
   WriteMsg(writer, channel.id, 1, 1, 1, data);
   writer.close();
 

@@ -1003,10 +1003,10 @@ bool McapWriter::compressChunk() {
 }
 
 void McapWriter::writeChunk(IWritable& output) {
-  // Start a new chunk even if writing this one throws. Otherwise it would keep growing if the caller
-  // goes on writing messages.
-  // Don't do this in a destructor. GCC 13 and 14 drop assignments there when they optimize, if
-  // they come before a loop and the destructor runs because of an exception.
+  // Start a new chunk even if writing this one throws. Otherwise it would keep growing if the
+  // caller goes on writing messages. Don't do this in a destructor. GCC 13 and 14 drop assignments
+  // there when they optimize, if they come before a loop and the destructor runs because of an
+  // exception.
   try {
     writeChunkRecords(output);
   } catch (...) {
@@ -1069,9 +1069,12 @@ void McapWriter::writeChunkRecords(IWritable& output) {
 
   const auto compressionStr = internal::CompressionString(compression);
 
+  // currentChunkStart_ is still MaxTime if this chunk does not contain any messages.
+  const Timestamp messageStartTime = currentChunkStart_ == MaxTime ? 0 : currentChunkStart_;
+
   // Write the chunk
   const uint64_t chunkStartOffset = output.size();
-  write(output, Chunk{currentChunkStart_, currentChunkEnd_, uncompressedSize, uncompressedCrc,
+  write(output, Chunk{messageStartTime, currentChunkEnd_, uncompressedSize, uncompressedCrc,
                       compressionStr, compressedSize, compressedData});
 
   const uint64_t chunkLength = output.size() - chunkStartOffset;
@@ -1095,10 +1098,8 @@ void McapWriter::writeChunkRecords(IWritable& output) {
     const uint64_t messageIndexLength = output.size() - messageIndexOffset;
 
     // Fill in the newly created chunk index record. This will be written into
-    // the summary section when close() is called. Note that currentChunkStart_
-    // may still be initialized to MaxTime if this chunk does not contain any
-    // messages.
-    chunkIndexRecord.messageStartTime = currentChunkStart_ == MaxTime ? 0 : currentChunkStart_;
+    // the summary section when close() is called.
+    chunkIndexRecord.messageStartTime = messageStartTime;
     chunkIndexRecord.messageEndTime = currentChunkEnd_;
     chunkIndexRecord.chunkStartOffset = chunkStartOffset;
     chunkIndexRecord.chunkLength = chunkLength;
