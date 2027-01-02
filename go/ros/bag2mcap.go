@@ -225,12 +225,17 @@ func channelIDForConnection(connID uint32) (uint16, error) {
 	return uint16(connID), nil
 }
 
-func Bag2MCAP(w io.Writer, r io.Reader, opts *mcap.WriterOptions, messageCallbacks ...func([]byte) error) error {
+func Bag2MCAP(w io.Writer, r io.Reader, opts *mcap.WriterOptions, messageCallbacks ...func([]byte) error) (err error) {
 	writer, err := mcap.NewWriter(w, opts)
 	if err != nil {
 		return err
 	}
-	defer writer.Close()
+	defer func() {
+		// Close writes the last chunk and the summary, so its error must not be lost.
+		if closeErr := writer.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 
 	err = writer.WriteHeader(&mcap.Header{
 		Profile: "ros1",

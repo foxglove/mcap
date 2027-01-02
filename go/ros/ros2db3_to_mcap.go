@@ -276,7 +276,7 @@ func DB3ToMCAP(w io.Writer,
 	opts *mcap.WriterOptions,
 	searchdirs []string,
 	callbacks ...func([]byte) error,
-) error {
+) (err error) {
 	topics, err := getTopics(db)
 	if err != nil {
 		return err
@@ -295,7 +295,12 @@ func DB3ToMCAP(w io.Writer,
 	if err != nil {
 		return err
 	}
-	defer writer.Close()
+	defer func() {
+		// Close writes the last chunk and the summary, so its error must not be lost.
+		if closeErr := writer.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 	err = writer.WriteHeader(&mcap.Header{
 		Profile: "ros2",
 	})
