@@ -6,7 +6,6 @@ ignorePaths:
   - node_modules
   - go.mod
   - go.sum
-  - intervaltree.hpp
   - testdata
   - CMakeLists.txt
   - Makefile
@@ -64,6 +63,7 @@ words:
   - DDSI
   - deserialization
   - distro
+  - docc
   - dtype
   - elems
   - emerg

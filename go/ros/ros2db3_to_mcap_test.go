@@ -48,7 +48,6 @@ func TestDB3MCAPConversion(t *testing.T) {
 			db, err := sql.Open("sqlite3", c.inputFile)
 			require.NoError(t, err)
 			opts := &mcap.WriterOptions{
-				IncludeCRC:  true,
 				Chunked:     true,
 				ChunkSize:   1024,
 				Compression: "lz4",

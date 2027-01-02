@@ -1,11 +1,10 @@
 #pragma once
 
-#include "intervaltree.hpp"
 #include "read_job_queue.hpp"
 #include "types.hpp"
 #include "visibility.hpp"
+#include <algorithm>
 #include <cstdio>
-#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -16,6 +15,10 @@
 #include <vector>
 
 namespace mcap {
+
+namespace internal {
+struct ChunkPrefetcher;
+}  // namespace internal
 
 enum struct ReadSummaryMethod {
   /**
@@ -69,6 +72,30 @@ struct MCAP_PUBLIC IReadable {
    *   method should return 0.
    */
   virtual uint64_t read(std::byte** output, uint64_t offset, uint64_t size) = 0;
+  /**
+   * @brief Whether several threads can call `readInto()` at the same time, also while another
+   * thread is in `read()`. If they can, the threads that decompress chunks also read them, which is
+   * faster for files that are in memory or on a fast drive. See
+   * `ReadMessageOptions::decompressionThreads`.
+   */
+  virtual bool supportsConcurrentRead() const {
+    return false;
+  }
+  /**
+   * @brief Like `read()`, but copies the data into the caller's buffer. The default implementation
+   * calls `read()`.
+   *
+   * @param output The buffer to write to, with space for `size` bytes.
+   * @param offset The offset in bytes from the beginning of the file to read.
+   * @param size The number of bytes to read.
+   * @return uint64_t Number of bytes actually read, or 0 if the read fails.
+   */
+  virtual uint64_t readInto(std::byte* output, uint64_t offset, uint64_t size) {
+    std::byte* data = nullptr;
+    const uint64_t bytesRead = read(&data, offset, size);
+    std::copy_n(data, bytesRead, output);
+    return bytesRead;
+  }
 };
 
 /**
@@ -81,6 +108,12 @@ public:
 
   uint64_t size() const override;
   uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override;
+  /**
+   * @brief True if the library was compiled with `MCAP_ENABLE_THREADS` and the FILE* supports
+   * positional reads. Always false on Windows.
+   */
+  bool supportsConcurrentRead() const override;
+  uint64_t readInto(std::byte* output, uint64_t offset, uint64_t size) override;
 
 private:
   // Numeric type returned by the tell/seek operations. Necessary because long on Windows is 32
@@ -194,8 +227,16 @@ public:
   ZStdReader& operator=(const ZStdReader&) = delete;
   ZStdReader(ZStdReader&&) = delete;
   ZStdReader& operator=(ZStdReader&&) = delete;
+  ~ZStdReader() override;
 
 private:
+  friend struct IndexedMessageReader;
+
+  // Like DecompressAll(), but re-uses the decompression context.
+  Status decompress_(const std::byte* data, uint64_t compressedSize, uint64_t uncompressedSize,
+                     ByteArray* output);
+
+  void* decompressionContext_ = nullptr;  // ZSTD_DCtx*
   Status status_;
   ByteArray uncompressedData_;
 };
@@ -347,20 +388,35 @@ public:
    * (reverse) log time order. 0 decompresses each chunk on the calling thread when it is needed.
    * Reads in file order do not use threads.
    *
-   * Messages and problems are the same for any number of threads. All reads from the data source
-   * and all callbacks stay on the calling thread. The first message waits until this many chunks
-   * and one more have been read from the data source. Up to this many chunks are held in memory
-   * both compressed and decompressed, in addition to those being read.
+   * Messages and problems are the same for any number of threads, and all callbacks stay on the
+   * calling thread. The threads also read the chunks if the data source supports it, see
+   * `IReadable::supportsConcurrentRead()`. Otherwise, all reads stay on the calling thread.
    *
-   * This helps most with zstd. Uncompressed chunks and chunks smaller than 32 KiB are still loaded
-   * on the calling thread, because starting a thread would cost more than it saves. Use 2 or more,
-   * because 1 can be slower than 0.
+   * Up to this many chunks are held in memory, both as they are in the file and decompressed, in
+   * addition to those being read. If chunks are small, it is as many as hold 64 KiB per thread.
+   *
+   * The threads stop when the iterator is destroyed and when the McapReader is closed. Until then,
+   * the data source passed to `McapReader::open()` has to stay valid, also between messages.
+   *
+   * This helps most with zstd and with chunks of 100 KB or more. With smaller chunks, it can be
+   * slower than 0.
    *
    * Requires `MCAP_ENABLE_THREADS` to be defined where `MCAP_IMPLEMENTATION` is, and linking with
    * the platform's thread library. Without it, `readMessages()` reports an error for any value
    * other than 0.
    */
   uint32_t decompressionThreads = 0;
+  /**
+   * @brief Check the CRC of each chunk before returning its messages. A chunk that does not match
+   * is reported as a problem with `StatusCode::InvalidCRC`, and none of its messages are returned.
+   * After that, FileOrder continues with the next chunk, and the log time orders stop. Chunks
+   * without a CRC are not checked.
+   *
+   * If the Summary section is missing or incomplete, the log time orders first scan the file, and
+   * that scan checks CRCs too. If one does not match, no messages are returned. Channels and
+   * schemas already loaded by `readSummary()` or an earlier read are not checked again.
+   */
+  bool validateChunkCRCs = false;
 
   // Constructors and special members are declared inside this suppression region: their
   // implicit initialization of the deprecated members counts as a use.
@@ -687,7 +743,6 @@ public:
   static std::optional<Compression> ParseCompression(const std::string_view compression);
 
 private:
-  using ChunkInterval = internal::Interval<ByteOffset, ChunkIndex>;
   friend LinearMessageView;
   friend IndexedMessageReader;
 
@@ -699,7 +754,6 @@ private:
   std::optional<Footer> footer_;
   std::optional<Statistics> statistics_;
   std::vector<ChunkIndex> chunkIndexes_;
-  internal::IntervalTree<ByteOffset, ChunkIndex> chunkRanges_;
   std::multimap<std::string, AttachmentIndex> attachmentIndexes_;
   std::multimap<std::string, MetadataIndex> metadataIndexes_;
   std::unordered_map<SchemaId, SchemaPtr> schemas_;
@@ -717,13 +771,20 @@ private:
   std::unordered_set<ChannelId> missingChannels_;
   // Why the scan for the summary stopped before the end of the data section, if it did.
   Status scanStatus_;
+  // For IndexedMessageReaders that load chunks on other threads.
+  std::vector<std::weak_ptr<internal::ChunkPrefetcher>> prefetchers_;
 
   void reset_();
+  void stopPrefetchers_();
   // The span of the indexed chunks overlapping `options`' time range, or the whole data
   // section without a summary or when a scan found messages outside of chunks.
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
+  template <typename Overlaps>
+  std::pair<ByteOffset, ByteOffset> chunkRange_(const Overlaps& overlaps) const;
   Status readSummarySection_(IReadable& reader);
-  Status readSummaryFromScan_(IReadable& reader);
+  Status readSummary_(ReadSummaryMethod method, const ProblemCallback& onProblem,
+                      bool validateChunkCRCs);
+  Status readSummaryFromScan_(IReadable& reader, bool validateChunkCRCs);
   void findMissingChannels_();
 };
 
@@ -756,6 +817,11 @@ struct MCAP_PUBLIC TypedChunkReader {
   std::function<void(const ChannelPtr, ByteOffset)> onChannel;
   std::function<void(const Message&, ByteOffset)> onMessage;
   std::function<void(const Record&, ByteOffset)> onUnknownRecord;
+  /**
+   * @brief Check the chunk's CRC in `reset()`. If it does not match, `status()` is `InvalidCRC`
+   * until `next()` is called, which returns no records. Chunks without a CRC are not checked.
+   */
+  bool validateCRC = false;
 
   TypedChunkReader();
   TypedChunkReader(const TypedChunkReader&) = delete;
@@ -812,6 +878,12 @@ struct MCAP_PUBLIC TypedRecordReader {
     AnyRecordBoundary,
   };
   ExpectedEnd expectedEnd = ExpectedEnd::Default;
+  /**
+   * @brief Check the CRC of each chunk before reading the records in it. If it does not match,
+   * `status()` reports `InvalidCRC`, and `next()` continues after the chunk. Chunks without a CRC
+   * are not checked.
+   */
+  bool validateChunkCRCs = false;
 
   std::function<void(const Header&, ByteOffset)> onHeader;
   std::function<void(const Footer&, ByteOffset)> onFooter;
@@ -917,28 +989,39 @@ public:
   Status status() const;
 
 private:
+  friend internal::ChunkPrefetcher;
+
   struct ChunkSlot {
-    ByteArray decompressedChunk;
+    ByteArray buffer;
+    // Where the decompressed records are in `buffer`.
+    size_t recordsOffset = 0;
+    uint64_t recordsSize = 0;
     ByteOffset chunkStartOffset;
     // Log time and offset of each selected message, in ascending order.
     std::vector<std::pair<Timestamp, ByteOffset>> messages;
     size_t unreadMessages = 0;
   };
-  // A chunk being decompressed on another thread.
-  struct PendingChunk;
-
+  // Each thread has its own.
+  struct ChunkDecompressor {
+#ifndef MCAP_COMPRESSION_NO_LZ4
+    LZ4Reader lz4;
+#endif
+#ifndef MCAP_COMPRESSION_NO_ZSTD
+    ZStdReader zstd;
+#endif
+  };
   size_t findFreeChunkSlot();
   Status readChunk(const internal::DecompressChunkJob& job, Chunk* chunk);
-  // These two run on decompression threads, so they only read members that are set once by the
+  // These three run on decompression threads, so they only read members that are set once by the
   // constructor.
-  Status loadChunk(const Chunk& chunk, ChunkSlot& slot) const;
+  Status loadChunk(const Chunk& chunk, ChunkDecompressor& decompressor, ChunkSlot& slot) const;
+  Status scanChunk(const Chunk& chunk, ChunkSlot& slot) const;
   Status scanChunkForMessages(ChunkSlot& slot) const;
-  void startPendingChunks();
-  Status takePendingChunk(ChunkSlot& slot);
-  void queueNextMessage(size_t chunkReaderIndex);
+  std::optional<internal::ReadMessageJob> nextMessageJob(size_t chunkReaderIndex) const;
   Status status_;
   McapReader& mcapReader_;
   RecordReader recordReader_;
+  ChunkDecompressor decompressor_;
   ReadMessageOptions options_;
   std::unordered_set<ChannelId> selectedChannels_;
   // Known channels that the topic filter excludes.
@@ -947,10 +1030,8 @@ private:
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;
-  std::shared_ptr<PendingChunk> sparePendingChunk_;
-  // The next chunks to read, in order. Declared last so that the threads finish before the members
-  // they read are destroyed.
-  std::deque<std::shared_ptr<PendingChunk>> pendingChunks_;
+  // Declared last so that its threads finish before the members they read are destroyed.
+  std::shared_ptr<internal::ChunkPrefetcher> prefetcher_;
 };
 
 /**

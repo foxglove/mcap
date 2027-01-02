@@ -147,26 +147,57 @@ def _parse_chunk_records(data: bytes) -> List[McapRecord]:
     return records
 
 
+def _check_uncompressed_size(chunk: Chunk, max_ratio: int) -> None:
+    """Rejects a declared size that the chunk's data cannot decompress to. The size comes
+    from the file, so this is checked before allocating it."""
+    if chunk.uncompressed_size // max_ratio > len(chunk.data):
+        raise McapError(
+            f"{len(chunk.data)} bytes of {chunk.compression} data cannot decompress to "
+            f"{chunk.uncompressed_size} bytes"
+        )
+
+
+def _size_mismatch(chunk: Chunk, actual: Union[int, str]) -> McapError:
+    return McapError(
+        f"chunk uncompressed size mismatch: expected {chunk.uncompressed_size}, "
+        f"got {actual}"
+    )
+
+
 def _get_chunk_data(chunk: Chunk, validate_crc: bool = False) -> bytes:
     """Returns the decompressed contents of a chunk, validating the CRC if requested."""
     if chunk.compression == "zstd":
         if zstandard is None:
             raise UnsupportedCompressionError("zstandard")
+        # A non-empty block takes at least 4 bytes and holds at most 128 KiB.
+        _check_uncompressed_size(chunk, max_ratio=128 * 1024 // 4)
+        # If the frame declares its own size, zstandard allocates that instead. -1 means
+        # that it does not.
+        frame_size = zstandard.frame_content_size(chunk.data)
+        if frame_size not in (-1, chunk.uncompressed_size):
+            raise _size_mismatch(chunk, frame_size)
         data: bytes = zstandard.decompress(chunk.data, chunk.uncompressed_size)
     elif chunk.compression == "lz4":
         if lz4 is None:
             raise UnsupportedCompressionError("lz4")
-        data: bytes = lz4.decompress(chunk.data)  # type: ignore
+        # Each byte of a match length adds at most 255 bytes.
+        _check_uncompressed_size(chunk, max_ratio=255)
+        # The extra byte leaves room to tell a chunk that is too long from one that fits.
+        decompressor = lz4.LZ4FrameDecompressor()
+        data: bytes = decompressor.decompress(
+            chunk.data, max_length=chunk.uncompressed_size + 1
+        )
+        if len(data) > chunk.uncompressed_size:
+            raise _size_mismatch(chunk, "more")
+        if not decompressor.eof:
+            raise McapError("chunk ends in the middle of its lz4 data")
     elif chunk.compression == "":
         data = chunk.data
     else:
         raise UnsupportedCompressionError(chunk.compression)
 
     if len(data) != chunk.uncompressed_size:
-        raise McapError(
-            f"chunk uncompressed size mismatch: expected {chunk.uncompressed_size}, "
-            f"got {len(data)}"
-        )
+        raise _size_mismatch(chunk, len(data))
 
     if validate_crc and chunk.uncompressed_crc != 0:
         _check_crc(chunk.uncompressed_crc, zlib.crc32(data), chunk)

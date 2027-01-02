@@ -1,8 +1,17 @@
+#include "crc32.hpp"
 #include "internal.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #ifdef MCAP_ENABLE_THREADS
-#  include <future>
+#  include <array>
+#  include <condition_variable>
+#  include <deque>
+#  include <mutex>
+#  include <thread>
+#  ifndef _WIN32
+#    include <unistd.h>
+#  endif
 #endif
 #include <limits>
 #ifndef MCAP_COMPRESSION_NO_LZ4
@@ -30,6 +39,19 @@ inline Status CheckUncompressedSize(const std::string_view compression, uint64_t
     return Status{StatusCode::DecompressionSizeMismatch,
                   StrCat(compressedSize, " bytes of ", compression, " data cannot decompress to ",
                          uncompressedSize, " bytes")};
+  }
+  return Status();
+}
+
+// Checks the decompressed records of a chunk. A CRC of zero means that there is none to check.
+inline Status CheckChunkCRC(const Chunk& chunk, const std::byte* records, uint64_t size) {
+  if (chunk.uncompressedCrc == 0) {
+    return Status();
+  }
+  const uint32_t crc = crc32Final(crc32Update(CRC32_INIT, records, size));
+  if (crc != chunk.uncompressedCrc) {
+    return Status{StatusCode::InvalidCRC, StrCat("invalid CRC ", crc, ", expected ",
+                                                 chunk.uncompressedCrc)};
   }
   return Status();
 }
@@ -129,6 +151,36 @@ uint64_t FileReader::read(std::byte** output, uint64_t offset, uint64_t size) {
   // impossible even if the file grows while we're reading it.
   position_ += bytesRead;
   return bytesRead;
+}
+
+bool FileReader::supportsConcurrentRead() const {
+#if defined MCAP_ENABLE_THREADS && !defined _WIN32
+  return sizeof(off_t) >= sizeof(offset_type) && fileno(file_) >= 0;
+#else
+  return false;
+#endif
+}
+
+uint64_t FileReader::readInto(std::byte* output, uint64_t offset, uint64_t size) {
+#if defined MCAP_ENABLE_THREADS && !defined _WIN32
+  if (supportsConcurrentRead()) {
+    uint64_t bytesRead = 0;
+    size = offset < size_ ? std::min(size, size_ - offset) : 0;
+    while (bytesRead < size) {
+      // macOS fails reads of 2 GiB or more.
+      const size_t readSize = size_t(std::min<uint64_t>(size - bytesRead, 1 << 30));
+      const auto result =
+        pread(fileno(file_), output + bytesRead, readSize, off_t(offset + bytesRead));
+      if (result > 0) {
+        bytesRead += uint64_t(result);
+      } else if (result == 0 || errno != EINTR) {
+        break;
+      }
+    }
+    return bytesRead;
+  }
+#endif
+  return IReadable::readInto(output, offset, size);
 }
 
 // FileStreamReader ////////////////////////////////////////////////////////////
@@ -270,8 +322,12 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
 // ZStdReader //////////////////////////////////////////////////////////////////
 
 #ifndef MCAP_COMPRESSION_NO_ZSTD
+ZStdReader::~ZStdReader() {
+  ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(decompressionContext_));
+}
+
 void ZStdReader::reset(const std::byte* data, uint64_t size, uint64_t uncompressedSize) {
-  status_ = DecompressAll(data, size, uncompressedSize, &uncompressedData_);
+  status_ = decompress_(data, size, uncompressedSize, &uncompressedData_);
 }
 
 uint64_t ZStdReader::read(std::byte** output, uint64_t offset, uint64_t size) {
@@ -294,6 +350,11 @@ Status ZStdReader::status() const {
 
 Status ZStdReader::DecompressAll(const std::byte* data, uint64_t compressedSize,
                                  uint64_t uncompressedSize, ByteArray* output) {
+  return ZStdReader().decompress_(data, compressedSize, uncompressedSize, output);
+}
+
+Status ZStdReader::decompress_(const std::byte* data, uint64_t compressedSize,
+                               uint64_t uncompressedSize, ByteArray* output) {
   // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
   auto result =
     internal::CheckUncompressedSize("zstd", compressedSize, uncompressedSize, 128 * 1024 / 4);
@@ -302,10 +363,19 @@ Status ZStdReader::DecompressAll(const std::byte* data, uint64_t compressedSize,
     return result;
   }
 
+  if (!decompressionContext_) {
+    decompressionContext_ = ZSTD_createDCtx();
+    if (!decompressionContext_) {
+      output->clear();
+      return Status{StatusCode::DecompressionFailed, "failed to create zstd decompression context"};
+    }
+  }
+
   // Allocate space for the decompressed data
   output->resize(uncompressedSize);
 
-  const auto status = ZSTD_decompress(output->data(), uncompressedSize, data, compressedSize);
+  const auto status = ZSTD_decompressDCtx(static_cast<ZSTD_DCtx*>(decompressionContext_),
+                                          output->data(), uncompressedSize, data, compressedSize);
   if (status != uncompressedSize) {
     if (ZSTD_isError(status)) {
       const auto msg =
@@ -400,6 +470,8 @@ Status McapReader::open(std::ifstream& stream) {
 }
 
 void McapReader::close() {
+  // Before closing the file, because the threads read from it.
+  stopPrefetchers_();
   input_ = nullptr;
   if (file_) {
     std::fclose(file_);
@@ -411,6 +483,7 @@ void McapReader::close() {
 }
 
 void McapReader::reset_() {
+  stopPrefetchers_();
   // Clear the data source as well, so that a failed re-open leaves the reader fully closed
   // rather than pointing at the previous file with the rest of the state reset.
   input_ = nullptr;
@@ -431,6 +504,11 @@ void McapReader::reset_() {
 }
 
 Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& onProblem) {
+  return readSummary_(method, onProblem, false);
+}
+
+Status McapReader::readSummary_(ReadSummaryMethod method, const ProblemCallback& onProblem,
+                                bool validateChunkCRCs) {
   if (!input_) {
     const Status status{StatusCode::NotOpen};
     onProblem(status);
@@ -458,8 +536,12 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   }
 
   if (!parsed) {
-    auto status = readSummaryFromScan_(reader);
-    if (incomplete) {
+    auto status = readSummaryFromScan_(reader, validateChunkCRCs);
+    if (status.code == StatusCode::InvalidCRC) {
+      // Drop what the scan found, so that later reads scan again.
+      channels_.clear();
+      schemas_.clear();
+    } else if (incomplete) {
       // Keep the channels and schemas that the scan found, but use the indexes in the Summary
       // section. They include message indexes, and cover the whole file if the scan stopped early.
       if (!status.ok()) {
@@ -477,14 +559,6 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
       onProblem(scanStatus_);
     }
   }
-
-  // Convert the list of chunk indexes to an interval tree indexed by message start/end times
-  std::vector<ChunkInterval> chunkIntervals;
-  chunkIntervals.reserve(chunkIndexes_.size());
-  for (const auto& chunkIndex : chunkIndexes_) {
-    chunkIntervals.emplace_back(chunkIndex.messageStartTime, chunkIndex.messageEndTime, chunkIndex);
-  }
-  chunkRanges_ = internal::IntervalTree<ByteOffset, ChunkIndex>{std::move(chunkIntervals)};
 
   parsedSummary_ = true;
   return StatusCode::Success;
@@ -645,7 +719,7 @@ void McapReader::findMissingChannels_() {
   }
 }
 
-Status McapReader::readSummaryFromScan_(IReadable& reader) {
+Status McapReader::readSummaryFromScan_(IReadable& reader, bool validateChunkCRCs) {
   bool done = false;
   Statistics statistics{};
   statistics.messageStartTime = EndOffset;
@@ -661,6 +735,7 @@ Status McapReader::readSummaryFromScan_(IReadable& reader) {
   // An earlier summary may have moved this
   dataEnd_ = reader.size() - internal::FooterLength;
   TypedRecordReader typedReader{reader, dataStart_, dataEnd_};
+  typedReader.validateChunkCRCs = validateChunkCRCs;
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
@@ -810,6 +885,23 @@ LinearMessageView McapReader::readMessages(const ProblemCallback& onProblem,
 }
 
 std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOptions& options) const {
+  return chunkRange_([&](const ChunkIndex& chunkIndex) {
+    return options.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime);
+  });
+}
+
+std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
+                                                        Timestamp endingBefore) const {
+  if (!input_) {
+    return {0, 0};
+  }
+  return chunkRange_([&](const ChunkIndex& chunkIndex) {
+    return chunkIndex.messageEndTime >= startingAt && chunkIndex.messageStartTime <= endingBefore;
+  });
+}
+
+template <typename Overlaps>
+std::pair<ByteOffset, ByteOffset> McapReader::chunkRange_(const Overlaps& overlaps) const {
   if (!parsedSummary_) {
     // Nothing has validated the end of the file yet, so read to the end of the input, through the
     // Footer record and the trailing magic bytes, as a streamed read does.
@@ -822,41 +914,12 @@ std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOption
   ByteOffset dataStart = dataEnd_;
   ByteOffset dataEnd = dataStart_;
   for (const auto& chunkIndex : chunkIndexes_) {
-    if (options.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime)) {
+    if (overlaps(chunkIndex)) {
       dataStart = std::min(dataStart, chunkIndex.chunkStartOffset);
       dataEnd = std::max(dataEnd, chunkIndex.chunkStartOffset + chunkIndex.chunkLength);
     }
   }
   if (dataStart >= dataEnd) {
-    return {0, 0};
-  }
-  return {dataStart, dataEnd};
-}
-
-std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
-                                                        Timestamp endingBefore) const {
-  if (!input_) {
-    return {0, 0};
-  }
-  if (!parsedSummary_) {
-    // Nothing has validated the end of the file yet, so read to the end of the input, through the
-    // Footer record and the trailing magic bytes, as a streamed read does.
-    return {dataStart_, input_->size()};
-  }
-  if (chunkRanges_.empty() || hasUnchunkedMessages_) {
-    return {dataStart_, dataEnd_};
-  }
-
-  ByteOffset dataStart = dataEnd_;
-  ByteOffset dataEnd = dataStart_;
-  chunkRanges_.visit_overlapping(startingAt, endingBefore, [&](const auto& interval) {
-    const auto& chunkIndex = interval.value;
-    dataStart = std::min(dataStart, chunkIndex.chunkStartOffset);
-    dataEnd = std::max(dataEnd, chunkIndex.chunkStartOffset + chunkIndex.chunkLength);
-  });
-  dataEnd = std::max(dataEnd, dataStart);
-
-  if (dataStart == dataEnd) {
     return {0, 0};
   }
   return {dataStart, dataEnd};
@@ -1570,6 +1633,14 @@ void TypedChunkReader::reset(const Chunk& chunk, Compression compression) {
   decompressor->reset(chunk.records, chunk.compressedSize, chunk.uncompressedSize);
   reader_.reset(*decompressor, 0, decompressor->size());
   status_ = decompressor->status();
+  if (validateCRC && status_.ok()) {
+    std::byte* records = nullptr;
+    const uint64_t size = decompressor->read(&records, 0, decompressor->size());
+    status_ = internal::CheckChunkCRC(chunk, records, size);
+    if (!status_.ok()) {
+      reader_.reset(*decompressor, 0, 0);
+    }
+  }
 }
 
 bool TypedChunkReader::next() {
@@ -1778,8 +1849,12 @@ bool TypedRecordReader::next() {
           }
 
           // Start iterating through this chunk
+          chunkReader_.validateCRC = validateChunkCRCs;
           chunkReader_.reset(chunk, maybeCompression.value());
           status_ = chunkReader_.status();
+          if (status_.code == StatusCode::InvalidCRC) {
+            status_.message += internal::StrCat(" in chunk at offset ", reader_.curRecordOffset());
+          }
           parsingChunk_ = true;
         }
       }
@@ -1973,6 +2048,7 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   auto readMessageOptions = view.readMessageOptions_;
   if (readMessageOptions.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
     recordReader_.emplace(*(view_.mcapReader_.dataSource()), dataStart, dataEnd);
+    recordReader_->validateChunkCRCs = readMessageOptions.validateChunkCRCs;
 
     recordReader_->onSchema = [this](const SchemaPtr schema, ByteOffset,
                                      std::optional<ByteOffset>) {
@@ -2190,7 +2266,8 @@ IndexedMessageReader::IndexedMessageReader(
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
   const auto& chunkIndexes = mcapReader_.chunkIndexes();
   if (chunkIndexes.empty()) {
-    status_ = mcapReader_.readSummary(ReadSummaryMethod::AllowFallbackScan);
+    status_ = mcapReader_.readSummary_(
+      ReadSummaryMethod::AllowFallbackScan, [](const Status&) {}, options_.validateChunkCRCs);
     if (!status_.ok()) {
       return;
     }
@@ -2242,7 +2319,9 @@ IndexedMessageReader::IndexedMessageReader(
         chunkIndex.chunkStartOffset + chunkIndex.chunkLength + chunkIndex.messageIndexLength;
       job.messageStartTime = chunkIndex.messageStartTime;
       job.messageEndTime = chunkIndex.messageEndTime;
-      queue_.push(std::move(job));
+      job.chunkLength = chunkIndex.chunkLength;
+      job.uncompressedSize = chunkIndex.uncompressedSize;
+      queue_.push(job);
     }
   }
 }
@@ -2258,6 +2337,9 @@ size_t IndexedMessageReader::findFreeChunkSlot() {
 }
 
 Status IndexedMessageReader::readChunk(const internal::DecompressChunkJob& job, Chunk* chunk) {
+  if (!mcapReader_.dataSource()) {
+    return Status(StatusCode::NotOpen);
+  }
   // Read the chunk record. The message indices after it are not read.
   recordReader_.reset(*mcapReader_.dataSource(), job.chunkStartOffset, job.messageIndexEndOffset);
   const auto record = recordReader_.next();
@@ -2271,7 +2353,9 @@ Status IndexedMessageReader::readChunk(const internal::DecompressChunkJob& job, 
   return McapReader::ParseChunk(*record, chunk);
 }
 
-Status IndexedMessageReader::loadChunk(const Chunk& chunk, ChunkSlot& slot) const {
+Status IndexedMessageReader::loadChunk(const Chunk& chunk, ChunkDecompressor& decompressor,
+                                       ChunkSlot& slot) const {
+  (void)decompressor;  // Not used if both compressions are disabled.
   const auto compression = McapReader::ParseCompression(chunk.compression);
   if (!compression.has_value()) {
     return Status(StatusCode::UnrecognizedCompression,
@@ -2279,56 +2363,73 @@ Status IndexedMessageReader::loadChunk(const Chunk& chunk, ChunkSlot& slot) cons
   }
   Status status;
   if (*compression == Compression::None) {
-    slot.decompressedChunk.assign(chunk.records, chunk.records + chunk.uncompressedSize);
+    slot.buffer.assign(chunk.records, chunk.records + chunk.uncompressedSize);
   }
 #ifndef MCAP_COMPRESSION_NO_LZ4
   else if (*compression == Compression::Lz4) {
-    LZ4Reader lz4Reader;
-    status = lz4Reader.decompressAll(chunk.records, chunk.compressedSize, chunk.uncompressedSize,
-                                     &slot.decompressedChunk);
+    status = decompressor.lz4.decompressAll(chunk.records, chunk.compressedSize,
+                                            chunk.uncompressedSize, &slot.buffer);
   }
 #endif
 #ifndef MCAP_COMPRESSION_NO_ZSTD
   else if (*compression == Compression::Zstd) {
-    status = ZStdReader::DecompressAll(chunk.records, chunk.compressedSize, chunk.uncompressedSize,
-                                       &slot.decompressedChunk);
+    status = decompressor.zstd.decompress_(chunk.records, chunk.compressedSize,
+                                           chunk.uncompressedSize, &slot.buffer);
   }
 #endif
   else {
     status = Status(StatusCode::UnsupportedCompression,
                     internal::StrCat("unhandled compression: ", chunk.compression));
   }
+  slot.recordsOffset = 0;
+  slot.recordsSize = slot.buffer.size();
+  return status.ok() ? scanChunk(chunk, slot) : status;
+}
+
+Status IndexedMessageReader::scanChunk(const Chunk& chunk, ChunkSlot& slot) const {
+  Status status;
+  if (options_.validateChunkCRCs) {
+    status =
+      internal::CheckChunkCRC(chunk, slot.buffer.data() + slot.recordsOffset, slot.recordsSize);
+    if (!status.ok()) {
+      status.message += internal::StrCat(" in chunk at offset ", slot.chunkStartOffset);
+    }
+  }
   return status.ok() ? scanChunkForMessages(slot) : status;
 }
 
 Status IndexedMessageReader::scanChunkForMessages(ChunkSlot& chunkSlot) const {
   const ByteOffset chunkStartOffset = chunkSlot.chunkStartOffset;
-  const std::byte* data = chunkSlot.decompressedChunk.data();
-  const uint64_t size = chunkSlot.decompressedChunk.size();
+  const std::byte* data = chunkSlot.buffer.data() + chunkSlot.recordsOffset;
+  const uint64_t size = chunkSlot.recordsSize;
   chunkSlot.messages.clear();
   constexpr uint64_t RecordHeaderSize = 1 + 8;
   // Message fields before the data: channel id, sequence, log time and publish time.
   constexpr uint64_t MessageFieldsSize = 2 + 4 + 8 + 8;
+  Status status;
   uint64_t offset = 0;
   while (offset < size) {
     if (size - offset < RecordHeaderSize) {
-      return Status(StatusCode::InvalidRecord,
-                    internal::StrCat("truncated record header at offset ", offset,
-                                     " in chunk at offset ", chunkStartOffset));
+      status = Status(StatusCode::InvalidRecord,
+                      internal::StrCat("truncated record header at offset ", offset,
+                                       " in chunk at offset ", chunkStartOffset));
+      break;
     }
     const auto opcode = OpCode(data[offset]);
     const uint64_t recordSize = internal::ParseUint64(data + offset + 1);
     const uint64_t recordStart = offset + RecordHeaderSize;
     if (recordSize > size - recordStart) {
-      return Status(
-        StatusCode::InvalidRecord,
-        internal::StrCat("record at offset ", offset, " with size ", recordSize,
-                         " extends past the end of chunk at offset ", chunkStartOffset));
+      status =
+        Status(StatusCode::InvalidRecord,
+               internal::StrCat("record at offset ", offset, " with size ", recordSize,
+                                " extends past the end of chunk at offset ", chunkStartOffset));
+      break;
     }
     if (opcode == OpCode::Message) {
       if (recordSize < MessageFieldsSize) {
-        return Status(StatusCode::InvalidRecord,
-                      internal::StrCat("invalid Message length: ", recordSize));
+        status = Status(StatusCode::InvalidRecord,
+                        internal::StrCat("invalid Message length: ", recordSize));
+        break;
       }
       const ChannelId channelId = internal::ParseUint16(data + recordStart);
       const Timestamp logTime = internal::ParseUint64(data + recordStart + 2 + 4);
@@ -2340,75 +2441,303 @@ Status IndexedMessageReader::scanChunkForMessages(ChunkSlot& chunkSlot) const {
     }
     offset = recordStart + recordSize;
   }
+  // Keep the messages before a damaged record, for callers that go on after the problem.
   // Most chunks are already in log time order.
   if (!std::is_sorted(chunkSlot.messages.begin(), chunkSlot.messages.end())) {
     std::sort(chunkSlot.messages.begin(), chunkSlot.messages.end());
   }
   chunkSlot.unreadMessages = chunkSlot.messages.size();
-  return StatusCode::Success;
+  return status;
 }
 
 #ifdef MCAP_ENABLE_THREADS
-struct IndexedMessageReader::PendingChunk {
-  Chunk chunk;
-  ByteArray compressed;
-  ChunkSlot slot;
-  std::future<Status> loaded;
-};
+// Loads the next chunks of an IndexedMessageReader on other threads. The public methods are called
+// on the thread that uses the reader.
+struct internal::ChunkPrefetcher {
+  explicit ChunkPrefetcher(IndexedMessageReader& reader)
+      : reader_(reader)
+      , source_(*reader.mcapReader_.dataSource())
+      , sourceSize_(source_.size())
+      , concurrentRead_(source_.supportsConcurrentRead()) {}
 
-void IndexedMessageReader::startPendingChunks() {
-  while (pendingChunks_.size() < options_.decompressionThreads) {
-    const auto* job = queue_.peekChunk(pendingChunks_.size());
-    if (!job) {
+  ~ChunkPrefetcher() {
+    stop();
+  }
+
+  // Stops the threads. After this, the data source is not used.
+  void stop() {
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      stopped_ = true;
+    }
+    itemAdded_.notify_all();
+    for (auto& thread : threads_) {
+      thread.join();
+    }
+    threads_.clear();
+  }
+
+  // Gives the threads more chunks to load, in the order of the queue.
+  void start() {
+    // A chunk that is not prefetched is loaded when it is needed, so ignore failures.
+    try {
+      addItems();
+    } catch (...) {
+    }
+  }
+
+  // Moves the next chunk into `slot`. Returns false if it was not loaded.
+  bool take(IndexedMessageReader::ChunkSlot& slot) {
+    spares_.emplace_back();
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (stopped_ || items_.empty()) {
+      spares_.pop_back();
+      return false;
+    }
+    auto& item = *items_.front();
+    if (unstartedItems_ < items_.size()) {
+      itemFinished_.wait(lock, [&] {
+        return item.finished;
+      });
+    } else {
+      // No thread has started it yet, so load it here instead of waiting.
+      --unstartedItems_;
+      lock.unlock();
+      load(item, reader_.decompressor_);
+      lock.lock();
+    }
+    itemsSize_ -= item.size;
+    spares_.back() = std::move(items_.front());
+    items_.pop_front();
+    if (item.loaded) {
+      // Keep the buffers of the slot's previous chunk for another one.
+      std::swap(slot, item.slot);
+    }
+    const bool loaded = item.loaded;
+    // There are more items than threads for small chunks. Do not keep large buffers in all of them.
+    if (items_.size() + spares_.size() > reader_.options_.decompressionThreads &&
+        std::max(item.input.capacity(), item.slot.buffer.capacity()) >
+          2 * std::max(item.size, TaskSize / MaxTaskItems)) {
+      spares_.pop_back();
+    }
+    return loaded;
+  }
+
+private:
+  struct Item {
+    DecompressChunkJob job;
+    uint64_t size = 0;
+    // The Chunk record if load() reads it, or the `records` of `chunk` if it has been read before.
+    ByteArray input;
+    bool readInLoad = false;
+    Chunk chunk;
+    IndexedMessageReader::ChunkSlot slot;
+    // If a chunk cannot be loaded, the reader loads it again to find out why.
+    bool loaded = false;
+    bool finished = false;  // Guarded by `mutex_`.
+  };
+
+  // A thread takes small chunks until it has this many bytes or chunks.
+  static constexpr uint64_t TaskSize = 64 * 1024;
+  static constexpr size_t MaxTaskItems = 32;
+  static constexpr uint64_t RecordHeaderSize = 1 + 8;
+
+  void addItems() {
+    const size_t threadCount = reader_.options_.decompressionThreads;
+    std::vector<std::unique_ptr<Item>> added;
+    uint64_t addedSize = 0;
+    // True if each thread has at least one chunk, and small chunks for `fraction` of a task.
+    const auto hasItems = [&](double fraction) {
+      const size_t count = items_.size() + added.size();
+      const double tasks = fraction * double(threadCount);
+      return count >= threadCount && (double(itemsSize_ + addedSize) >= tasks * double(TaskSize) ||
+                                      double(count) >= tasks * double(MaxTaskItems));
+    };
+    // Add small chunks many at a time, because waking up a thread takes longer than loading one.
+    if (stopped_ || hasItems(0.5)) {
       return;
     }
-    auto pending = std::move(sparePendingChunk_);
-    if (!pending) {
-      pending = std::make_shared<PendingChunk>();
-    }
-    auto& chunk = pending->chunk;
-    std::promise<Status> loaded;
-    // Any failure to read this chunk is reported when the chunk is needed.
-    try {
-      const auto status = readChunk(*job, &chunk);
-      pending->slot.chunkStartOffset = job->chunkStartOffset;
-      // Smaller chunks take less time to decompress than a thread takes to start.
-      constexpr uint64_t MinChunkSize = 32 * 1024;
-      if (status.ok() && !chunk.compression.empty() && chunk.uncompressedSize >= MinChunkSize) {
-        // The data source's buffer is only valid until the next read.
-        pending->compressed.assign(chunk.records, chunk.records + chunk.compressedSize);
-        chunk.records = pending->compressed.data();
-        pending->loaded = std::async([this, target = pending.get()] {
-          return loadChunk(target->chunk, target->slot);
-        });
+    while (!hasItems(1)) {
+      const auto* job = reader_.queue_.peekChunk(items_.size() + added.size());
+      if (!job) {
+        break;
+      }
+      std::unique_ptr<Item> item;
+      if (spares_.empty()) {
+        item = std::make_unique<Item>();
       } else {
-        loaded.set_value(status.ok() ? loadChunk(chunk, pending->slot) : status);
+        item = std::move(spares_.back());
+        spares_.pop_back();
+      }
+      prepare(*item, *job);
+      addedSize += item->size;
+      added.push_back(std::move(item));
+    }
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      for (auto& item : added) {
+        const uint64_t size = item->size;
+        items_.push_back(std::move(item));
+        itemsSize_ += size;
+        ++unstartedItems_;
+      }
+    }
+    for (size_t i = 0; i < added.size(); ++i) {
+      itemAdded_.notify_one();
+    }
+    while (threads_.size() < std::min(threadCount, items_.size())) {
+      // If this fails, take() loads the chunks that no thread has started.
+      threads_.emplace_back([this] {
+        run();
+      });
+    }
+  }
+
+  void prepare(Item& item, const DecompressChunkJob& job) {
+    item.job = job;
+    // Either size can be wrong in a damaged file. A chunk that is larger than this is not
+    // prefetched, so that this limits the memory.
+    item.size = std::max(job.chunkLength, job.uncompressedSize);
+    item.loaded = false;
+    item.finished = false;
+    item.slot.chunkStartOffset = job.chunkStartOffset;
+    item.chunk.records = nullptr;
+    // Anything unusual is left to readChunk().
+    item.readInLoad = concurrentRead_ && job.chunkStartOffset <= sourceSize_ &&
+                      job.chunkLength <= sourceSize_ - job.chunkStartOffset &&
+                      job.chunkLength > RecordHeaderSize &&
+                      job.chunkLength == size_t(job.chunkLength) &&
+                      job.messageIndexEndOffset > job.chunkStartOffset;
+    if (item.readInLoad) {
+      return;
+    }
+    // The data source's buffer is only valid until the next read, so copy the records.
+    try {
+      Chunk chunk;
+      if (reader_.readChunk(job, &chunk).ok() &&
+          std::max(chunk.compressedSize, chunk.uncompressedSize) <= item.size) {
+        item.input.assign(chunk.records, chunk.records + chunk.compressedSize);
+        item.chunk = chunk;
+        item.chunk.records = item.input.data();
       }
     } catch (...) {
-      loaded.set_exception(std::current_exception());
     }
-    if (!pending->loaded.valid()) {
-      pending->loaded = loaded.get_future();
-    }
-    pendingChunks_.push_back(std::move(pending));
   }
-}
 
-Status IndexedMessageReader::takePendingChunk(ChunkSlot& slot) {
-  auto pending = std::move(pendingChunks_.front());
-  pendingChunks_.pop_front();
-  const auto status = pending->loaded.get();
-  // Keep the buffers of the slot's previous chunk for the next one.
-  std::swap(slot, pending->slot);
-  sparePendingChunk_ = std::move(pending);
-  return status;
-}
+  void run() {
+    IndexedMessageReader::ChunkDecompressor decompressor;
+    std::array<Item*, MaxTaskItems> task;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      itemAdded_.wait(lock, [this] {
+        return stopped_ || unstartedItems_ > 0;
+      });
+      if (stopped_) {
+        return;
+      }
+      size_t count = 0;
+      uint64_t taskSize = 0;
+      while (unstartedItems_ > 0 && taskSize < TaskSize && count < task.size()) {
+        task[count] = items_[items_.size() - unstartedItems_].get();
+        taskSize += task[count]->size;
+        ++count;
+        --unstartedItems_;
+      }
+      lock.unlock();
+      for (size_t i = 0; i < count; ++i) {
+        load(*task[i], decompressor);
+      }
+      lock.lock();
+      for (size_t i = 0; i < count; ++i) {
+        task[i]->finished = true;
+      }
+      itemFinished_.notify_one();
+    }
+  }
+
+  // Runs on any thread.
+  void load(Item& item, IndexedMessageReader::ChunkDecompressor& decompressor) const {
+    try {
+      auto& chunk = item.chunk;
+      if (item.readInLoad && !readRecord(item)) {
+        return;
+      }
+      if (!chunk.records) {
+        return;
+      }
+      if (chunk.compression.empty()) {
+        // Use the records where they are instead of copying them.
+        item.slot.recordsOffset = size_t(chunk.records - item.input.data());
+        item.slot.recordsSize = chunk.uncompressedSize;
+        item.slot.buffer.swap(item.input);
+        item.loaded = reader_.scanChunk(chunk, item.slot).ok();
+      } else {
+        item.loaded = reader_.loadChunk(chunk, decompressor, item.slot).ok();
+      }
+    } catch (...) {
+    }
+  }
+
+  // Reads the chunk into `item.input` and parses it.
+  bool readRecord(Item& item) const {
+    const uint64_t offset = item.job.chunkStartOffset;
+    const uint64_t size = item.job.chunkLength;
+    // Check the size before allocating memory for it.
+    std::array<std::byte, RecordHeaderSize> header;
+    if (source_.readInto(header.data(), offset, header.size()) != header.size() ||
+        OpCode(header[0]) != OpCode::Chunk ||
+        ParseUint64(header.data() + 1) != size - header.size()) {
+      return false;
+    }
+    if (item.input.size() < size) {
+      item.input.resize(size_t(size));
+    }
+    Record record;
+    record.opcode = OpCode::Chunk;
+    record.dataSize = size - header.size();
+    record.data = item.input.data();
+    return source_.readInto(record.data, offset + header.size(), record.dataSize) ==
+             record.dataSize &&
+           McapReader::ParseChunk(record, &item.chunk).ok() &&
+           item.chunk.uncompressedSize <= item.size;
+  }
+
+  IndexedMessageReader& reader_;
+  IReadable& source_;
+  const uint64_t sourceSize_;
+  const bool concurrentRead_;
+  std::vector<std::thread> threads_;
+  std::vector<std::unique_ptr<Item>> spares_;
+  // The sum of the sizes in `items_`.
+  uint64_t itemsSize_ = 0;
+  std::mutex mutex_;
+  std::condition_variable itemAdded_;
+  std::condition_variable itemFinished_;
+  // The next chunks of the queue, in order. Only the thread that uses the reader changes this, with
+  // `mutex_` locked.
+  std::deque<std::unique_ptr<Item>> items_;
+  // How many items at the end of `items_` no thread has started. Guarded by `mutex_`.
+  size_t unstartedItems_ = 0;
+  bool stopped_ = false;  // Guarded by `mutex_`.
+};
 #endif
 
-void IndexedMessageReader::queueNextMessage(size_t chunkReaderIndex) {
+void McapReader::stopPrefetchers_() {
+#ifdef MCAP_ENABLE_THREADS
+  for (const auto& weak : prefetchers_) {
+    if (const auto prefetcher = weak.lock()) {
+      prefetcher->stop();
+    }
+  }
+#endif
+  prefetchers_.clear();
+}
+
+std::optional<internal::ReadMessageJob> IndexedMessageReader::nextMessageJob(
+  size_t chunkReaderIndex) const {
   const auto& chunkSlot = chunkSlots_[chunkReaderIndex];
   if (chunkSlot.unreadMessages == 0) {
-    return;
+    return std::nullopt;
   }
   const bool reverse = options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
   const auto& [logTime, offset] =
@@ -2419,70 +2748,80 @@ void IndexedMessageReader::queueNextMessage(size_t chunkReaderIndex) {
   job.offset.offset = offset;
   job.offset.chunkOffset = chunkSlot.chunkStartOffset;
   job.timestamp = logTime;
-  queue_.push(std::move(job));
+  return job;
 }
 
 bool IndexedMessageReader::next() {
   while (queue_.len() != 0) {
-#ifdef MCAP_ENABLE_THREADS
-    startPendingChunks();
-#endif
-    auto nextItem = queue_.pop();
-    if (std::holds_alternative<internal::DecompressChunkJob>(nextItem)) {
-      const auto& decompressChunkJob = std::get<internal::DecompressChunkJob>(nextItem);
-      // The job here is to decompress the chunk into a slot, then scan it to find
-      // every message in that chunk that needs to be read. The queue holds only the next message of
-      // each open chunk.
-
-      // First, find a chunk slot to decompress this chunk into.
-      size_t chunkReaderIndex = findFreeChunkSlot();
-      auto& chunkSlot = chunkSlots_[chunkReaderIndex];
-      chunkSlot.chunkStartOffset = decompressChunkJob.chunkStartOffset;
-#ifdef MCAP_ENABLE_THREADS
-      if (options_.decompressionThreads > 0) {
-        status_ = takePendingChunk(chunkSlot);
-      } else
-#endif
-      {
-        Chunk chunk;
-        status_ = readChunk(decompressChunkJob, &chunk);
-        if (status_.ok()) {
-          status_ = loadChunk(chunk, chunkSlot);
-        }
-      }
-      if (!status_.ok()) {
-        return false;
-      }
-      queueNextMessage(chunkReaderIndex);
-    } else if (std::holds_alternative<internal::ReadMessageJob>(nextItem)) {
+    if (const auto* next = queue_.nextMessage()) {
       // Read the message out of the already-decompressed chunk.
-      const auto& readMessageJob = std::get<internal::ReadMessageJob>(nextItem);
+      const auto readMessageJob = *next;
       auto& chunkSlot = chunkSlots_[readMessageJob.chunkReaderIndex];
       assert(chunkSlot.unreadMessages > 0);
       chunkSlot.unreadMessages--;
-      queueNextMessage(readMessageJob.chunkReaderIndex);
-      BufferReader reader;
-      reader.reset(chunkSlot.decompressedChunk.data(), chunkSlot.decompressedChunk.size(),
-                   chunkSlot.decompressedChunk.size());
-      recordReader_.reset(reader, readMessageJob.offset.offset, chunkSlot.decompressedChunk.size());
-      auto record = recordReader_.next();
-      status_ = recordReader_.status();
-      if (!status_.ok()) {
-        return false;
+      if (const auto job = nextMessageJob(readMessageJob.chunkReaderIndex)) {
+        queue_.replaceMessage(*job);
+      } else {
+        queue_.popMessage();
       }
-      if (record->opcode != OpCode::Message) {
-        status_ =
-          Status(StatusCode::InvalidRecord,
-                 internal::StrCat("expected a message record, got ", OpCodeString(record->opcode)));
-        return false;
-      }
+      // scanChunkForMessages() has checked that there is a Message record at this offset.
+      std::byte* data =
+        chunkSlot.buffer.data() + chunkSlot.recordsOffset + readMessageJob.offset.offset;
+      const Record record{OpCode(data[0]), internal::ParseUint64(data + 1), data + 9};
       Message message;
-      status_ = McapReader::ParseMessage(*record, &message);
+      status_ = McapReader::ParseMessage(record, &message);
       if (!status_.ok()) {
         return false;
       }
       onMessage_(message, readMessageJob.offset);
       return true;
+    }
+
+    // The next job is to decompress a chunk into a free slot and to find the messages in it that
+    // need to be read. The queue holds only the next message of each open chunk.
+    const size_t chunkReaderIndex = findFreeChunkSlot();
+    auto& chunkSlot = chunkSlots_[chunkReaderIndex];
+    bool loaded = false;
+#ifdef MCAP_ENABLE_THREADS
+    // There is no data source after McapReader::close().
+    if (options_.decompressionThreads > 0 && mcapReader_.dataSource()) {
+      if (!prefetcher_) {
+        auto prefetcher = std::make_shared<internal::ChunkPrefetcher>(*this);
+        // McapReader::close() stops the threads. Forget those of earlier reads.
+        auto& prefetchers = mcapReader_.prefetchers_;
+        prefetchers.erase(std::remove_if(prefetchers.begin(), prefetchers.end(),
+                                         [](const auto& other) {
+                                           return other.expired();
+                                         }),
+                          prefetchers.end());
+        prefetchers.push_back(prefetcher);
+        prefetcher_ = std::move(prefetcher);
+        prefetcher_->start();
+      }
+      loaded = prefetcher_->take(chunkSlot);
+    }
+#endif
+    const auto decompressChunkJob = queue_.popChunk();
+#ifdef MCAP_ENABLE_THREADS
+    if (prefetcher_) {
+      prefetcher_->start();
+    }
+#endif
+    if (loaded) {
+      status_ = StatusCode::Success;
+    } else {
+      chunkSlot.chunkStartOffset = decompressChunkJob.chunkStartOffset;
+      Chunk chunk;
+      status_ = readChunk(decompressChunkJob, &chunk);
+      if (status_.ok()) {
+        status_ = loadChunk(chunk, decompressor_, chunkSlot);
+      }
+    }
+    if (const auto job = nextMessageJob(chunkReaderIndex)) {
+      queue_.push(*job);
+    }
+    if (!status_.ok()) {
+      return false;
     }
   }
   if (status_.ok()) {

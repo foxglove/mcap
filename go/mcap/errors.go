@@ -13,6 +13,9 @@ var ErrMetadataNotFound = errors.New("metadata not found")
 var ErrNestedChunk = errors.New("detected nested chunk")
 var ErrChunkTooLarge = errors.New("chunk exceeds configured maximum size")
 var ErrRecordTooLarge = errors.New("record exceeds configured maximum size")
+
+// ErrInvalidChunkCRC is returned when the contents of a chunk do not match its CRC.
+var ErrInvalidChunkCRC = errors.New("invalid chunk CRC")
 var ErrInvalidZeroOpcode = errors.New("invalid zero opcode")
 
 // ErrUnknownSchema is returned when a schema ID is not known to the writer.

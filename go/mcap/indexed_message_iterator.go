@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/bits"
 	"slices"
@@ -48,6 +49,8 @@ type indexedMessageIterator struct {
 	topics map[string]bool
 	bounds logTimeRange
 	order  ReadOrder
+
+	validateChunkCRCs bool
 
 	// channels holds the channels on selected topics, and otherChannels the rest. A channel in neither
 	// has not been found yet: it is missing from the summary section.
@@ -348,7 +351,10 @@ func (it *indexedMessageIterator) scanForDefinitions() (bool, error) {
 func (it *indexedMessageIterator) readDefinitions(record io.Reader) error {
 	// Keep the lexer, because a new one allocates a new decompressor.
 	if it.definitionLexer == nil {
-		lexer, err := NewLexer(nil, &LexerOptions{SkipMagic: true})
+		lexer, err := NewLexer(nil, &LexerOptions{
+			SkipMagic:         true,
+			ValidateChunkCRCs: it.validateChunkCRCs,
+		})
 		if err != nil {
 			return fmt.Errorf("failed to create lexer: %w", err)
 		}
@@ -438,6 +444,16 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	if err != nil {
 		return fmt.Errorf("failed to parse chunk: %w", err)
 	}
+	compression := CompressionFormat(parsedChunk.Compression)
+	switch compression {
+	case CompressionNone, CompressionZSTD, CompressionLZ4:
+	default:
+		return fmt.Errorf("unsupported compression %s", compression)
+	}
+	err = checkUncompressedSize(compression, uint64(len(parsedChunk.Records)), parsedChunk.UncompressedSize)
+	if err != nil {
+		return err
+	}
 	// decompress the chunk data
 	chunkSlotIndex := -1
 	for i, chunkSlot := range it.chunkSlots {
@@ -460,17 +476,21 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	} else {
 		chunkSlot.buf = chunkSlot.buf[:bufSize]
 	}
-	switch CompressionFormat(parsedChunk.Compression) {
+	switch compression {
 	case CompressionNone:
 		copy(chunkSlot.buf, parsedChunk.Records)
 	case CompressionZSTD:
 		if it.zstdDecoder == nil {
-			it.zstdDecoder, err = zstd.NewReader(nil)
+			// Without the limit, DecodeAll would grow the buffer for as long as the data decompresses.
+			it.zstdDecoder, err = zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
 			if err != nil {
 				return fmt.Errorf("failed to instantiate zstd decoder: %w", err)
 			}
 		}
 		chunkSlot.buf, err = it.zstdDecoder.DecodeAll(parsedChunk.Records, chunkSlot.buf[:0])
+		if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			return fmt.Errorf("chunk has more than the expected %d bytes", bufSize)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to decode chunk data: %w", err)
 		}
@@ -486,8 +506,12 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 		if err := readExactly(it.lz4Reader, chunkSlot.buf); err != nil {
 			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
 		}
-	default:
-		return fmt.Errorf("unsupported compression %s", parsedChunk.Compression)
+	}
+	if it.validateChunkCRCs && parsedChunk.UncompressedCRC != 0 {
+		crc := crc32.ChecksumIEEE(chunkSlot.buf)
+		if crc != parsedChunk.UncompressedCRC {
+			return fmt.Errorf("%w: %x != %x", ErrInvalidChunkCRC, crc, parsedChunk.UncompressedCRC)
+		}
 	}
 	// produce message indexes for the newly decompressed chunk data.
 	var maxLogTime uint64

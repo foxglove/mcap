@@ -111,7 +111,7 @@ The Rust workspace is defined at the repo root and includes the `mcap` library c
 
 ## Swift
 
-**Prerequisites:** Swift ≥ 5.5. `Package.swift` is at the **repo root** — run these commands from the root, not from `swift/`.
+**Prerequisites:** Swift ≥ 5.7. `Package.swift` is at the **repo root** — run these commands from the root, not from `swift/`.
 
 | Action | Command                                                              |
 | ------ | -------------------------------------------------------------------- |

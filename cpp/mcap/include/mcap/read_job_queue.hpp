@@ -2,7 +2,7 @@
 
 #include "types.hpp"
 #include <algorithm>
-#include <variant>
+#include <vector>
 
 namespace mcap::internal {
 
@@ -25,12 +25,9 @@ struct DecompressChunkJob {
   Timestamp messageEndTime;
   ByteOffset chunkStartOffset;
   ByteOffset messageIndexEndOffset;
+  uint64_t chunkLength;
+  uint64_t uncompressedSize;
 };
-
-/**
- * @brief A union of jobs that an indexed MCAP reader executes.
- */
-using ReadJob = std::variant<ReadMessageJob, DecompressChunkJob>;
 
 /**
  * @brief A priority queue of jobs for an indexed MCAP reader to execute.
@@ -86,36 +83,68 @@ public:
   explicit ReadJobQueue(bool reverse)
       : reverse_(reverse) {}
 
-  void push(DecompressChunkJob&& decompressChunkJob) {
-    chunks_.push_back(std::move(decompressChunkJob));
+  void push(const DecompressChunkJob& job) {
+    chunks_.push_back(job);
     chunksSorted_ = false;
   }
 
-  void push(ReadMessageJob&& readMessageJob) {
-    messages_.push_back(std::move(readMessageJob));
+  void push(const ReadMessageJob& job) {
+    messages_.push_back(job);
     std::push_heap(messages_.begin(), messages_.end(), comparator());
   }
 
-  ReadJob pop() {
+  /**
+   * @brief Returns the next job if it is to read a message, or nullptr if it is to decompress a
+   * chunk. The queue must not be empty.
+   */
+  const ReadMessageJob* nextMessage() {
     sortChunks();
     if (messages_.empty() || (!chunks_.empty() && isAfter(messages_.front(), chunks_.back()))) {
-      const auto popped = chunks_.back();
-      chunks_.pop_back();
-      return popped;
+      return nullptr;
     }
-    std::pop_heap(messages_.begin(), messages_.end(), comparator());
-    const auto popped = messages_.back();
-    messages_.pop_back();
+    return &messages_.front();
+  }
+
+  /**
+   * @brief Removes and returns the next chunk. Only valid after `nextMessage()` returned nullptr.
+   */
+  DecompressChunkJob popChunk() {
+    const auto popped = chunks_.back();
+    chunks_.pop_back();
     return popped;
   }
 
   /**
-   * @brief returns the chunk job that will be popped after `n` other chunk jobs, or nullptr if
-   * there are not that many left.
+   * @brief Returns the chunk that `popChunk()` returns after `n` others, or nullptr if there are
+   * not that many left.
    */
   const DecompressChunkJob* peekChunk(size_t n) {
     sortChunks();
     return n < chunks_.size() ? &chunks_[chunks_.size() - 1 - n] : nullptr;
+  }
+
+  void popMessage() {
+    std::pop_heap(messages_.begin(), messages_.end(), comparator());
+    messages_.pop_back();
+  }
+
+  /**
+   * @brief Same as `popMessage()` and then `push(job)`, but faster.
+   */
+  void replaceMessage(const ReadMessageJob& job) {
+    // Move the jobs that come before the new one up from below the top of the heap.
+    size_t index = 0;
+    for (size_t child = 1; child < messages_.size(); child = 2 * index + 1) {
+      if (child + 1 < messages_.size() && isAfter(messages_[child], messages_[child + 1])) {
+        ++child;
+      }
+      if (!isAfter(job, messages_[child])) {
+        break;
+      }
+      messages_[index] = messages_[child];
+      index = child;
+    }
+    messages_[index] = job;
   }
 
   size_t len() const {
