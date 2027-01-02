@@ -836,15 +836,18 @@ private:
  * The required McapWriterOptions are:
  *  - noChunking: false
  *  - noChunkIndex: false, unless noSummary is true
- *
- * If the Summary section is missing Channel records, `onMessage` also receives messages on channels
- * that were unknown when this was constructed, whatever the topic filter. `McapReader::channel()`
- * can return nullptr for them.
  */
 struct MCAP_PUBLIC IndexedMessageReader {
 public:
+  /**
+   * @param includeUnknownChannels Also pass `onMessage` the messages on channels that the reader
+   * has no Channel record for when this is constructed, for example because the Summary section
+   * omits it, whatever the topic filter. `McapReader::channel()` can return nullptr for them. By
+   * default, those messages are skipped.
+   */
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
-                       const std::function<void(const Message&, RecordOffset)> onMessage);
+                       const std::function<void(const Message&, RecordOffset)> onMessage,
+                       bool includeUnknownChannels = false);
 
   /**
    * @brief reads the next message out of the MCAP.
@@ -881,6 +884,7 @@ private:
   std::unordered_set<ChannelId> selectedChannels_;
   // Known channels that the topic filter excludes.
   std::unordered_set<ChannelId> unselectedChannels_;
+  bool includeUnknownChannels_;
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;

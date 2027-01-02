@@ -4,6 +4,7 @@
 #define CATCH_CONFIG_RUNNER
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -690,6 +691,52 @@ TEST_CASE("Messages on channels missing from the summary are not lost", "[reader
   } else {
     REQUIRE(problems == std::vector{expected});
   }
+}
+
+TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noMessageIndex = GENERATE(true, false);
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  WriteMsg(writer, channel.id, 1, 2, 2, std::vector<std::byte>(10));
+  writer.close();
+  // Move the second message to a channel that is not in the file. This is the start of its record:
+  // opcode, length, channel ID, sequence.
+  std::array<std::byte, 1 + 8 + 2 + 4> start{};
+  start[0] = std::byte(mcap::OpCode::Message);
+  start[1] = std::byte(2 + 4 + 8 + 8 + 10);
+  start[9] = std::byte(channel.id);
+  start[11] = std::byte(1);
+  const auto record =
+    std::search(buffer.buffer.begin(), buffer.buffer.end(), start.begin(), start.end());
+  REQUIRE(record != buffer.buffer.end());
+  record[9] = std::byte(99);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  const auto read = [&](bool includeUnknownChannels) {
+    std::vector<mcap::ChannelId> channelIds;
+    mcap::ReadMessageOptions options;
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+    mcap::IndexedMessageReader indexedReader(
+      reader, options,
+      [&](const mcap::Message& message, mcap::RecordOffset) {
+        channelIds.push_back(message.channelId);
+      },
+      includeUnknownChannels);
+    while (indexedReader.next()) {
+    }
+    requireOk(indexedReader.status());
+    return channelIds;
+  };
+  REQUIRE(read(false) == std::vector<mcap::ChannelId>{channel.id});
+  REQUIRE(read(true) == std::vector<mcap::ChannelId>{channel.id, 99});
 }
 
 TEST_CASE("Channels from an earlier read do not make a summary complete", "[reader]") {

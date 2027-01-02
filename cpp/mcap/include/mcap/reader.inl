@@ -1985,7 +1985,9 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   } else {
     indexedMessageReader_.emplace(view_.mcapReader_, readMessageOptions,
                                   std::bind(&LinearMessageView::Iterator::Impl::onMessage, this,
-                                            std::placeholders::_1, std::placeholders::_2));
+                                            std::placeholders::_1, std::placeholders::_2),
+                                 // onMessage reports messages on unknown channels
+                                 true);
   }
 
   increment();
@@ -2155,10 +2157,11 @@ Status ReadMessageOptions::validate() const {
 // IndexedMessageReader ///////////////////////////////////////////////////////////
 IndexedMessageReader::IndexedMessageReader(
   McapReader& reader, const ReadMessageOptions& options,
-  const std::function<void(const Message&, RecordOffset)> onMessage)
+  const std::function<void(const Message&, RecordOffset)> onMessage, bool includeUnknownChannels)
     : mcapReader_(reader)
     , recordReader_(*mcapReader_.dataSource(), 0, 0)
     , options_(options)
+    , includeUnknownChannels_(includeUnknownChannels)
     , onMessage_(onMessage)
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
   auto chunkIndexes = mcapReader_.chunkIndexes();
@@ -2186,14 +2189,14 @@ IndexedMessageReader::IndexedMessageReader(
       unselectedChannels_.insert(channelId);
     }
   }
-  // A channel without a Channel record might be on a selected topic. Reading its messages reports
-  // the missing record.
-  for (const ChannelId channelId : mcapReader_.missingChannels_) {
-    if (!mcapReader_.channel(channelId)) {
-      selectedChannels_.insert(channelId);
+  if (includeUnknownChannels_) {
+    for (const ChannelId channelId : mcapReader_.missingChannels_) {
+      if (!mcapReader_.channel(channelId)) {
+        selectedChannels_.insert(channelId);
+      }
     }
   }
-  if (selectedChannels_.empty() && options_.topicFilter) {
+  if (selectedChannels_.empty() && (options_.topicFilter || !includeUnknownChannels_)) {
     return;
   }
   // Initialize the read job queue by finding all of the chunks that need to be read from.
@@ -2296,9 +2299,9 @@ bool IndexedMessageReader::scanChunkForMessages(size_t chunkReaderIndex,
       }
       const ChannelId channelId = internal::ParseUint16(data + recordStart);
       const Timestamp logTime = internal::ParseUint64(data + recordStart + 2 + 4);
-      // This includes channels that are still unknown, as above.
-      if (unselectedChannels_.find(channelId) == unselectedChannels_.end() &&
-          options_.includesLogTime(logTime)) {
+      const bool selected = includeUnknownChannels_ ? unselectedChannels_.count(channelId) == 0
+                                                    : selectedChannels_.count(channelId) > 0;
+      if (selected && options_.includesLogTime(logTime)) {
         internal::ReadMessageJob job;
         job.chunkReaderIndex = chunkReaderIndex;
         job.offset.offset = offset;
