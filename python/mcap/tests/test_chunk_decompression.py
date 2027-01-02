@@ -1,3 +1,4 @@
+import tracemalloc
 from io import BytesIO
 from typing import Type, Union
 
@@ -69,3 +70,47 @@ def test_readers_reject_unknown_chunk_compression(
 def test_chunk_uncompressed_size_mismatch_raises(compression: str, data: bytes):
     with pytest.raises(McapError, match="uncompressed size mismatch"):
         breakup_chunk(_chunk(compression, data, len(RECORDS) + 16))
+
+
+@pytest.mark.parametrize("compression", ["zstd", "lz4"])
+@pytest.mark.parametrize("uncompressed_size", [2**30, 2**64 - 1])
+def test_impossible_uncompressed_size_raises(compression: str, uncompressed_size: int):
+    data = (
+        zstandard.compress(RECORDS) if compression == "zstd" else lz4.compress(RECORDS)
+    )
+    with pytest.raises(McapError, match="cannot decompress to"):
+        breakup_chunk(_chunk(compression, data, uncompressed_size))
+
+
+@pytest.mark.parametrize("compression", ["zstd", "lz4"])
+def test_chunk_longer_than_its_uncompressed_size_is_not_decompressed(compression: str):
+    records = bytes(64 * 2**20)
+    data = (
+        zstandard.compress(records) if compression == "zstd" else lz4.compress(records)
+    )
+    tracemalloc.start()
+    try:
+        with pytest.raises(McapError, match="uncompressed size mismatch"):
+            breakup_chunk(_chunk(compression, data, len(RECORDS)))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 2**20
+
+
+@pytest.mark.parametrize("compression", ["zstd", "lz4"])
+def test_most_compressible_chunk_is_read(compression: str):
+    # Zeros come close to the highest ratio that each format allows. The content is one
+    # record with an unknown opcode, which is skipped.
+    length = 32 * 2**20
+    records = b"\x80" + length.to_bytes(8, "little") + bytes(length)
+    data = (
+        zstandard.compress(records) if compression == "zstd" else lz4.compress(records)
+    )
+    assert breakup_chunk(_chunk(compression, data, len(records))) == []
+
+
+def test_lz4_chunk_cut_off_after_its_records_raises():
+    data = lz4.compress(RECORDS)[:-4]  # without the end mark
+    with pytest.raises(McapError, match="ends in the middle"):
+        breakup_chunk(_chunk("lz4", data, len(RECORDS)))

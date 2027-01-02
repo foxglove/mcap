@@ -29,6 +29,8 @@ public enum MCAPReadError: Error, Equatable {
   /// counts the bytes that were received but not parsed.
   case unexpectedEndOfInput(unparsedBytes: Int)
   case extraneousDataAfterMagic(length: Int)
+  /// The chunk's compressed data cannot decompress to the uncompressed size that it declares.
+  case invalidUncompressedSize(compressedSize: UInt64, uncompressedSize: UInt64)
 }
 
 public enum Opcode: UInt8 {
@@ -476,6 +478,28 @@ public struct Chunk: Record {
     data.append(littleEndian: uncompressedCRC)
     data.appendPrefixedString(compression)
     data.appendUInt64PrefixedData(records)
+  }
+}
+
+extension Chunk {
+  /// Throws if the chunk's data cannot decompress to its declared size. The size comes from the file, and
+  /// decompress handlers allocate it, so readers check this before calling them.
+  func checkUncompressedSize() throws {
+    let maxRatio: UInt64
+    switch compression {
+    case "zstd":
+      maxRatio = 128 * 1024 / 4 // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
+    case "lz4":
+      maxRatio = 255 // Each byte of a match length adds at most 255 bytes.
+    default:
+      return
+    }
+    if uncompressedSize / maxRatio > UInt64(records.count) {
+      throw MCAPReadError.invalidUncompressedSize(
+        compressedSize: UInt64(records.count),
+        uncompressedSize: uncompressedSize
+      )
+    }
   }
 }
 

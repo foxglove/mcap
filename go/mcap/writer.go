@@ -79,8 +79,7 @@ func (w *Writer) Offset() uint64 {
 // information. It must be the last record in the file. Readers using the index to read the file
 // will begin with by reading the footer and trailing magic.
 //
-// If opts.IncludeCRC is enabled, the CRC is expected to have been reset after the DataEnd record
-// was written.
+// Unless opts.SkipCRC is set, the footer stores the CRC of everything written since WriteDataEnd.
 func (w *Writer) WriteFooter(f *Footer) error {
 	msglen := 8 + 8 + 4
 	w.ensureSized(1 + 8 + msglen)
@@ -445,7 +444,11 @@ func (w *Writer) WriteDataEnd(e *DataEnd) error {
 	w.ensureSized(msglen)
 	offset := putUint32(w.msg, e.DataSectionCRC)
 	_, err := w.writeRecord(w.w, OpDataEnd, w.msg[:offset])
-	return err
+	if err != nil {
+		return err
+	}
+	w.w.ResetCRC() // the summary CRC starts after this record
+	return nil
 }
 
 // WriteChunkWithIndexes writes a chunk record with the associated message indexes to the output.
@@ -738,15 +741,16 @@ func (w *Writer) Close() error {
 		}
 	}
 	w.closed = true
-	err := w.WriteDataEnd(&DataEnd{
-		DataSectionCRC: w.w.Checksum(),
-	})
+	dataEnd := &DataEnd{}
+	if !w.opts.SkipMagic {
+		dataEnd.DataSectionCRC = w.w.Checksum()
+	}
+	err := w.WriteDataEnd(dataEnd)
 	if err != nil {
 		return fmt.Errorf("failed to write data end: %w", err)
 	}
 
 	// summary section
-	w.w.ResetCRC() // reset CRC to begin computing summaryCrc
 	summarySectionStart := w.w.Size()
 	summaryOffsets, err := w.writeSummarySection()
 	if err != nil {
@@ -846,7 +850,9 @@ func (c *customCompressor) Compression() CompressionFormat {
 
 // WriterOptions are options for the MCAP Writer.
 type WriterOptions struct {
-	// IncludeCRC specifies whether to compute CRC checksums in the output.
+	// IncludeCRC has no effect.
+	//
+	// Deprecated: CRCs are now written by default. Set SkipCRC to leave them out.
 	IncludeCRC bool
 	// Chunked specifies whether the file should be chunk-compressed.
 	Chunked bool
@@ -885,12 +891,17 @@ type WriterOptions struct {
 	// SkipSummaryOffsets skips summary offset records.
 	SkipSummaryOffsets bool
 
+	// SkipCRC skips the CRCs of chunks, the data section and the summary section.
+	// Attachment CRCs are always written.
+	SkipCRC bool
+
 	// OverrideLibrary causes the default header library to be overridden, not
 	// appended to.
 	OverrideLibrary bool
 
 	// SkipMagic causes the writer to skip writing magic bytes at the start of
-	// the file. This may be useful for writing a partial section of records.
+	// the file. This may be useful for writing a partial section of records. The
+	// data section CRC is not written, because it covers the start of the file.
 	SkipMagic bool
 
 	// Compressor is a custom compressor. If supplied it will take precedence
@@ -935,7 +946,7 @@ func encoderLevelFromZstd(level CompressionLevel) zstd.EncoderLevel {
 
 // NewWriter returns a new MCAP writer.
 func NewWriter(w io.Writer, opts *WriterOptions) (*Writer, error) {
-	writer := newWriteSizer(w, opts.IncludeCRC)
+	writer := newWriteSizer(w, !opts.SkipCRC)
 	if !opts.SkipMagic {
 		if _, err := writer.Write(Magic); err != nil {
 			return nil, err
@@ -953,21 +964,21 @@ func NewWriter(w io.Writer, opts *WriterOptions) (*Writer, error) {
 				return nil, fmt.Errorf("custom compressor requires compression format")
 			}
 			opts.Compressor.Compressor().Reset(&compressed)
-			compressedWriter = newCountingCRCWriter(opts.Compressor.Compressor(), opts.IncludeCRC)
+			compressedWriter = newCountingCRCWriter(opts.Compressor.Compressor(), !opts.SkipCRC)
 		case opts.Compression == CompressionZSTD:
 			level := encoderLevelFromZstd(opts.CompressionLevel)
 			zw, err := zstd.NewWriter(&compressed, zstd.WithEncoderLevel(level))
 			if err != nil {
 				return nil, err
 			}
-			compressedWriter = newCountingCRCWriter(zw, opts.IncludeCRC)
+			compressedWriter = newCountingCRCWriter(zw, !opts.SkipCRC)
 		case opts.Compression == CompressionLZ4:
 			level := encoderLevelFromLZ4(opts.CompressionLevel)
 			lzw := lz4.NewWriter(&compressed)
 			_ = lzw.Apply(lz4.CompressionLevelOption(level))
-			compressedWriter = newCountingCRCWriter(lzw, opts.IncludeCRC)
+			compressedWriter = newCountingCRCWriter(lzw, !opts.SkipCRC)
 		case opts.Compression == CompressionNone:
-			compressedWriter = newCountingCRCWriter(bufCloser{&compressed}, opts.IncludeCRC)
+			compressedWriter = newCountingCRCWriter(bufCloser{&compressed}, !opts.SkipCRC)
 		default:
 			return nil, fmt.Errorf("unsupported compression")
 		}

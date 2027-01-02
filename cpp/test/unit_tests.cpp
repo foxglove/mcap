@@ -154,6 +154,47 @@ TEST_CASE("internal::crc32", "[writer]") {
   }
 }
 
+TEST_CASE("McapWriter data section CRC", "[writer]") {
+  const auto crcOf = [](const std::byte* data, size_t size) {
+    return mcap::internal::crc32Final(
+      mcap::internal::crc32Update(mcap::internal::CRC32_INIT, data, size));
+  };
+  const auto write = [](mcap::IWritable& output, const mcap::McapWriterOptions& options) {
+    mcap::McapWriter writer;
+    writer.open(output, options);
+    mcap::Channel channel("topic", "messageEncoding", 0);
+    writer.addChannel(channel);
+    WriteMsg(writer, channel.id, 0, 2, 1, std::vector<std::byte>(100, std::byte(7)));
+    writer.close();
+  };
+  const auto storedCrc = [](const Buffer& file) {
+    return mcap::internal::ParseUint32(&file.buffer[FindRecord(file, mcap::OpCode::DataEnd) + 9]);
+  };
+
+  mcap::McapWriterOptions options("test");
+  options.noChunking = GENERATE(false, true);
+
+  SECTION("is written by default") {
+    Buffer file;
+    write(file, options);
+    REQUIRE(storedCrc(file) == crcOf(file.buffer.data(), FindRecord(file, mcap::OpCode::DataEnd)));
+  }
+  SECTION("can be turned off") {
+    options.enableDataCRC = false;
+    Buffer file;
+    write(file, options);
+    REQUIRE(storedCrc(file) == 0);
+  }
+  SECTION("starts again when an output is reused") {
+    Buffer file;
+    write(file, options);
+    const uint32_t first = storedCrc(file);
+    file.buffer.clear();
+    write(file, options);
+    REQUIRE(storedCrc(file) == first);
+  }
+}
+
 TEST_CASE("internal::crc32 bulk paths match byte-at-a-time reference", "[writer]") {
   // Byte-at-a-time reference using only the first 256 table entries, so it
   // exercises none of the 8-byte tabular or SIMD bulk code under test.

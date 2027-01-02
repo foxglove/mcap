@@ -95,7 +95,8 @@ def test_crc_data_end_validation():
 @pytest.mark.parametrize("index_types", [IndexType.ALL, IndexType.NONE])
 def test_crc_attachment_validation(reader_cls: ReaderClass, index_types: IndexType):
     output = BytesIO()
-    writer = Writer(output, index_types=index_types)
+    # Without a data section CRC, which would also catch the damage.
+    writer = Writer(output, index_types=index_types, enable_data_crcs=False)
     writer.start()
     writer.add_attachment(0, 0, "name", "text/plain", b"payload")
     writer.finish()

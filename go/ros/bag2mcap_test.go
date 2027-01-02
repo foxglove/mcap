@@ -22,7 +22,6 @@ func TestBag2MCAPPreservesChannelMetadata(t *testing.T) {
 	require.NoError(t, err)
 	writer := &bytes.Buffer{}
 	err = Bag2MCAP(writer, f, &mcap.WriterOptions{
-		IncludeCRC:  true,
 		Chunked:     true,
 		ChunkSize:   4 * 1024 * 1024,
 		Compression: mcap.CompressionNone,
@@ -89,9 +88,8 @@ func TestDeduplicatesSchemas(t *testing.T) {
 
 	output := &bytes.Buffer{}
 	require.NoError(t, Bag2MCAP(output, buf, &mcap.WriterOptions{
-		IncludeCRC: true,
-		Chunked:    true,
-		ChunkSize:  1024,
+		Chunked:   true,
+		ChunkSize: 1024,
 	}))
 
 	rs := bytes.NewReader(output.Bytes())
@@ -147,7 +145,6 @@ func TestBag2MCAPReportsErrorsWhileClosing(t *testing.T) {
 
 func BenchmarkBag2MCAP(b *testing.B) {
 	opts := &mcap.WriterOptions{
-		IncludeCRC:  true,
 		Chunked:     true,
 		ChunkSize:   4 * 1024 * 1024,
 		Compression: "",
@@ -189,7 +186,6 @@ func TestConvertsBz2(t *testing.T) {
 	f, err := os.Open(inputfile)
 	require.NoError(t, err)
 	opts := &mcap.WriterOptions{
-		IncludeCRC:  true,
 		Chunked:     true,
 		ChunkSize:   4 * 1024 * 1024,
 		Compression: "",
