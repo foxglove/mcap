@@ -53,8 +53,8 @@ struct RecordRecoveryStats {
 
 /// Statistics describing what `recover` salvaged and what it had to discard.
 ///
-/// Discarded counts, `used_summary` and `truncated` cover real input data loss. Rebuilt indexes/CRCs
-/// and missing records are not counted as loss.
+/// Discarded counts, `used_summary` and `truncated` cover real input data loss. Rebuilt
+/// indexes/CRCs and missing records are not counted as loss.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RecoverStats {
     headers: RecordRecoveryStats,
