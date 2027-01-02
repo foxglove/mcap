@@ -1575,7 +1575,7 @@ mod tests {
     }
 
     /// Reads `input` until the reader ends, returning how many records it yielded and its error.
-    fn read_to_error(mut reader: LinearReader, mut input: &[u8]) -> (usize, McapError) {
+    fn read_to_error(reader: &mut LinearReader, mut input: &[u8]) -> (usize, McapError) {
         let mut records = 0;
         loop {
             match reader.next_event().expect("reader should end in an error") {
@@ -1619,7 +1619,7 @@ mod tests {
                 }),
             ];
             for (compression, input) in chunks {
-                let reader = LinearReader::for_chunk(ChunkHeader {
+                let mut reader = LinearReader::for_chunk(ChunkHeader {
                     message_start_time: 0,
                     message_end_time: 0,
                     uncompressed_size: records.len() as u64,
@@ -1628,7 +1628,7 @@ mod tests {
                     compressed_size: input.len() as u64,
                 })
                 .unwrap();
-                let (yielded, err) = read_to_error(reader, &input);
+                let (yielded, err) = read_to_error(&mut reader, &input);
                 assert_eq!(yielded, 1, "{compression:?}: {bad_record:?}");
                 assert_eq!(
                     err.to_string(),
@@ -1643,7 +1643,7 @@ mod tests {
     fn a_record_length_that_overflows_outside_a_chunk_is_an_error() {
         let options = LinearReaderOptions::default().with_skip_start_magic(true);
         let input = [&[op::METADATA][..], &u64::MAX.to_le_bytes(), b"hello"].concat();
-        let (yielded, err) = read_to_error(LinearReader::new_with_options(options), &input);
+        let (yielded, err) = read_to_error(&mut LinearReader::new_with_options(options), &input);
         assert_eq!(yielded, 0);
         assert_matches!(err, McapError::RecordTooLarge { len: u64::MAX, .. });
     }
@@ -1653,7 +1653,7 @@ mod tests {
         for opcode in [op::METADATA, op::FOOTER] {
             let len = usize::MAX as u64 / 2;
             let input = [MAGIC, &[opcode], &len.to_le_bytes()].concat();
-            let (yielded, err) = read_to_error(LinearReader::new(), &input);
+            let (yielded, err) = read_to_error(&mut LinearReader::new(), &input);
             assert_eq!(yielded, 0);
             assert_matches!(err, McapError::UnexpectedEof);
         }
@@ -1688,24 +1688,8 @@ mod tests {
                 compressed_size: compressed.len() as u64,
             })
             .unwrap();
-            let mut input = &compressed[..];
-            let err = loop {
-                match reader
-                    .next_event()
-                    .expect("reader should end with an error")
-                {
-                    Ok(LinearReadEvent::ReadRequest(n)) => {
-                        let n = n.min(input.len());
-                        reader.insert(n).copy_from_slice(&input[..n]);
-                        reader.notify_read(n);
-                        input = &input[n..];
-                    }
-                    Ok(LinearReadEvent::Record { .. }) => {
-                        panic!("{compression}: unexpected record")
-                    }
-                    Err(err) => break err,
-                }
-            };
+            let (yielded, err) = read_to_error(&mut reader, &compressed);
+            assert_eq!(yielded, 0, "{compression}");
             assert_matches!(err, McapError::DecompressionError(_), "{compression}");
             let capacity = reader.decompressed_content.capacity();
             assert!(
