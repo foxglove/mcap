@@ -736,27 +736,27 @@ TEST_CASE("A scan for channels checks chunk CRCs when asked to", "[reader]") {
   REQUIRE(damaged != buffer.buffer.end());
   *damaged = std::byte('T');
 
-  const bool validate = GENERATE(true, false);
   mcap::McapReader reader;
   requireOk(reader.open(buffer));
-  mcap::ReadMessageOptions options;
-  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
-  options.validateChunkCRCs = validate;
-  std::vector<mcap::StatusCode> problems;
-  const auto onProblem = [&](const mcap::Status& status) {
-    problems.push_back(status.code);
+  const auto read = [&](bool validate) {
+    mcap::ReadMessageOptions options;
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+    options.validateChunkCRCs = validate;
+    std::vector<mcap::StatusCode> problems;
+    const auto onProblem = [&](const mcap::Status& status) {
+      problems.push_back(status.code);
+    };
+    std::vector<std::string> topics;
+    for (const auto& view : reader.readMessages(onProblem, options)) {
+      topics.push_back(view.channel->topic);
+    }
+    return std::make_pair(topics, problems);
   };
-  std::vector<std::string> topics;
-  for (const auto& view : reader.readMessages(onProblem, options)) {
-    topics.push_back(view.channel->topic);
-  }
-  if (validate) {
-    REQUIRE(topics.empty());
-    REQUIRE(problems == std::vector{mcap::StatusCode::InvalidCRC});
-  } else {
-    REQUIRE(topics == std::vector<std::string>{"Topic"});
-    REQUIRE(problems.empty());
-  }
+  using Topics = std::vector<std::string>;
+  using Problems = std::vector<mcap::StatusCode>;
+  REQUIRE(read(true) == std::make_pair(Topics{}, Problems{mcap::StatusCode::InvalidCRC}));
+  // The failed read does not affect one that does not check CRCs.
+  REQUIRE(read(false) == std::make_pair(Topics{"Topic"}, Problems{}));
 }
 
 TEST_CASE("Problems from a scan do not outlive it", "[reader]") {

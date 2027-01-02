@@ -348,7 +348,8 @@ public:
    * without a CRC are not checked.
    *
    * If the Summary section is missing or incomplete, the log time orders first scan the file, and
-   * that scan checks CRCs too. An earlier call to `readSummary()` does not check them.
+   * that scan checks CRCs too. If one does not match, no messages are returned. Channels and
+   * schemas already loaded by `readSummary()` or an earlier read are not checked again.
    */
   bool validateChunkCRCs = false;
 
@@ -749,8 +750,8 @@ struct MCAP_PUBLIC TypedChunkReader {
   std::function<void(const Message&, ByteOffset)> onMessage;
   std::function<void(const Record&, ByteOffset)> onUnknownRecord;
   /**
-   * @brief Check the chunk's CRC in `reset()`. If it does not match, `status()` reports
-   * `InvalidCRC` and `next()` returns no records. Chunks without a CRC are not checked.
+   * @brief Check the chunk's CRC in `reset()`. If it does not match, `status()` is `InvalidCRC`
+   * until `next()` is called, which returns no records. Chunks without a CRC are not checked.
    */
   bool validateCRC = false;
 
