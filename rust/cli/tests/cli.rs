@@ -15,7 +15,7 @@ use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-use mcap::records::MessageHeader;
+use mcap::records::{op, MessageHeader};
 use tempfile::TempDir;
 
 /// Build a small chunked, indexed MCAP in memory with `num_messages` messages on `/example`.
@@ -241,6 +241,74 @@ fn exit_code_3_on_lossy_recover() {
     assert!(
         looks_like_mcap(&recovered),
         "recovered file should be valid MCAP"
+    );
+}
+
+#[test]
+fn recover_warns_once_per_damaged_chunk_and_lost_channel() {
+    let dir = TempDir::new().unwrap();
+    let mut writer = mcap::WriteOptions::new()
+        .chunk_size(Some(256))
+        .compression(None)
+        .create(Cursor::new(Vec::new()))
+        .unwrap();
+    let channel_id = writer
+        .add_channel(0, "/example", "json", &BTreeMap::new())
+        .unwrap();
+    for sequence in 0..40 {
+        let header = MessageHeader {
+            channel_id,
+            sequence,
+            log_time: 1,
+            publish_time: 1,
+        };
+        writer.write_to_known_channel(&header, b"{}").unwrap();
+    }
+    writer.finish().unwrap();
+    let mut bytes = writer.into_inner().into_inner();
+
+    // Change the opcode of every record in the first chunk so that none of them parse. The chunk
+    // holds the only definition of the channel.
+    let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+    assert!(summary.chunk_indexes.len() > 2);
+    let chunk = &summary.chunk_indexes[0];
+    let end = (chunk.chunk_start_offset + chunk.chunk_length) as usize;
+    let mut record = end - chunk.compressed_size as usize;
+    let mut damaged_records = 0;
+    while record < end {
+        bytes[record] = match bytes[record] {
+            op::CHANNEL => op::METADATA,
+            op::MESSAGE => op::CHANNEL,
+            opcode => panic!("unexpected opcode {opcode}"),
+        };
+        damaged_records += 1;
+        let length = u64::from_le_bytes(bytes[record + 1..record + 9].try_into().unwrap());
+        record += 9 + length as usize;
+    }
+    assert!(damaged_records > 2);
+    let input = write_temp(&dir, "damaged.mcap", &bytes);
+    let output_path = dir.path().join("recovered.mcap");
+
+    let output = mcap(&["recover", path_str(&input), "-o", path_str(&output_path)]);
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("WARN"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "stderr: {stderr}");
+    let damaged = format!(
+        "damaged chunk at offset {}: Record parse failed; skipping what can't be read",
+        chunk.chunk_start_offset
+    );
+    assert!(warnings[0].ends_with(&damaged), "stderr: {stderr}");
+    assert!(
+        warnings[1].contains("unknown channel id"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Recovery was lossy: 1 chunk damaged; discarded "),
+        "stderr: {stderr}"
     );
 }
 
