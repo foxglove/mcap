@@ -5,6 +5,7 @@
 #include "types.hpp"
 #include "visibility.hpp"
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -331,6 +332,25 @@ public:
    * if readOrder == ReverseLogTimeOrder, messages will be returned in descending log time order.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
+  /**
+   * @brief Number of threads that decompress chunks ahead of the message being read, for reads in
+   * (reverse) log time order. 0 decompresses each chunk on the calling thread when it is needed.
+   * Reads in file order do not use threads.
+   *
+   * Messages and problems are the same for any number of threads. All reads from the data source
+   * and all callbacks stay on the calling thread. The first message waits until this many chunks
+   * and one more have been read from the data source. Up to this many chunks are held in memory
+   * both compressed and decompressed, in addition to those being read.
+   *
+   * This helps most with zstd. Uncompressed chunks and chunks smaller than 32 KiB are still loaded
+   * on the calling thread, because starting a thread would cost more than it saves. Use 2 or more,
+   * because 1 can be slower than 0.
+   *
+   * Requires `MCAP_ENABLE_THREADS` to be defined where `MCAP_IMPLEMENTATION` is, and linking with
+   * the platform's thread library. Without it, `readMessages()` reports an error for any value
+   * other than 0.
+   */
+  uint32_t decompressionThreads = 0;
 
   // Constructors and special members are declared inside this suppression region: their
   // implicit initialization of the deprecated members counts as a use.
@@ -830,6 +850,8 @@ struct MCAP_PUBLIC IndexedMessageReader {
 public:
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
                        const std::function<void(const Message&, RecordOffset)> onMessage);
+  IndexedMessageReader(const IndexedMessageReader&) = delete;
+  IndexedMessageReader& operator=(const IndexedMessageReader&) = delete;
 
   /**
    * @brief reads the next message out of the MCAP.
@@ -855,21 +877,30 @@ private:
     std::vector<std::pair<Timestamp, ByteOffset>> messages;
     size_t unreadMessages = 0;
   };
+  // A chunk being decompressed on another thread.
+  struct PendingChunk;
+
   size_t findFreeChunkSlot();
-  void decompressChunk(const Chunk& chunk, ChunkSlot& slot);
-  bool scanChunkForMessages(size_t chunkReaderIndex, ByteOffset chunkStartOffset);
+  Status readChunk(const internal::DecompressChunkJob& job, Chunk* chunk);
+  // These two run on decompression threads, so they only read members that are set once by the
+  // constructor.
+  Status loadChunk(const Chunk& chunk, ChunkSlot& slot) const;
+  Status scanChunkForMessages(ChunkSlot& slot) const;
+  void startPendingChunks();
+  Status takePendingChunk(ChunkSlot& slot);
   void queueNextMessage(size_t chunkReaderIndex);
   Status status_;
   McapReader& mcapReader_;
   RecordReader recordReader_;
-#ifndef MCAP_COMPRESSION_NO_LZ4
-  LZ4Reader lz4Reader_;
-#endif
   ReadMessageOptions options_;
   std::unordered_set<ChannelId> selectedChannels_;
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;
+  std::shared_ptr<PendingChunk> sparePendingChunk_;
+  // The next chunks to read, in order. Declared last so that the threads finish before the members
+  // they read are destroyed.
+  std::deque<std::shared_ptr<PendingChunk>> pendingChunks_;
 };
 
 /**

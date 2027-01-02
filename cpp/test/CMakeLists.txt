@@ -1,5 +1,6 @@
 find_package(Catch2 REQUIRED)
 find_package(nlohmann_json REQUIRED)
+find_package(Threads REQUIRED)
 
 set(MCAP_TEST_LIBS Catch2::Catch2 nlohmann_json::nlohmann_json mcap::mcap mcap_warnings)
 
@@ -13,7 +14,8 @@ add_executable(streamed-writer-conformance streamed_writer_conformance.cpp)
 target_link_libraries(streamed-writer-conformance ${MCAP_TEST_LIBS})
 
 add_executable(unit-tests unit_tests.cpp)
-target_link_libraries(unit-tests ${MCAP_TEST_LIBS})
+target_link_libraries(unit-tests ${MCAP_TEST_LIBS} Threads::Threads)
+target_compile_definitions(unit-tests PRIVATE MCAP_ENABLE_THREADS)
 add_test(NAME unit-tests COMMAND unit-tests)
 
 add_executable(unit-tests-nocompress unit_tests.cpp)

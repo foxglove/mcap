@@ -75,6 +75,13 @@ private:
     };
   }
 
+  void sortChunks() {
+    if (!chunksSorted_) {
+      std::sort(chunks_.begin(), chunks_.end(), comparator());
+      chunksSorted_ = true;
+    }
+  }
+
 public:
   explicit ReadJobQueue(bool reverse)
       : reverse_(reverse) {}
@@ -90,10 +97,7 @@ public:
   }
 
   ReadJob pop() {
-    if (!chunksSorted_) {
-      std::sort(chunks_.begin(), chunks_.end(), comparator());
-      chunksSorted_ = true;
-    }
+    sortChunks();
     if (messages_.empty() || (!chunks_.empty() && isAfter(messages_.front(), chunks_.back()))) {
       const auto popped = chunks_.back();
       chunks_.pop_back();
@@ -103,6 +107,15 @@ public:
     const auto popped = messages_.back();
     messages_.pop_back();
     return popped;
+  }
+
+  /**
+   * @brief returns the chunk job that will be popped after `n` other chunk jobs, or nullptr if
+   * there are not that many left.
+   */
+  const DecompressChunkJob* peekChunk(size_t n) {
+    sortChunks();
+    return n < chunks_.size() ? &chunks_[chunks_.size() - 1 - n] : nullptr;
   }
 
   size_t len() const {

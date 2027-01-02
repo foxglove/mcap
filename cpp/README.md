@@ -103,6 +103,10 @@ following dependencies:
 If your project does not need `lz4` or `zstd` support, you can optionally disable these by defining
 `MCAP_COMPRESSION_NO_LZ4` or `MCAP_COMPRESSION_NO_ZSTD` respectively.
 
+To decompress chunks on several threads when reading messages in log time order, define
+`MCAP_ENABLE_THREADS` next to `MCAP_IMPLEMENTATION`, link with your platform's thread library, and set
+`ReadMessageOptions::decompressionThreads`.
+
 ### Conan
 
 To simplify installation of dependencies, the [Conan](https://conan.io/) package
