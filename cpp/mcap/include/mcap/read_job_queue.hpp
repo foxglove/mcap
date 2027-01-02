@@ -25,6 +25,8 @@ struct DecompressChunkJob {
   Timestamp messageEndTime;
   ByteOffset chunkStartOffset;
   ByteOffset messageIndexEndOffset;
+  uint64_t chunkLength;
+  uint64_t uncompressedSize;
 };
 
 /**
@@ -70,6 +72,13 @@ private:
     };
   }
 
+  void sortChunks() {
+    if (!chunksSorted_) {
+      std::sort(chunks_.begin(), chunks_.end(), comparator());
+      chunksSorted_ = true;
+    }
+  }
+
 public:
   explicit ReadJobQueue(bool reverse)
       : reverse_(reverse) {}
@@ -89,10 +98,7 @@ public:
    * chunk. The queue must not be empty.
    */
   const ReadMessageJob* nextMessage() {
-    if (!chunksSorted_) {
-      std::sort(chunks_.begin(), chunks_.end(), comparator());
-      chunksSorted_ = true;
-    }
+    sortChunks();
     if (messages_.empty() || (!chunks_.empty() && isAfter(messages_.front(), chunks_.back()))) {
       return nullptr;
     }
@@ -106,6 +112,15 @@ public:
     const auto popped = chunks_.back();
     chunks_.pop_back();
     return popped;
+  }
+
+  /**
+   * @brief Returns the chunk that `popChunk()` returns after `n` others, or nullptr if there are
+   * not that many left.
+   */
+  const DecompressChunkJob* peekChunk(size_t n) {
+    sortChunks();
+    return n < chunks_.size() ? &chunks_[chunks_.size() - 1 - n] : nullptr;
   }
 
   void popMessage() {

@@ -18,7 +18,7 @@ add_test(NAME unit-tests COMMAND unit-tests)
 
 add_executable(unit-tests-nocompress unit_tests.cpp)
 target_link_libraries(unit-tests-nocompress ${MCAP_TEST_LIBS})
-target_compile_definitions(unit-tests-nocompress PRIVATE MCAP_COMPRESSION_NO_LZ4 MCAP_COMPRESSION_NO_ZSTD)
+target_compile_definitions(unit-tests-nocompress PRIVATE MCAP_COMPRESSION_NO_LZ4 MCAP_COMPRESSION_NO_ZSTD MCAP_NO_THREADS)
 add_test(NAME unit-tests-nocompress COMMAND unit-tests-nocompress)
 
 if (MSVC)

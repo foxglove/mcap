@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <limits>
@@ -14,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined _WIN32 || defined __CYGWIN__
@@ -1321,6 +1324,9 @@ TEST_CASE("IndexedMessageReader can go on after a damaged chunk", "[reader]") {
   REQUIRE(reader.chunkIndexes().size() == 3);
   mcap::ReadMessageOptions options;
   options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+#ifndef MCAP_NO_THREADS
+  options.decompressionThreads = GENERATE(0, 2);
+#endif
   std::vector<uint32_t> sequences;
   mcap::IndexedMessageReader indexedReader(reader, options,
                                            [&](const mcap::Message& message, mcap::RecordOffset) {
@@ -3470,6 +3476,367 @@ TEST_CASE("Time-ordered reads sort by log time, then by position in the file", "
   REQUIRE(reader.chunkIndexes().size() > 50);
   REQUIRE(messages == expected);
 }
+
+TEST_CASE("FileReader reads into a buffer", "[reader]") {
+  std::FILE* file = std::tmpfile();
+  REQUIRE(file != nullptr);
+  const std::string data = "0123456789";
+  REQUIRE(std::fwrite(data.data(), 1, data.size(), file) == data.size());
+  mcap::FileReader reader(file);
+#if !defined MCAP_NO_THREADS && !defined _WIN32
+  REQUIRE(reader.supportsConcurrentRead());
+#else
+  REQUIRE(!reader.supportsConcurrentRead());
+#endif
+  std::string output(4, ' ');
+  const auto readInto = [&](uint64_t offset) {
+    return reader.readInto(reinterpret_cast<std::byte*>(output.data()), offset, output.size());
+  };
+  std::byte* bytes = nullptr;
+  REQUIRE(reader.read(&bytes, 2, 2) == 2);
+  REQUIRE(readInto(5) == 4);
+  REQUIRE(output == "5678");
+  REQUIRE(readInto(8) == 2);
+  REQUIRE(output.substr(0, 2) == "89");
+  REQUIRE(readInto(10) == 0);
+  // Reading into a buffer does not affect read().
+  REQUIRE(reader.read(&bytes, 4, 2) == 2);
+  REQUIRE(bytes[0] == std::byte('4'));
+  std::fclose(file);
+}
+
+#ifndef MCAP_NO_THREADS
+// Overwrites the previous read's bytes on every read, as IReadable allows, and checks that calls to
+// read() stay on the thread that created it.
+struct StrictReadable : mcap::IReadable {
+  const std::vector<std::byte>& file;
+  std::vector<std::byte> buffer;
+  std::thread::id thread = std::this_thread::get_id();
+  std::optional<mcap::ByteOffset> throwAt;
+  bool concurrentRead;
+  std::atomic<size_t> concurrentReads = 0;
+  size_t reads = 0;
+  std::atomic<bool> readOnOtherThread = false;
+  std::atomic<bool> readIntoOnOtherThread = false;
+
+  StrictReadable(const std::vector<std::byte>& file_, bool concurrentRead_)
+      : file(file_)
+      , concurrentRead(concurrentRead_) {}
+  bool supportsConcurrentRead() const override {
+    return concurrentRead;
+  }
+  uint64_t readInto(std::byte* output, uint64_t offset, uint64_t size) override {
+    if (throwAt && offset <= *throwAt && *throwAt < offset + size) {
+      throw std::runtime_error("read failed");
+    }
+    if (offset + size > file.size()) {
+      return 0;
+    }
+    ++concurrentReads;
+    if (std::this_thread::get_id() != thread) {
+      readIntoOnOtherThread = true;
+    }
+    std::copy_n(file.begin() + offset, size, output);
+    return size;
+  }
+  uint64_t size() const override {
+    return file.size();
+  }
+  uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+    if (std::this_thread::get_id() != thread) {
+      readOnOtherThread = true;
+      return 0;
+    }
+    if (throwAt && offset <= *throwAt && *throwAt < offset + size) {
+      throw std::runtime_error("read failed");
+    }
+    ++reads;
+    std::fill(buffer.begin(), buffer.end(), std::byte(0xff));
+    if (offset + size > file.size()) {
+      return 0;
+    }
+    buffer.assign(file.begin() + offset, file.begin() + offset + size);
+    *output = buffer.data();
+    return size;
+  }
+};
+
+TEST_CASE("decompressionThreads does not change the result of a read", "[reader]") {
+  using ReadOrder = mcap::ReadMessageOptions::ReadOrder;
+  const auto compression =
+    GENERATE(mcap::Compression::None, mcap::Compression::Lz4, mcap::Compression::Zstd);
+  const auto order = GENERATE(ReadOrder::LogTimeOrder, ReadOrder::ReverseLogTimeOrder);
+  const bool concurrentRead = GENERATE(false, true);
+
+  Buffer file;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions writerOptions("");
+  writerOptions.compression = compression;
+  writerOptions.forceCompression = true;
+  // Small chunks are loaded many at a time.
+  writerOptions.chunkSize = GENERATE(1, 100000);
+  writer.open(file, writerOptions);
+  mcap::Schema schema("schema", "encoding", "data");
+  writer.addSchema(schema);
+  mcap::Channel a("a", "encoding", schema.id);
+  mcap::Channel b("b", "encoding", schema.id);
+  writer.addChannel(a);
+  writer.addChannel(b);
+  std::mt19937 random(1);
+  std::vector<std::byte> data(2000);
+  for (uint32_t i = 0; i < 2000; ++i) {
+    // Chunks overlap, and several messages share each log time.
+    const mcap::Timestamp logTime = (i + random() % 200) / 3;
+    data[0] = std::byte(i);
+    WriteMsg(writer, i % 2 ? a.id : b.id, i, logTime, logTime, data);
+  }
+  writer.close();
+
+  struct Result {
+    std::vector<uint32_t> sequences;
+    std::vector<std::string> problems;
+    std::string exception;
+    bool operator==(const Result& other) const {
+      return sequences == other.sequences && problems == other.problems &&
+             exception == other.exception;
+    }
+  };
+  std::optional<mcap::ByteOffset> throwAt;
+  bool validateChunkCRCs = false;
+  size_t stopAfter = std::numeric_limits<size_t>::max();
+  size_t readsWithoutThreads = 0;
+  bool validFile = false;
+  const auto read = [&](uint32_t threads, bool filter) {
+    StrictReadable source(file.buffer, concurrentRead);
+    mcap::McapReader reader;
+    requireOk(reader.open(source));
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    source.throwAt = throwAt;
+    source.reads = 0;
+    mcap::ReadMessageOptions options;
+    options.readOrder = order;
+    options.decompressionThreads = threads;
+    options.validateChunkCRCs = validateChunkCRCs;
+    if (filter) {
+      options.startingAt(100).endingBefore(400);
+      options.topicFilter = [](std::string_view topic) {
+        return topic == "a";
+      };
+    }
+    Result result;
+    const auto onProblem = [&](const mcap::Status& status) {
+      result.problems.push_back(status.message);
+    };
+    try {
+      for (const auto& view : reader.readMessages(onProblem, options)) {
+        const auto sequence = view.message.sequence;
+        if (view.message.data[0] != std::byte(sequence)) {
+          result.problems.push_back("wrong data");
+        }
+        result.sequences.push_back(sequence);
+        if (result.sequences.size() == stopAfter) {
+          break;
+        }
+      }
+    } catch (const std::exception& e) {
+      result.exception = e.what();
+    }
+    REQUIRE(!source.readOnOtherThread);
+    REQUIRE((source.concurrentReads > 0) == (concurrentRead && threads > 0));
+    if (threads == 0) {
+      readsWithoutThreads = source.reads;
+    } else if (validFile) {
+      // A chunk that the threads could not load would be read again.
+      REQUIRE(source.reads == (concurrentRead ? 0 : readsWithoutThreads));
+    }
+    return result;
+  };
+  const auto requireSameResult = [&](bool filter) {
+    const auto expected = read(0, filter);
+    for (const uint32_t threads : {1, 3, 1000}) {
+      REQUIRE(read(threads, filter) == expected);
+    }
+    return expected;
+  };
+
+  SECTION("valid file") {
+    validFile = true;
+    REQUIRE(requireSameResult(false).sequences.size() == 2000);
+    REQUIRE(requireSameResult(true).sequences.size() > 100);
+  }
+  SECTION("iteration stopped early") {
+    stopAfter = 10;
+    REQUIRE(requireSameResult(false).sequences.size() == 10);
+  }
+  // The problem belongs to one chunk, so messages before it must still be read.
+  mcap::McapReader indexReader;
+  requireOk(indexReader.open(file));
+  requireOk(indexReader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  const auto chunk = indexReader.chunkIndexes()[indexReader.chunkIndexes().size() / 2];
+  SECTION("damaged chunk") {
+    const auto recordsStart = chunk.chunkStartOffset + chunk.chunkLength - chunk.compressedSize;
+    std::fill_n(file.buffer.begin() + recordsStart, 20, std::byte(0xff));
+    const auto result = requireSameResult(false);
+    REQUIRE(result.sequences.size() > 100);
+    REQUIRE(result.problems.size() == 1);
+  }
+  SECTION("wrong chunk CRC") {
+    // The CRC follows the opcode, length, two times and uncompressed size.
+    file.buffer[chunk.chunkStartOffset + 1 + 8 + 8 + 8 + 8] ^= std::byte(1);
+    REQUIRE(requireSameResult(false).sequences.size() == 2000);
+    validateChunkCRCs = true;
+    const auto result = requireSameResult(false);
+    REQUIRE(result.sequences.size() > 100);
+    REQUIRE(result.sequences.size() < 2000);
+    REQUIRE(result.problems.size() == 1);
+    REQUIRE(result.problems[0].find("invalid CRC") == 0);
+    REQUIRE(result.problems[0].find(" in chunk at offset " +
+                                    std::to_string(chunk.chunkStartOffset)) != std::string::npos);
+  }
+  SECTION("data source throws") {
+    throwAt = chunk.chunkStartOffset;
+    const auto result = requireSameResult(false);
+    REQUIRE(result.sequences.size() > 100);
+    REQUIRE(result.exception == "read failed");
+  }
+}
+
+TEST_CASE("decompressionThreads load few chunks ahead if the chunk indexes are wrong", "[reader]") {
+  Buffer file;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions writerOptions("");
+  writerOptions.compression = mcap::Compression::None;
+  writerOptions.chunkSize = 1;
+  writer.open(file, writerOptions);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(100000);
+  for (uint32_t i = 0; i < 50; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, data);
+  }
+  writer.close();
+
+  const auto countReads = [&] {
+    StrictReadable source(file.buffer, false);
+    mcap::McapReader reader;
+    requireOk(reader.open(source));
+    requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+    mcap::ReadMessageOptions options;
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+    options.decompressionThreads = 2;
+    auto view = reader.readMessages(requireOk, options);
+    REQUIRE(view.begin()->message.sequence == 0);
+    return source.reads;
+  };
+  const size_t expected = countReads();
+
+  // Set the last field, the uncompressed size, of all chunk indexes but the first to its maximum.
+  mcap::McapReader reader;
+  requireOk(reader.open(file));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  size_t chunkIndexes = 0;
+  for (auto offset = reader.footer()->summaryStart; offset + 9 < file.buffer.size();) {
+    const auto size = mcap::internal::ParseUint64(&file.buffer[offset + 1]);
+    if (mcap::OpCode(file.buffer[offset]) == mcap::OpCode::Footer) {
+      break;
+    }
+    offset += 9 + size;
+    if (mcap::OpCode(file.buffer[offset - size - 9]) == mcap::OpCode::ChunkIndex &&
+        ++chunkIndexes > 1) {
+      std::fill_n(file.buffer.begin() + std::ptrdiff_t(offset) - 8, 8, std::byte(0xff));
+    }
+  }
+  REQUIRE(chunkIndexes == 50);
+  REQUIRE(countReads() == expected);
+}
+
+TEST_CASE("decompressionThreads do not use the data source after close()", "[reader]") {
+  // A file opened by name is closed by close().
+  const bool byName = GENERATE(false, true);
+  const auto path = (std::filesystem::temp_directory_path() / "mcap_threads_test.mcap").string();
+  Buffer file;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions writerOptions("");
+  writerOptions.compression = mcap::Compression::None;
+  writerOptions.chunkSize = 100000;
+  writer.open(file, writerOptions);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  const std::vector<std::byte> data(100000);
+  for (uint32_t i = 0; i < 100; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, data);
+  }
+  writer.close();
+  if (byName) {
+    std::ofstream(path, std::ios::binary)
+      .write(reinterpret_cast<const char*>(file.buffer.data()), std::streamsize(file.size()));
+  }
+
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.decompressionThreads = 4;
+  for (int i = 0; i < 20; ++i) {
+    auto source = std::make_unique<StrictReadable>(file.buffer, true);
+    mcap::McapReader reader;
+    requireOk(byName ? reader.open(path) : reader.open(*source));
+    auto view = reader.readMessages(
+      [](const mcap::Status& status) {
+        requireOk(status);
+      },
+      options);
+    auto it = view.begin();
+    REQUIRE(it->message.sequence == 0);
+    if (i == 0 && !byName) {
+      // The threads read ahead without further calls.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (!source->readIntoOnOtherThread && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      REQUIRE(source->readIntoOnOtherThread);
+    }
+    reader.close();
+    source.reset();
+  }
+
+  // The same if it is closed before the first message.
+  mcap::McapReader reader;
+  requireOk(reader.open(file));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  mcap::IndexedMessageReader indexedReader(reader, options,
+                                           [](const mcap::Message&, mcap::RecordOffset) {});
+  reader.close();
+  REQUIRE(!indexedReader.next());
+  REQUIRE(indexedReader.status().code == mcap::StatusCode::NotOpen);
+  std::filesystem::remove(path);
+}
+
+#else
+TEST_CASE("decompressionThreads has no effect without thread support", "[reader]") {
+  Buffer file;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions writerOptions("");
+  writerOptions.compression = mcap::Compression::None;
+  writerOptions.chunkSize = 1;
+  writer.open(file, writerOptions);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  for (uint32_t i = 0; i < 10; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, {});
+  }
+  writer.close();
+
+  mcap::McapReader reader;
+  requireOk(reader.open(file));
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.decompressionThreads = 2;
+  uint32_t count = 0;
+  for (const auto& view : reader.readMessages(requireOk, options)) {
+    REQUIRE(view.message.sequence == count++);
+  }
+  REQUIRE(count == 10);
+}
+#endif
 
 TEST_CASE("ReadJobQueue order", "[reader]") {
   SECTION("successive chunks with out-of-order timestamps") {

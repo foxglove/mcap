@@ -107,10 +107,13 @@ words:
   - parseable
   - pointcloud
   - pointclouds
+  - prefetcher
+  - prefetchers
   - proto
   - protobuf
   - protoc
   - protos
+  - pthread
   - pyulog
   - Quickstart
   - robocar
@@ -136,6 +139,7 @@ words:
   - ulog
   - unchunked
   - unindexed
+  - unstarted
   - uv
   - vcpkg
   - velodyne

@@ -3,6 +3,7 @@
 #include "read_job_queue.hpp"
 #include "types.hpp"
 #include "visibility.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -17,6 +18,10 @@
 #include <vector>
 
 namespace mcap {
+
+namespace internal {
+struct ChunkPrefetcher;
+}  // namespace internal
 
 enum struct ReadSummaryMethod {
   /**
@@ -71,6 +76,34 @@ struct MCAP_PUBLIC IReadable {
    *   method should return 0.
    */
   virtual uint64_t read(std::byte** output, uint64_t offset, uint64_t size) = 0;
+  /**
+   * @brief Whether several threads can call `readInto()` at the same time, also while another
+   * thread is in `read()`. If they can, the threads that decompress chunks also read them, which is
+   * faster for files that are in memory or on a fast drive. See
+   * `ReadMessageOptions::decompressionThreads`.
+   *
+   * The default `readInto()` calls `read()`, which usually uses one buffer for all threads.
+   * Override `readInto()` before returning true here, unless `read()` itself is safe to call from
+   * several threads, for example because it returns pointers into memory.
+   */
+  virtual bool supportsConcurrentRead() const {
+    return false;
+  }
+  /**
+   * @brief Like `read()`, but copies the data into the caller's buffer. The default implementation
+   * calls `read()`.
+   *
+   * @param output The buffer to write to, with space for `size` bytes.
+   * @param offset The offset in bytes from the beginning of the file to read.
+   * @param size The number of bytes to read.
+   * @return uint64_t Number of bytes actually read, or 0 if the read fails.
+   */
+  virtual uint64_t readInto(std::byte* output, uint64_t offset, uint64_t size) {
+    std::byte* data = nullptr;
+    const uint64_t bytesRead = read(&data, offset, size);
+    std::copy_n(data, bytesRead, output);
+    return bytesRead;
+  }
 };
 
 /**
@@ -83,6 +116,12 @@ public:
 
   uint64_t size() const override;
   uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override;
+  /**
+   * @brief True if the FILE* supports positional reads. Always false on Windows and if the library
+   * was compiled with `MCAP_NO_THREADS`.
+   */
+  bool supportsConcurrentRead() const override;
+  uint64_t readInto(std::byte* output, uint64_t offset, uint64_t size) override;
 
 private:
   // Numeric type returned by the tell/seek operations. Necessary because long on Windows is 32
@@ -352,6 +391,29 @@ public:
    * memory.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
+  /**
+   * @brief Number of threads that decompress chunks ahead of the message being read, for reads in
+   * LogTimeOrder and ReverseLogTimeOrder. 0 decompresses each chunk on the calling thread when it
+   * is needed. Reads in FileOrder do not use threads.
+   *
+   * Messages and problems are the same for any number of threads, and all callbacks stay on the
+   * calling thread. The threads also read the chunks if the data source supports it, see
+   * `IReadable::supportsConcurrentRead()`. Otherwise, all reads stay on the calling thread.
+   *
+   * About this many chunks are held in memory, both as they are in the file and decompressed, in
+   * addition to those being read. If chunks are small, it is as many as hold 64 KiB per thread.
+   *
+   * The threads stop when the iterator is destroyed and when the McapReader is closed or opens
+   * another file. Until then, the data source passed to `McapReader::open()` has to stay valid,
+   * also between messages.
+   *
+   * This helps most with zstd and with chunks of 100 KB or more, and can also help with large
+   * uncompressed chunks. With smaller chunks, it can be slower than 0.
+   *
+   * This has no effect if the library is compiled with `MCAP_NO_THREADS`. Otherwise, link with the
+   * platform's thread library.
+   */
+  uint32_t decompressionThreads = 0;
   /**
    * @brief Check the CRC of each chunk before returning its messages. A chunk that does not match
    * stops the iteration with `StatusCode::InvalidCRC`, and none of its messages are returned.
@@ -715,8 +777,11 @@ private:
   std::unordered_set<ChannelId> missingChannels_;
   // Why the scan for the summary stopped before the end of the data section, if it did.
   Status scanStatus_;
+  // For IndexedMessageReaders that load chunks on other threads.
+  std::vector<std::weak_ptr<internal::ChunkPrefetcher>> prefetchers_;
 
   void reset_();
+  void stopPrefetchers_();
   // The span of the indexed chunks overlapping `options`' time range, or the whole data
   // section without a summary or when a scan found messages outside of chunks.
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
@@ -910,6 +975,8 @@ public:
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
                        const std::function<void(const Message&, RecordOffset)> onMessage,
                        internal::UnknownChannels unknownChannels);
+  IndexedMessageReader(const IndexedMessageReader&) = delete;
+  IndexedMessageReader& operator=(const IndexedMessageReader&) = delete;
 
   /**
    * @brief reads the next message out of the MCAP.
@@ -928,26 +995,39 @@ public:
   Status status() const;
 
 private:
+  friend internal::ChunkPrefetcher;
+
   struct ChunkSlot {
-    ByteArray decompressedChunk;
+    ByteArray buffer;
+    // Where the decompressed records are in `buffer`.
+    size_t recordsOffset = 0;
+    uint64_t recordsSize = 0;
     ByteOffset chunkStartOffset;
     // Log time and offset of each selected message, in ascending order.
     std::vector<std::pair<Timestamp, ByteOffset>> messages;
     size_t unreadMessages = 0;
   };
+  // Each thread has its own.
+  struct ChunkDecompressor {
+#ifndef MCAP_COMPRESSION_NO_LZ4
+    LZ4Reader lz4;
+#endif
+#ifndef MCAP_COMPRESSION_NO_ZSTD
+    ZStdReader zstd;
+#endif
+  };
   size_t findFreeChunkSlot();
-  void decompressChunk(const Chunk& chunk, ChunkSlot& slot);
-  bool scanChunkForMessages(size_t chunkReaderIndex, ByteOffset chunkStartOffset);
+  Status readChunk(const internal::DecompressChunkJob& job, Chunk* chunk);
+  // These three run on decompression threads, so they only read members that are set once by the
+  // constructor.
+  Status loadChunk(const Chunk& chunk, ChunkDecompressor& decompressor, ChunkSlot& slot) const;
+  Status scanChunk(const Chunk& chunk, ChunkSlot& slot) const;
+  Status scanChunkForMessages(ChunkSlot& slot) const;
   std::optional<internal::ReadMessageJob> nextMessageJob(size_t chunkReaderIndex) const;
   Status status_;
   McapReader& mcapReader_;
   RecordReader recordReader_;
-#ifndef MCAP_COMPRESSION_NO_LZ4
-  LZ4Reader lz4Reader_;
-#endif
-#ifndef MCAP_COMPRESSION_NO_ZSTD
-  ZStdReader zstdReader_;
-#endif
+  ChunkDecompressor decompressor_;
   ReadMessageOptions options_;
   std::unordered_set<ChannelId> selectedChannels_;
   // Known channels that the topic filter excludes.
@@ -956,6 +1036,8 @@ private:
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;
+  // Declared last so that its threads finish before the members they read are destroyed.
+  std::shared_ptr<internal::ChunkPrefetcher> prefetcher_;
 };
 
 /**
