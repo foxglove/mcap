@@ -533,7 +533,10 @@ void McapWriter::close() {
       }
     }
 
-    if (!options_.noSummaryOffsets) {
+    if (summaryStart == fileOutput.size()) {
+      // No summary records were written
+      summaryStart = 0;
+    } else if (!options_.noSummaryOffsets) {
       // Write summary offset records
       summaryOffsetStart = fileOutput.size();
       if (!options_.noRepeatedSchemas && !schemas_.empty()) {
@@ -559,9 +562,6 @@ void McapWriter::close() {
         write(fileOutput, SummaryOffset{OpCode::MetadataIndex, metadataIndexStart,
                                         summaryOffsetStart - metadataIndexStart});
       }
-    } else if (summaryStart == fileOutput.size()) {
-      // No summary records were written
-      summaryStart = 0;
     }
   }
 
