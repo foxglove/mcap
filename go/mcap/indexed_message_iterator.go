@@ -498,7 +498,7 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	if it.validateChunkCRCs && parsedChunk.UncompressedCRC != 0 {
 		crc := crc32.ChecksumIEEE(chunkSlot.buf)
 		if crc != parsedChunk.UncompressedCRC {
-			return &errInvalidChunkCRC{expected: parsedChunk.UncompressedCRC, actual: crc}
+			return fmt.Errorf("%w: %x != %x", ErrInvalidChunkCRC, crc, parsedChunk.UncompressedCRC)
 		}
 	}
 	// produce message indexes for the newly decompressed chunk data.

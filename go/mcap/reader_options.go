@@ -283,7 +283,8 @@ func UsingIndex(useIndex bool) ReadOpt {
 // ValidatingChunkCRCs sets whether the CRC of each chunk is checked before any messages are returned
 // from it. The default is false. The read fails with ErrInvalidChunkCRC at a chunk that does not
 // match its CRC. Chunks written without a CRC are not checked. Neither are chunks that are skipped
-// because of the topics or the time range, which only happens when reading with the index.
+// because of the topics or the time range, which only happens when reading with the index, unless they
+// are searched for channels or schemas that are missing from the summary section.
 //
 // When reading without the index, each chunk is decompressed in full before its first message is
 // returned. If the file is cut off inside a chunk, no messages are returned from that chunk.
