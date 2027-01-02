@@ -2626,7 +2626,7 @@ private:
 
   void run() {
     IndexedMessageReader::ChunkDecompressor decompressor;
-    std::array<Item*, MaxTaskItems> task;
+    std::array<Item*, MaxTaskItems> task{};
     std::unique_lock<std::mutex> lock(mutex_);
     while (true) {
       itemAdded_.wait(lock, [this] {
@@ -2683,7 +2683,7 @@ private:
     const uint64_t offset = item.job.chunkStartOffset;
     const uint64_t size = item.job.chunkLength;
     // Check the size before allocating memory for it.
-    std::array<std::byte, RecordHeaderSize> header;
+    std::array<std::byte, RecordHeaderSize> header{};
     if (source_.readInto(header.data(), offset, header.size()) != header.size() ||
         OpCode(header[0]) != OpCode::Chunk ||
         ParseUint64(header.data() + 1) != size - header.size()) {
