@@ -1,3 +1,4 @@
+#include "crc32.hpp"
 #include "internal.hpp"
 #include <algorithm>
 #include <cassert>
@@ -27,6 +28,19 @@ inline Status CheckUncompressedSize(const std::string_view compression, uint64_t
     return Status{StatusCode::DecompressionSizeMismatch,
                   StrCat(compressedSize, " bytes of ", compression, " data cannot decompress to ",
                          uncompressedSize, " bytes")};
+  }
+  return Status();
+}
+
+// Checks the decompressed records of a chunk. A CRC of zero means that there is none to check.
+inline Status CheckChunkCrc(const Chunk& chunk, const std::byte* records, uint64_t size) {
+  if (chunk.uncompressedCrc == 0) {
+    return Status();
+  }
+  const uint32_t crc = crc32Final(crc32Update(CRC32_INIT, records, size));
+  if (crc != chunk.uncompressedCrc) {
+    return Status{StatusCode::InvalidCrc, StrCat("chunk has CRC ", chunk.uncompressedCrc,
+                                                 " but its records have CRC ", crc)};
   }
   return Status();
 }
@@ -1567,6 +1581,14 @@ void TypedChunkReader::reset(const Chunk& chunk, Compression compression) {
   decompressor->reset(chunk.records, chunk.compressedSize, chunk.uncompressedSize);
   reader_.reset(*decompressor, 0, decompressor->size());
   status_ = decompressor->status();
+  if (validateCrc && status_.ok()) {
+    std::byte* records = nullptr;
+    const uint64_t size = decompressor->read(&records, 0, decompressor->size());
+    status_ = internal::CheckChunkCrc(chunk, records, size);
+    if (!status_.ok()) {
+      reader_.reset(*decompressor, 0, 0);
+    }
+  }
 }
 
 bool TypedChunkReader::next() {
@@ -1775,6 +1797,7 @@ bool TypedRecordReader::next() {
           }
 
           // Start iterating through this chunk
+          chunkReader_.validateCrc = validateChunkCrcs;
           chunkReader_.reset(chunk, maybeCompression.value());
           status_ = chunkReader_.status();
           parsingChunk_ = true;
@@ -1970,6 +1993,7 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   auto readMessageOptions = view.readMessageOptions_;
   if (readMessageOptions.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
     recordReader_.emplace(*(view_.mcapReader_.dataSource()), dataStart, dataEnd);
+    recordReader_->validateChunkCrcs = readMessageOptions.validateChunkCrcs;
 
     recordReader_->onSchema = [this](const SchemaPtr schema, ByteOffset,
                                      std::optional<ByteOffset>) {
@@ -2350,6 +2374,10 @@ bool IndexedMessageReader::next() {
         return false;
       }
       decompressChunk(chunk, chunkSlot);
+      if (status_.ok() && options_.validateChunkCrcs) {
+        status_ = internal::CheckChunkCrc(chunk, chunkSlot.decompressedChunk.data(),
+                                          chunkSlot.decompressedChunk.size());
+      }
       if (!status_.ok()) {
         return false;
       }

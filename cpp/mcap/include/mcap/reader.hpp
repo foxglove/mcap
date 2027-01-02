@@ -341,6 +341,13 @@ public:
    * memory.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
+  /**
+   * @brief Check the CRC of each chunk before returning its messages. A chunk that does not match
+   * is reported as a problem with `StatusCode::InvalidCrc`, and none of its messages are returned.
+   * After that, FileOrder continues with the next chunk, and the log time orders stop. Chunks
+   * without a CRC are not checked.
+   */
+  bool validateChunkCrcs = false;
 
   // Constructors and special members are declared inside this suppression region: their
   // implicit initialization of the deprecated members counts as a use.
@@ -736,6 +743,11 @@ struct MCAP_PUBLIC TypedChunkReader {
   std::function<void(const ChannelPtr, ByteOffset)> onChannel;
   std::function<void(const Message&, ByteOffset)> onMessage;
   std::function<void(const Record&, ByteOffset)> onUnknownRecord;
+  /**
+   * @brief Check the chunk's CRC in `reset()`. If it does not match, `status()` reports
+   * `InvalidCrc` and `next()` returns no records. Chunks without a CRC are not checked.
+   */
+  bool validateCrc = false;
 
   TypedChunkReader();
   TypedChunkReader(const TypedChunkReader&) = delete;
@@ -792,6 +804,12 @@ struct MCAP_PUBLIC TypedRecordReader {
     AnyRecordBoundary,
   };
   EndOfInput endOfInput = EndOfInput::Default;
+  /**
+   * @brief Check the CRC of each chunk before reading the records in it. If it does not match,
+   * `status()` reports `InvalidCrc`, and `next()` continues after the chunk. Chunks without a CRC
+   * are not checked.
+   */
+  bool validateChunkCrcs = false;
 
   std::function<void(const Header&, ByteOffset)> onHeader;
   std::function<void(const Footer&, ByteOffset)> onFooter;
