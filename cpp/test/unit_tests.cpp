@@ -2002,6 +2002,29 @@ TEST_CASE("LinearMessageView::status()", "[reader]") {
     REQUIRE(view.status().message == reported[0].message);
   }
 
+  SECTION("Malformed message outside a chunk stops the read") {
+    Buffer buffer;
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions opts("test");
+    opts.noChunking = true;
+    writer.open(buffer, opts);
+    mcap::Channel channel("topic", "encoding", 0);
+    writer.addChannel(channel);
+    WriteMsg(writer, channel.id, 1, 1, 1, std::vector<std::byte>(8));
+    // Too short to hold the fields of a Message.
+    const std::array<std::byte, 1 + 8 + 2> malformed{std::byte(mcap::OpCode::Message),
+                                                     std::byte(2)};
+    buffer.handleWrite(malformed.data(), malformed.size());
+    WriteMsg(writer, channel.id, 2, 2, 2, std::vector<std::byte>(8));
+    writer.close();
+
+    mcap::McapReader reader;
+    requireOk(reader.open(buffer));
+    auto view = reader.readMessages();
+    REQUIRE(countMessages(view) == 1);
+    REQUIRE(view.status().code == mcap::StatusCode::InvalidRecord);
+  }
+
   SECTION("Missing channel stops the read") {
     Buffer buffer;
     writeFile(buffer, 2, true);

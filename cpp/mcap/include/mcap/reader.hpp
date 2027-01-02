@@ -21,7 +21,8 @@ enum struct ReadSummaryMethod {
    * @brief Parse the Summary section to produce seeking indexes and summary
    * statistics. If the Summary section is not present or corrupt, a failure
    * Status is returned and the seeking indexes and summary statistics are not
-   * populated.
+   * populated. If the Summary section omits channels or schemas, later reads can
+   * stop at a message that needs them; use AllowFallbackScan for such files.
    */
   NoFallbackScan,
   /**
@@ -483,9 +484,9 @@ public:
    * @brief Returns an iterable view with `begin()` and `end()` methods for
    * iterating Messages in the MCAP file.
    * Uses the options from `options` to select the messages that are yielded.
-   * Problems are ignored, including invalid `options` (see
-   * ReadMessageOptions::validate()), which yield an empty view; use
-   * readMessages(onProblem, options) to be notified of them.
+   * The first problem stops the iteration. Check `status()` on the view to find
+   * out about it, or use readMessages(onProblem, options) to be notified.
+   * Invalid `options` (see ReadMessageOptions::validate()) yield an empty view.
    *
    * @param options Options controlling which messages are yielded and in what
    *   order.
