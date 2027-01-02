@@ -8,6 +8,7 @@
 #include <google/protobuf/dynamic_message.h>
 
 #include "mcap/reader.hpp"
+#include <iostream>
 #include <memory>
 #include <vector>
 

@@ -455,7 +455,7 @@ struct MCAP_PUBLIC MessageView {
   const SchemaPtr schema;
   const RecordOffset messageOffset;
 
-  MessageView(const Message& _message, const ChannelPtr _channel, const SchemaPtr _schema,
+  MessageView(const Message& _message, const ChannelPtr& _channel, const SchemaPtr& _schema,
               RecordOffset offset)
       : message(_message)
       , channel(_channel)

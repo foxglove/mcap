@@ -1,17 +1,19 @@
 #pragma once
 
-#include "intervaltree.hpp"
 #include "read_job_queue.hpp"
 #include "types.hpp"
 #include "visibility.hpp"
+#include <cassert>
 #include <cstdio>
 #include <fstream>
+#include <iostream>  // Not used here, but programs may rely on this header to include it.
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>  // Not used here either.
 #include <vector>
 
 namespace mcap {
@@ -194,8 +196,16 @@ public:
   ZStdReader& operator=(const ZStdReader&) = delete;
   ZStdReader(ZStdReader&&) = delete;
   ZStdReader& operator=(ZStdReader&&) = delete;
+  ~ZStdReader() override;
 
 private:
+  friend struct IndexedMessageReader;
+
+  // Like DecompressAll(), but re-uses the decompression context.
+  Status decompress_(const std::byte* data, uint64_t compressedSize, uint64_t uncompressedSize,
+                     ByteArray* output);
+
+  void* decompressionContext_ = nullptr;  // ZSTD_DCtx*
   Status status_;
   ByteArray uncompressedData_;
 };
@@ -677,7 +687,6 @@ public:
   static std::optional<Compression> ParseCompression(const std::string_view compression);
 
 private:
-  using ChunkInterval = internal::Interval<ByteOffset, ChunkIndex>;
   friend LinearMessageView;
   friend IndexedMessageReader;
 
@@ -689,7 +698,6 @@ private:
   std::optional<Footer> footer_;
   std::optional<Statistics> statistics_;
   std::vector<ChunkIndex> chunkIndexes_;
-  internal::IntervalTree<ByteOffset, ChunkIndex> chunkRanges_;
   std::multimap<std::string, AttachmentIndex> attachmentIndexes_;
   std::multimap<std::string, MetadataIndex> metadataIndexes_;
   std::unordered_map<SchemaId, SchemaPtr> schemas_;
@@ -712,6 +720,8 @@ private:
   // The span of the indexed chunks overlapping `options`' time range, or the whole data
   // section without a summary or when a scan found messages outside of chunks.
   std::pair<ByteOffset, ByteOffset> byteRange_(const ReadMessageOptions& options) const;
+  template <typename Overlaps>
+  std::pair<ByteOffset, ByteOffset> chunkRange_(const Overlaps& overlaps) const;
   Status readSummarySection_(IReadable& reader);
   Status readSummary_(ReadSummaryMethod method, const ProblemCallback& onProblem,
                       bool validateChunkCRCs);
@@ -921,16 +931,22 @@ private:
   struct ChunkSlot {
     ByteArray decompressedChunk;
     ByteOffset chunkStartOffset;
-    int unreadMessages = 0;
+    // Log time and offset of each selected message, in ascending order.
+    std::vector<std::pair<Timestamp, ByteOffset>> messages;
+    size_t unreadMessages = 0;
   };
   size_t findFreeChunkSlot();
   void decompressChunk(const Chunk& chunk, ChunkSlot& slot);
   bool scanChunkForMessages(size_t chunkReaderIndex, ByteOffset chunkStartOffset);
+  std::optional<internal::ReadMessageJob> nextMessageJob(size_t chunkReaderIndex) const;
   Status status_;
   McapReader& mcapReader_;
   RecordReader recordReader_;
 #ifndef MCAP_COMPRESSION_NO_LZ4
   LZ4Reader lz4Reader_;
+#endif
+#ifndef MCAP_COMPRESSION_NO_ZSTD
+  ZStdReader zstdReader_;
 #endif
   ReadMessageOptions options_;
   std::unordered_set<ChannelId> selectedChannels_;

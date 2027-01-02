@@ -5,6 +5,7 @@
 #define MCAP_IMPLEMENTATION
 #include "foxglove/PointCloud.pb.h"
 #include "mcap/reader.hpp"
+#include <iostream>
 
 int main(int argc, char** argv) {
   if (argc != 2) {

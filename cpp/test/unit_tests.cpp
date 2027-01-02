@@ -1288,6 +1288,53 @@ TEST_CASE("IndexedMessageReader skips messages on unknown channels by default", 
           std::vector<mcap::ChannelId>{channel.id, 99});
 }
 
+TEST_CASE("IndexedMessageReader can go on after a damaged chunk", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  for (uint32_t i = 0; i < 9; ++i) {
+    WriteMsg(writer, channel.id, i, i, i, std::vector<std::byte>(10));
+    if (i % 3 == 2) {
+      writer.closeLastChunk();
+    }
+  }
+  writer.close();
+  // Make the last message of the second chunk extend past the end of the chunk. This is the start
+  // of its record: opcode, length, channel ID, sequence.
+  std::array<std::byte, 1 + 8 + 2 + 4> start{};
+  start[0] = std::byte(mcap::OpCode::Message);
+  start[1] = std::byte(2 + 4 + 8 + 8 + 10);
+  start[9] = std::byte(channel.id);
+  start[11] = std::byte(5);
+  const auto record =
+    std::search(buffer.buffer.begin(), buffer.buffer.end(), start.begin(), start.end());
+  REQUIRE(record != buffer.buffer.end());
+  record[1] = std::byte(0xff);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  requireOk(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan));
+  REQUIRE(reader.chunkIndexes().size() == 3);
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  std::vector<uint32_t> sequences;
+  mcap::IndexedMessageReader indexedReader(reader, options,
+                                           [&](const mcap::Message& message, mcap::RecordOffset) {
+                                             sequences.push_back(message.sequence);
+                                           });
+  while (indexedReader.next()) {
+  }
+  REQUIRE(indexedReader.status().code == mcap::StatusCode::InvalidRecord);
+  REQUIRE(sequences == std::vector<uint32_t>{0, 1, 2});
+  while (indexedReader.next()) {
+  }
+  REQUIRE(sequences == std::vector<uint32_t>{0, 1, 2, 3, 4, 6, 7, 8});
+}
+
 TEST_CASE("Channels from an earlier read do not make a summary complete", "[reader]") {
   Buffer buffer;
   mcap::McapWriter writer;
@@ -3381,6 +3428,49 @@ TEST_CASE("MessageView::messageOffset is the same in every read order", "[reader
   }
 }
 
+TEST_CASE("Time-ordered reads sort by log time, then by position in the file", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("");
+  opts.compression = mcap::Compression::None;
+  opts.chunkSize = 500;
+  writer.open(buffer, opts);
+  mcap::Schema schema("schema", "schemaEncoding", "ab");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "messageEncoding", schema.id);
+  writer.addChannel(channel);
+
+  // Log times repeat within and across chunks, and the chunks overlap.
+  const std::vector<std::byte> data(50);
+  std::mt19937 random(1);
+  std::vector<std::pair<mcap::Timestamp, uint32_t>> expected;
+  for (uint32_t i = 0; i < 1000; ++i) {
+    const mcap::Timestamp logTime = (i + random() % 50) / 4;
+    WriteMsg(writer, channel.id, i, logTime, logTime, data);
+    expected.emplace_back(logTime, i);
+  }
+  writer.close();
+  std::sort(expected.begin(), expected.end());
+
+  mcap::ReadMessageOptions options;
+  SECTION("forward") {
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  }
+  SECTION("reverse") {
+    options.readOrder = mcap::ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
+    std::reverse(expected.begin(), expected.end());
+  }
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  std::vector<std::pair<mcap::Timestamp, uint32_t>> messages;
+  for (const auto& view : reader.readMessages(requireOk, options)) {
+    messages.emplace_back(view.message.logTime, view.message.sequence);
+  }
+  REQUIRE(reader.chunkIndexes().size() > 50);
+  REQUIRE(messages == expected);
+}
+
 TEST_CASE("ReadJobQueue order", "[reader]") {
   SECTION("successive chunks with out-of-order timestamps") {
     mcap::internal::ReadJobQueue q(false);
@@ -3390,7 +3480,7 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageEndTime = 200;
       chunk.chunkStartOffset = 1000;
       chunk.messageIndexEndOffset = 2000;
-      q.push(std::move(chunk));
+      q.push(chunk);
     }
     {
       mcap::internal::DecompressChunkJob chunk;
@@ -3398,18 +3488,20 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageEndTime = 100;
       chunk.chunkStartOffset = 2000;
       chunk.messageIndexEndOffset = 3000;
-      q.push(std::move(chunk));
+      q.push(chunk);
     }
 
     {
-      auto result = q.pop();
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).messageStartTime == 0);
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).chunkStartOffset == 2000);
+      REQUIRE(q.nextMessage() == nullptr);
+      const auto result = q.popChunk();
+      REQUIRE(result.messageStartTime == 0);
+      REQUIRE(result.chunkStartOffset == 2000);
     }
     {
-      auto result = q.pop();
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).messageStartTime == 100);
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).chunkStartOffset == 1000);
+      REQUIRE(q.nextMessage() == nullptr);
+      const auto result = q.popChunk();
+      REQUIRE(result.messageStartTime == 100);
+      REQUIRE(result.chunkStartOffset == 1000);
     }
   }
   SECTION("reverse time order: successive chunks with out-of-order timestamps") {
@@ -3420,7 +3512,7 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageEndTime = 200;
       chunk.chunkStartOffset = 1000;
       chunk.messageIndexEndOffset = 2000;
-      q.push(std::move(chunk));
+      q.push(chunk);
     }
     {
       mcap::internal::DecompressChunkJob chunk;
@@ -3428,21 +3520,51 @@ TEST_CASE("ReadJobQueue order", "[reader]") {
       chunk.messageEndTime = 100;
       chunk.chunkStartOffset = 2000;
       chunk.messageIndexEndOffset = 3000;
-      q.push(std::move(chunk));
+      q.push(chunk);
     }
 
     {
-      auto result = q.pop();
-      REQUIRE(std::holds_alternative<mcap::internal::DecompressChunkJob>(result));
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).messageStartTime == 100);
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).chunkStartOffset == 1000);
+      REQUIRE(q.nextMessage() == nullptr);
+      const auto result = q.popChunk();
+      REQUIRE(result.messageStartTime == 100);
+      REQUIRE(result.chunkStartOffset == 1000);
     }
     {
-      auto result = q.pop();
-      REQUIRE(std::holds_alternative<mcap::internal::DecompressChunkJob>(result));
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).messageStartTime == 0);
-      REQUIRE(std::get<mcap::internal::DecompressChunkJob>(result).chunkStartOffset == 2000);
+      REQUIRE(q.nextMessage() == nullptr);
+      const auto result = q.popChunk();
+      REQUIRE(result.messageStartTime == 0);
+      REQUIRE(result.chunkStartOffset == 2000);
     }
+  }
+  SECTION("messages") {
+    const bool reverse = GENERATE(false, true);
+    mcap::internal::ReadJobQueue q(reverse);
+    std::mt19937 random(1);
+    std::vector<mcap::Timestamp> expected;
+    const auto randomJob = [&] {
+      mcap::internal::ReadMessageJob job{};
+      job.timestamp = random() % 50;
+      expected.push_back(job.timestamp);
+      return job;
+    };
+    for (size_t i = 0; i < 20; ++i) {
+      q.push(randomJob());
+    }
+    const auto takeExpected = [&] {
+      const auto next = reverse ? std::max_element(expected.begin(), expected.end())
+                                : std::min_element(expected.begin(), expected.end());
+      REQUIRE(q.nextMessage()->timestamp == *next);
+      expected.erase(next);
+    };
+    for (size_t i = 0; i < 200; ++i) {
+      takeExpected();
+      q.replaceMessage(randomJob());
+    }
+    while (q.len() > 0) {
+      takeExpected();
+      q.popMessage();
+    }
+    REQUIRE(expected.empty());
   }
 }
 
