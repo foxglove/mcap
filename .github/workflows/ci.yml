@@ -138,7 +138,7 @@ jobs:
       - run: make test
       - run: make examples
       - run: make build
-      - run: uvx twine@6.2.0 check */dist/*
+      - run: uvx --exclude-newer 2026-12-25 twine@6.2.0 check */dist/*
       - name: Check version matches tag
         id: release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/releases/python/')
