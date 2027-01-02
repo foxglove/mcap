@@ -129,6 +129,8 @@ jobs:
         working-directory: python
     permissions:
       contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -153,6 +155,7 @@ jobs:
           fi
           echo "package=$package" >> "$GITHUB_OUTPUT"
       - name: Upload release package
+        id: upload
         if: steps.release.outputs.package
         uses: actions/upload-artifact@v7
         with:
@@ -174,7 +177,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: python-release
+          # Download by ID so that other jobs in the run cannot replace the package.
+          artifact-ids: ${{ needs.python.outputs.artifact-id }}
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
 
