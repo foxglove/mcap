@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -128,11 +129,14 @@ func (w *Writer) WriteSchema(s *Schema) (err error) {
 
 // AddSchema adds a schema but does not write the schema record to the output.
 // This is useful to add a schema to the summary section without writing it
-// immediately. If the schema already exists, it is not added again.
+// immediately. If the schema already exists, it is not added again. The writer
+// keeps a copy, so later changes to s do not affect the summary.
 func (w *Writer) AddSchema(s *Schema) {
 	if _, ok := w.schemas[s.ID]; !ok {
+		snapshot := *s
+		snapshot.Data = bytes.Clone(s.Data)
 		w.schemaIDs = append(w.schemaIDs, s.ID)
-		w.schemas[s.ID] = s
+		w.schemas[s.ID] = &snapshot
 		w.Statistics.SchemaCount++
 	}
 }
@@ -177,11 +181,14 @@ func (w *Writer) WriteChannel(c *Channel) error {
 
 // AddChannel adds a channel but does not write the channel info record to the output.
 // This is useful to add a channel to the summary section without writing it
-// immediately. If the channel already exists, it is not added again.
+// immediately. If the channel already exists, it is not added again. The writer
+// keeps a copy, so later changes to c do not affect the summary.
 func (w *Writer) AddChannel(c *Channel) {
 	if _, ok := w.channels[c.ID]; !ok {
 		w.Statistics.ChannelCount++
-		w.channels[c.ID] = c
+		snapshot := *c
+		snapshot.Metadata = maps.Clone(c.Metadata)
+		w.channels[c.ID] = &snapshot
 		w.channelIDs = append(w.channelIDs, c.ID)
 	}
 }

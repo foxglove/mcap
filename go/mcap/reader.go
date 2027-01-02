@@ -122,6 +122,7 @@ func (r *Reader) indexedMessageIterator(
 		bounds:           opts.logTimeBounds().logTimeRange,
 		order:            opts.Order,
 		metadataCallback: opts.MetadataCallback,
+		definitionOffset: uint64(len(Magic)),
 	}
 }
 

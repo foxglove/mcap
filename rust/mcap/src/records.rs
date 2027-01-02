@@ -6,7 +6,7 @@
 //! [`Message`](crate::Message), [`Channel`](crate::Channel), and [`Schema`](crate::Schema),
 //! read from iterators like [`MessageStream`](crate::MessageStream).
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, io};
 
 use binrw::*;
 
@@ -139,10 +139,25 @@ impl Record<'_> {
     }
 }
 
+/// Reads a string's length, which may be corrupt, and checks that the input holds that many bytes.
+/// `#[br(count = len)]` allocates all of them before it reads any.
+#[binrw::parser(reader, endian)]
+fn parse_string_len() -> BinResult<u32> {
+    let len = u32::read_options(reader, endian, ())?;
+    let start = reader.stream_position()?;
+    let end = reader.seek(io::SeekFrom::End(0))?;
+    reader.seek(io::SeekFrom::Start(start))?;
+    if u64::from(len) > end.saturating_sub(start) {
+        let err = io::Error::new(io::ErrorKind::UnexpectedEof, "not enough bytes in reader");
+        return Err(err.into());
+    }
+    Ok(len)
+}
+
 #[binrw]
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct McapString {
-    #[br(temp)]
+    #[br(temp, parse_with = parse_string_len)]
     #[bw(calc = inner.len() as u32)]
     pub len: u32,
 

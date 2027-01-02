@@ -343,14 +343,36 @@ def make_reader(
     )
 
 
+class _IndependentStream(io.RawIOBase):
+    """Reads a shared seekable stream from its own position, so that other reads from
+    the stream do not disturb a scan that is paused between messages. Closing it leaves
+    the shared stream open."""
+
+    def __init__(self, stream: IO[bytes]):
+        self._stream = stream
+        self._position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self._stream.seek(self._position, io.SEEK_SET)
+        # Not readinto: file-like objects may not have it, or may customize only read.
+        data = self._stream.read(len(buffer))
+        buffer[: len(data)] = data
+        self._position += len(data)
+        return len(data)
+
+
 class SeekingReader(McapReader):
     """an McapReader for reading out of seekable data sources.
 
     :param stream: a file-like object for reading the source data from.
-    :param validate_crcs: if ``True``, will validate Chunk CRCs for any chunks read. This class
-        does not validate the data section CRC in the DataEnd record because it is designed not to
-        read the entire data section when reading messages. To read messages while validating the
-        data section CRC, use :py:class:`NonSeekingReader`.
+    :param validate_crcs: if ``True``, will validate the CRCs of the summary section and of any
+        chunks and attachments read. This class does not validate the data section CRC in the
+        DataEnd record because it is designed not to read the entire data section when reading
+        messages. To read messages while validating the data section CRC, use
+        :py:class:`NonSeekingReader`.
     :param decoder_factories: An iterable of :py:class:`~mcap.decoder.DecoderFactory`
         instances which can provide decoding functionality to
         :py:meth:`~mcap.reader.McapReader.iter_decoded_messages`.
@@ -409,8 +431,13 @@ class SeekingReader(McapReader):
             # No chunk indices available, so there is no index to search for messages.
             # use a non-seeking reader to read linearly through the stream.
             self._stream.seek(0, io.SEEK_SET)
+            stream = self._stream
+            if not log_time_order:
+                # The caller may move the stream between messages. In log time order, all
+                # messages are read before the first one is returned.
+                stream = io.BufferedReader(_IndependentStream(self._stream))
             yield from NonSeekingReader(
-                self._stream,
+                stream,
                 validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).iter_messages(
@@ -604,6 +631,7 @@ class SeekingReader(McapReader):
             StreamReader(
                 self._stream,
                 skip_magic=True,
+                validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).records
         )
@@ -614,11 +642,14 @@ class SeekingReader(McapReader):
         if footer.summary_start == 0:
             return None
         self._stream.seek(footer.summary_start, io.SEEK_SET)
-        self._summary = _read_summary_from_stream_reader(
-            StreamReader(
-                self._stream, skip_magic=True, record_size_limit=self._record_size_limit
-            )
+        summary_reader = StreamReader(
+            self._stream,
+            skip_magic=True,
+            validate_crcs=self._validate_crcs,
+            record_size_limit=self._record_size_limit,
         )
+        summary_reader._in_summary = True
+        self._summary = _read_summary_from_stream_reader(summary_reader)
         return self._summary
 
     def _scan_data_section(self, opcode: Opcode) -> Iterator[McapRecord]:
@@ -645,6 +676,7 @@ class SeekingReader(McapReader):
                     StreamReader(
                         self._stream,
                         skip_magic=True,
+                        validate_crcs=self._validate_crcs,
                         record_size_limit=self._record_size_limit,
                     ).records
                 )
@@ -669,6 +701,7 @@ class SeekingReader(McapReader):
                 StreamReader(
                     self._stream,
                     skip_magic=True,
+                    validate_crcs=self._validate_crcs,
                     record_size_limit=self._record_size_limit,
                 ).records
             )
@@ -709,7 +742,8 @@ class NonSeekingReader(McapReader):
     """an McapReader for reading out of non-seekable data sources, such as a pipe or socket.
 
     :param stream: a file-like object for reading the source data from.
-    :param validate_crcs: if ``True``, will validate chunk and data section CRC values.
+    :param validate_crcs: if ``True``, will validate chunk, attachment, data section and summary
+        section CRC values.
     :param decoder_factories: An iterable of :py:class:`~mcap.decoder.DecoderFactory`
         instances which can provide decoding functionality to
         :py:meth:`~mcap.reader.McapReader.iter_decoded_messages`.

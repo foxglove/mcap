@@ -4,7 +4,7 @@
 import json
 import os
 import warnings
-from io import BufferedReader, BytesIO, FileIO
+from io import DEFAULT_BUFFER_SIZE, BufferedReader, BytesIO, FileIO
 from pathlib import Path
 from typing import IO, Any, Dict, List, Optional, Tuple, Type, Union
 
@@ -679,6 +679,27 @@ def _read(filepath: Path, **kwargs: Any) -> list[Tuple[str, int, int]]:
             (channel.topic, message.log_time, message.sequence)
             for _, channel, message in SeekingReader(f).iter_messages(**kwargs)
         ]
+
+
+def test_interleaved_file_order_queries_without_index():
+    """Two queries on one reader each keep their own place in an unindexed file."""
+    stream = BytesIO()
+    writer = Writer(stream, use_chunking=False, index_types=IndexType.NONE)
+    writer.start()
+    camera = writer.register_channel("/camera", "raw", 0)
+    depth = writer.register_channel("/depth", "raw", 0)
+    for channel in (camera, depth):
+        for t in range(4):
+            # Large enough that each query has to refill its buffer.
+            writer.add_message(channel, t, bytes(DEFAULT_BUFFER_SIZE), t)
+    writer.finish()
+
+    stream.seek(0)
+    reader = SeekingReader(stream)
+    images = reader.iter_messages(topics="/camera", log_time_order=False)
+    depths = reader.iter_messages(topics="/depth", log_time_order=False)
+    pairs = [(a.log_time, b.log_time) for (_, _, a), (_, _, b) in zip(images, depths)]
+    assert pairs == [(0, 0), (1, 1), (2, 2), (3, 3)]
 
 
 def test_log_time_order_is_global_across_channels(tmpdir: Path):
