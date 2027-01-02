@@ -575,6 +575,7 @@ pub struct IndexedReaderOptions {
     /// The order in which to yield messages. Defaults to log-time order.
     pub order: ReadOrder,
     /// If Some, only messages on channels with topics contained in this set will be yielded.
+    /// See [`Self::include_topics`](Self::include_topics()) for files with an incomplete summary.
     pub include_topics: Option<BTreeSet<String>>,
     /// If Some(limit), the reader will return an error on any record with length > `limit`. The
     /// reader will also return an error on any chunk record where the compressed OR decompressed
@@ -595,6 +596,15 @@ impl IndexedReaderOptions {
 
     /// Configure the reader to yield only messages from topics matching this set of strings.
     /// By default, all topics will be yielded.
+    ///
+    /// Topics are matched against the channels in the [`Summary`](crate::Summary) given to the
+    /// reader. Messages on a channel that it does not contain are not yielded. The summary may lack
+    /// a channel if a chunk index has no
+    /// [`message_index_offsets`](crate::records::ChunkIndex::message_index_offsets), or has a key
+    /// there that is not in [`Summary::channels`](crate::Summary::channels). The topic of such a
+    /// channel is recorded only in the data section, so read the file with
+    /// [`MessageReader`](super::MessageReader), which yields each message with its channel, and
+    /// filter by topic there.
     pub fn include_topics<T: IntoIterator<Item = impl Into<String>>>(mut self, topics: T) -> Self {
         self.include_topics = Some(topics.into_iter().map(|p| p.into()).collect());
         self
