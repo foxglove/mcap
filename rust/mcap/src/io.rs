@@ -5,7 +5,6 @@ use std::{
 };
 
 use crate::{
-    io_utils::MAX_READ_SIZE,
     sans_io::{
         decompressor::Decompressor, LinearReaderOptions, MessageReadEvent,
         MessageReader as SansIoReader,
@@ -97,10 +96,7 @@ impl<R: Read> Iterator for MessageReader<R> {
                     // `Read` says retry on `Interrupted`. Retry before `notify_read`, since
                     // notifying zero bytes would signal EOF.
                     let read = loop {
-                        match self
-                            .source
-                            .read(self.reader.insert(need.min(MAX_READ_SIZE)))
-                        {
+                        match self.source.read(self.reader.insert(need)) {
                             Ok(n) => break n,
                             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                             Err(err) => {
@@ -180,18 +176,6 @@ mod tests {
         let items: Vec<_> = MessageReader::new(Cursor::new(truncated)).collect();
         assert!(matches!(items.last(), Some(Err(McapError::UnexpectedEof))));
         assert_eq!(items.iter().filter(|item| item.is_err()).count(), 1);
-    }
-
-    #[test]
-    fn a_huge_record_length_is_an_error() {
-        let mut mcap = crate::MAGIC.to_vec();
-        mcap.push(crate::records::op::METADATA);
-        mcap.extend_from_slice(&(usize::MAX as u64 / 2).to_le_bytes());
-        let items: Vec<_> = MessageReader::new(Cursor::new(&mcap)).collect();
-        assert!(
-            matches!(items[..], [Err(McapError::UnexpectedEof)]),
-            "{items:?}"
-        );
     }
 
     /// Returns `Interrupted` on every other call, like a signal landing mid-read.

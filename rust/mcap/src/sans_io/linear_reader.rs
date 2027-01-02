@@ -462,7 +462,9 @@ impl LinearReader {
         macro_rules! load {
             ($n:expr) => {{
                 if self.file_data.len() < $n {
-                    return Some(Ok(LinearReadEvent::ReadRequest($n - self.file_data.len())));
+                    return Some(Ok(LinearReadEvent::ReadRequest(
+                        ($n - self.file_data.len()).min(MAX_READ_REQUEST),
+                    )));
                 }
                 &self.file_data.unread()[..$n]
             }};
@@ -473,7 +475,9 @@ impl LinearReader {
         macro_rules! consume {
             ($n:expr) => {{
                 if self.file_data.len() < $n {
-                    return Some(Ok(LinearReadEvent::ReadRequest($n - self.file_data.len())));
+                    return Some(Ok(LinearReadEvent::ReadRequest(
+                        ($n - self.file_data.len()).min(MAX_READ_REQUEST),
+                    )));
                 }
                 self.file_data.consume($n)
             }};
@@ -927,7 +931,8 @@ impl LinearReader {
 pub enum LinearReadEvent<'a> {
     /// The reader needs more data to provide the next record. Call [`LinearReader::insert`] then
     /// [`LinearReader::notify_read`] to load more data. The value provided here is a hint for how
-    /// much data to insert.
+    /// much data to insert. A long record takes several requests, because its length
+    /// may be corrupt.
     ReadRequest(usize),
     /// A new record from the MCAP file. Use [`crate::parse_record`] to parse the record.
     Record { data: &'a [u8], opcode: u8 },
@@ -953,6 +958,9 @@ fn get_decompressor(
         .map(Some)
         .ok_or_else(|| McapError::UnsupportedCompression(name.into()))
 }
+
+/// The most bytes of a record to request at once.
+const MAX_READ_REQUEST: usize = 32 * 1024 * 1024;
 
 /// Compressed bytes to request when a decompressor's `next_read_size()` is 0.
 const DEFAULT_COMPRESSED_READ_SIZE: usize = 64 * 1024;
@@ -1485,6 +1493,29 @@ mod tests {
             assert!(iter_count < 10000);
         }
         (None, max_insert)
+    }
+
+    #[test]
+    fn a_huge_length_is_read_in_steps() {
+        for opcode in [op::METADATA, op::FOOTER] {
+            let mut input = MAGIC.to_vec();
+            input.push(opcode);
+            input.extend_from_slice(&(usize::MAX as u64 / 2).to_le_bytes());
+            let mut reader = LinearReader::new();
+            let mut input = &input[..];
+            let err = loop {
+                match reader.next_event().expect("reader should end in an error") {
+                    Ok(LinearReadEvent::ReadRequest(n)) => {
+                        assert!(n <= MAX_READ_REQUEST, "requested {n} bytes");
+                        let read = input.read(reader.insert(n)).unwrap();
+                        reader.notify_read(read);
+                    }
+                    Ok(LinearReadEvent::Record { opcode, .. }) => panic!("read record {opcode}"),
+                    Err(err) => break err,
+                }
+            };
+            assert_matches!(err, McapError::UnexpectedEof);
+        }
     }
 
     #[test]
