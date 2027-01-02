@@ -1310,6 +1310,27 @@ TEST_CASE("McapReader::readMessages()", "[reader]") {
   }
 }
 
+TEST_CASE("Footer offsets are zero without summary records", "[writer]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.noRepeatedSchemas = true;
+  opts.noRepeatedChannels = true;
+  opts.noStatistics = true;
+  opts.noChunkIndex = true;
+  writer.open(buffer, opts);
+  mcap::Channel channel("topic", "messageEncoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, 2, 1, {std::byte(1)});
+  writer.close();
+
+  mcap::Footer footer;
+  const uint64_t footerOffset = buffer.size() - mcap::internal::FooterLength;
+  requireOk(mcap::McapReader::ReadFooter(buffer, footerOffset, &footer));
+  REQUIRE(footer.summaryStart == 0);
+  REQUIRE(footer.summaryOffsetStart == 0);
+}
+
 /**
  * @brief ensures that message index records are only written for the channels present in the
  * previous chunk. This test writes two chunks with one message each in separate channels, with
