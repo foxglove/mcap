@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #ifndef MCAP_COMPRESSION_NO_LZ4
 #  include <lz4frame.h>
 #endif
@@ -380,7 +381,7 @@ Status McapReader::open(std::string_view filename) {
   // Fully close any previous file first, so that a failed fopen() leaves the reader closed
   // rather than pointing at a FILE* that has already been closed.
   close();
-  file_ = std::fopen(filename.data(), "rb");
+  file_ = std::fopen(std::string(filename).c_str(), "rb");
   if (!file_) {
     const auto msg = internal::StrCat("failed to open \"", filename, "\"");
     return Status{StatusCode::OpenFailed, msg};
@@ -422,6 +423,7 @@ void McapReader::reset_() {
   dataEnd_ = EndOffset;
   parsedSummary_ = false;
   hasUnchunkedMessages_ = false;
+  missingChannels_.clear();
   scanStatus_ = Status();
 }
 
@@ -434,13 +436,16 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
 
   auto& reader = *input_;
   bool parsed = false;
+  // Set if the Summary section is readable, but is missing channels or schemas.
+  bool incomplete = false;
 
   if (method != ReadSummaryMethod::ForceScan) {
     // Build indexes and read stats from the Summary section
     const auto status = readSummarySection_(reader);
     if (status.ok()) {
       // Summary section parsing was successful
-      parsed = true;
+      incomplete = !missingChannels_.empty() || (!summaryHasChannels_ && !chunkIndexes_.empty());
+      parsed = !incomplete || method == ReadSummaryMethod::NoFallbackScan;
       scanStatus_ = Status();
     } else if (method == ReadSummaryMethod::NoFallbackScan) {
       // No fallback allowed, fail immediately
@@ -450,7 +455,15 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   }
 
   if (!parsed) {
-    const auto status = readSummaryFromScan_(reader);
+    auto status = readSummaryFromScan_(reader);
+    if (incomplete) {
+      // Keep the channels and schemas that the scan found, but use the indexes in the Summary
+      // section. They include message indexes, and cover the whole file if the scan stopped early.
+      if (!status.ok()) {
+        scanStatus_ = status;
+      }
+      status = readSummarySection_(reader);
+    }
     if (!status.ok()) {
       // Scanning failed, fail immediately
       onProblem(status);
@@ -473,6 +486,52 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   parsedSummary_ = true;
   return StatusCode::Success;
 }
+
+namespace internal {
+
+/**
+ * @brief Reads the range [start, end) of `source` with a single request and serves later reads
+ * from it. Passes reads through to `source` if the range is too large to hold in memory, if
+ * `source` did not return all of it, or if they go beyond it.
+ */
+class PrefetchReader final : public IReadable {
+public:
+  static constexpr uint64_t MaxLength = 32 * 1024 * 1024;
+
+  PrefetchReader(IReadable& source, ByteOffset start, ByteOffset end)
+      : source_(source)
+      , start_(start) {
+    const uint64_t length = end - start;
+    // The range comes from the file, so check it first: a large read makes the source allocate
+    // memory, and a read past the end can make a stream fail every read after it
+    if (length > 0 && length <= MaxLength && end <= source.size() &&
+        source.read(&data_, start, length) == length) {
+      length_ = length;
+    }
+  }
+
+  uint64_t size() const override {
+    return source_.size();
+  }
+
+  uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+    if (offset >= start_ && offset - start_ < length_ && size <= length_ - (offset - start_)) {
+      *output = data_ + (offset - start_);
+      return size;
+    }
+    // This read may invalidate data_
+    length_ = 0;
+    return source_.read(output, offset, size);
+  }
+
+private:
+  IReadable& source_;
+  ByteOffset start_;
+  std::byte* data_ = nullptr;
+  uint64_t length_ = 0;
+};
+
+}  // namespace internal
 
 Status McapReader::readSummarySection_(IReadable& reader) {
   const uint64_t fileSize = reader.size();
@@ -502,12 +561,15 @@ Status McapReader::readSummarySection_(IReadable& reader) {
 
   // Read the Summary section
   bool readStatistics = false;
-  TypedRecordReader typedReader{reader, summaryStart, summaryOffsetStart};
+  summaryHasChannels_ = false;
+  internal::PrefetchReader summaryReader{reader, summaryStart, summaryOffsetStart};
+  TypedRecordReader typedReader{summaryReader, summaryStart, summaryOffsetStart};
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
   typedReader.onChannel = [&](ChannelPtr channelPtr, ByteOffset, std::optional<ByteOffset>) {
     channels_.try_emplace(channelPtr->id, channelPtr);
+    summaryHasChannels_ = true;
   };
   typedReader.onAttachmentIndex = [&](const AttachmentIndex& attachmentIndex, ByteOffset) {
     attachmentIndexes_.emplace(attachmentIndex.name, attachmentIndex);
@@ -547,7 +609,37 @@ Status McapReader::readSummarySection_(IReadable& reader) {
   }
 
   dataEnd_ = summaryStart;
+  findMissingChannels_();
   return readStatistics ? StatusCode::Success : StatusCode::MissingStatistics;
+}
+
+void McapReader::findMissingChannels_() {
+  missingChannels_.clear();
+  const auto hasSchema = [&](const Channel& channel) {
+    return channel.schemaId == 0 || schemas_.count(channel.schemaId) > 0;
+  };
+  // A vector keeps this fast for files with many chunks and channels.
+  std::vector<bool> found(size_t(std::numeric_limits<ChannelId>::max()) + 1);
+  for (const auto& [channelId, channel] : channels_) {
+    found[channelId] = hasSchema(*channel);
+  }
+  bool hasUnknownContent = false;
+  for (const auto& chunkIndex : chunkIndexes_) {
+    hasUnknownContent |= chunkIndex.messageIndexOffsets.empty();
+    for (const auto& entry : chunkIndex.messageIndexOffsets) {
+      if (!found[entry.first]) {
+        missingChannels_.insert(entry.first);
+      }
+    }
+  }
+  if (hasUnknownContent) {
+    // A chunk without message indexes can have messages on any channel.
+    for (const auto& [channelId, channel] : channels_) {
+      if (!hasSchema(*channel)) {
+        missingChannels_.insert(channelId);
+      }
+    }
+  }
 }
 
 Status McapReader::readSummaryFromScan_(IReadable& reader) {
@@ -560,6 +652,7 @@ Status McapReader::readSummaryFromScan_(IReadable& reader) {
   attachmentIndexes_.clear();
   metadataIndexes_.clear();
   chunkIndexes_.clear();
+  missingChannels_.clear();
   hasUnchunkedMessages_ = false;
 
   // An earlier summary may have moved this
@@ -739,6 +832,9 @@ std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOption
 
 std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
                                                         Timestamp endingBefore) const {
+  if (!input_) {
+    return {0, 0};
+  }
   if (!parsedSummary_) {
     // Nothing has validated the end of the file yet, so read to the end of the input, through the
     // Footer record and the trailing magic bytes, as a streamed read does.
@@ -1892,7 +1988,9 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   } else {
     indexedMessageReader_.emplace(view_.mcapReader_, readMessageOptions,
                                   std::bind(&LinearMessageView::Iterator::Impl::onMessage, this,
-                                            std::placeholders::_1, std::placeholders::_2));
+                                            std::placeholders::_1, std::placeholders::_2),
+                                 // onMessage reports messages on unknown channels
+                                 true);
   }
 
   increment();
@@ -2062,21 +2160,21 @@ Status ReadMessageOptions::validate() const {
 // IndexedMessageReader ///////////////////////////////////////////////////////////
 IndexedMessageReader::IndexedMessageReader(
   McapReader& reader, const ReadMessageOptions& options,
-  const std::function<void(const Message&, RecordOffset)> onMessage)
+  const std::function<void(const Message&, RecordOffset)> onMessage, bool includeUnknownChannels)
     : mcapReader_(reader)
     , recordReader_(*mcapReader_.dataSource(), 0, 0)
     , options_(options)
+    , includeUnknownChannels_(includeUnknownChannels)
     , onMessage_(onMessage)
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
-  auto chunkIndexes = mcapReader_.chunkIndexes();
-  if (chunkIndexes.size() == 0) {
+  const auto& chunkIndexes = mcapReader_.chunkIndexes();
+  if (chunkIndexes.empty()) {
     status_ = mcapReader_.readSummary(ReadSummaryMethod::AllowFallbackScan);
     if (!status_.ok()) {
       return;
     }
-    chunkIndexes = mcapReader_.chunkIndexes();
   }
-  if (chunkIndexes.size() == 0) {
+  if (chunkIndexes.empty()) {
     status_ = Status(StatusCode::NoMessageIndexesAvailable,
                      "cannot read MCAP in time order with no chunk indexes");
     return;
@@ -2089,13 +2187,22 @@ IndexedMessageReader::IndexedMessageReader(
   for (const auto& [channelId, channel] : mcapReader_.channels()) {
     if (!options_.topicFilter || options_.topicFilter(channel->topic)) {
       selectedChannels_.insert(channelId);
+    } else {
+      unselectedChannels_.insert(channelId);
     }
   }
-  if (selectedChannels_.empty()) {
+  if (includeUnknownChannels_) {
+    for (const ChannelId channelId : mcapReader_.missingChannels_) {
+      if (!mcapReader_.channel(channelId)) {
+        selectedChannels_.insert(channelId);
+      }
+    }
+  }
+  if (selectedChannels_.empty() && (options_.topicFilter || !includeUnknownChannels_)) {
     return;
   }
   // Initialize the read job queue by finding all of the chunks that need to be read from.
-  for (const auto& chunkIndex : mcapReader_.chunkIndexes()) {
+  for (const auto& chunkIndex : chunkIndexes) {
     if (!options_.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime)) {
       // chunk lies entirely outside the requested time range, skip it.
       continue;
@@ -2194,8 +2301,9 @@ bool IndexedMessageReader::scanChunkForMessages(size_t chunkReaderIndex,
       }
       const ChannelId channelId = internal::ParseUint16(data + recordStart);
       const Timestamp logTime = internal::ParseUint64(data + recordStart + 2 + 4);
-      if (selectedChannels_.find(channelId) != selectedChannels_.end() &&
-          options_.includesLogTime(logTime)) {
+      const bool selected = includeUnknownChannels_ ? unselectedChannels_.count(channelId) == 0
+                                                    : selectedChannels_.count(channelId) > 0;
+      if (selected && options_.includesLogTime(logTime)) {
         internal::ReadMessageJob job;
         job.chunkReaderIndex = chunkReaderIndex;
         job.offset.offset = offset;

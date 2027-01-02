@@ -52,13 +52,21 @@ class ChunkCursor: Comparable {
   private let startTime: UInt64?
   private let endTime: UInt64?
   private let relevantChannels: Set<ChannelID>?
+  private let channelsById: [ChannelID: Channel]
   private var messageIndexCursors: Heap<MessageIndexCursor>?
 
-  init(chunkIndex: ChunkIndex, startTime: UInt64?, endTime: UInt64?, relevantChannels: Set<ChannelID>?) {
+  init(
+    chunkIndex: ChunkIndex,
+    startTime: UInt64?,
+    endTime: UInt64?,
+    relevantChannels: Set<ChannelID>?,
+    channelsById: [ChannelID: Channel]
+  ) {
     self.chunkIndex = chunkIndex
     self.startTime = startTime
     self.endTime = endTime
     self.relevantChannels = relevantChannels
+    self.channelsById = channelsById
   }
 
   static func == (lhs: ChunkCursor, rhs: ChunkCursor) -> Bool {
@@ -112,6 +120,10 @@ class ChunkCursor: Comparable {
       switch record {
       case let record as MessageIndex:
         guard relevantChannels?.contains(record.channelID) ?? true else {
+          // The topic of a channel that is not in the summary is unknown.
+          guard channelsById[record.channelID] != nil else {
+            throw MCAPReadError.missingChannelInSummary(record.channelID)
+          }
           continue
         }
         var records = record.records.sorted { $0 < $1 }
@@ -383,6 +395,11 @@ public class MCAPRandomAccessReader {
    Only messages in indexed chunks are read. If the file's statistics count messages but there are no chunk
    indexes, for example because the file was written without chunks, ``MessageIterator/next()`` throws
    ``MCAPReadError/missingSummary``. Use ``MCAPStreamedReader`` to read such a file.
+
+   If `topics` is given and a chunk in the time range has messages on a channel that is not in the summary,
+   ``MessageIterator/next()`` throws ``MCAPReadError/missingChannelInSummary(_:)``, because the channel's topic
+   is unknown. ``MCAPStreamedReader`` can read such a file too. If the chunks have no message indexes, this is
+   detected only if another channel matches `topics`.
    */
   public func messageIterator(
     topics: [String]? = nil,
@@ -408,7 +425,11 @@ public class MCAPRandomAccessReader {
       }
       chunkCursors = Heap<ChunkCursor>(reader.chunkIndexes.compactMap {
         if relevantChannels?.isEmpty == true {
-          return nil
+          // Nothing matches, unless the topic of a channel is unknown. Reading the chunk throws in that case.
+          let hasUnknownChannel = $0.messageIndexOffsets.keys.contains { reader.channelsById[$0] == nil }
+          if topics?.isEmpty == true || !hasUnknownChannel {
+            return nil
+          }
         }
         if let startTime = startTime, $0.messageEndTime < startTime {
           return nil
@@ -416,7 +437,16 @@ public class MCAPRandomAccessReader {
         if let endTime = endTime, $0.messageStartTime > endTime {
           return nil
         }
-        return ChunkCursor(chunkIndex: $0, startTime: startTime, endTime: endTime, relevantChannels: relevantChannels)
+        if let startTime = startTime, let endTime = endTime, startTime > endTime {
+          return nil
+        }
+        return ChunkCursor(
+          chunkIndex: $0,
+          startTime: startTime,
+          endTime: endTime,
+          relevantChannels: relevantChannels,
+          channelsById: reader.channelsById
+        )
       })
     }
 
