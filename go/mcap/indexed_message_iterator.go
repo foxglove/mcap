@@ -438,6 +438,16 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	if err != nil {
 		return fmt.Errorf("failed to parse chunk: %w", err)
 	}
+	compression := CompressionFormat(parsedChunk.Compression)
+	switch compression {
+	case CompressionNone, CompressionZSTD, CompressionLZ4:
+	default:
+		return fmt.Errorf("unsupported compression %s", compression)
+	}
+	err = checkUncompressedSize(compression, uint64(len(parsedChunk.Records)), parsedChunk.UncompressedSize)
+	if err != nil {
+		return err
+	}
 	// decompress the chunk data
 	chunkSlotIndex := -1
 	for i, chunkSlot := range it.chunkSlots {
@@ -460,17 +470,21 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	} else {
 		chunkSlot.buf = chunkSlot.buf[:bufSize]
 	}
-	switch CompressionFormat(parsedChunk.Compression) {
+	switch compression {
 	case CompressionNone:
 		copy(chunkSlot.buf, parsedChunk.Records)
 	case CompressionZSTD:
 		if it.zstdDecoder == nil {
-			it.zstdDecoder, err = zstd.NewReader(nil)
+			// Without the limit, DecodeAll would grow the buffer for as long as the data decompresses.
+			it.zstdDecoder, err = zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true))
 			if err != nil {
 				return fmt.Errorf("failed to instantiate zstd decoder: %w", err)
 			}
 		}
 		chunkSlot.buf, err = it.zstdDecoder.DecodeAll(parsedChunk.Records, chunkSlot.buf[:0])
+		if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			return fmt.Errorf("chunk has more than the expected %d bytes", bufSize)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to decode chunk data: %w", err)
 		}
@@ -486,8 +500,6 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 		if err := readExactly(it.lz4Reader, chunkSlot.buf); err != nil {
 			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
 		}
-	default:
-		return fmt.Errorf("unsupported compression %s", parsedChunk.Compression)
 	}
 	// produce message indexes for the newly decompressed chunk data.
 	var maxLogTime uint64

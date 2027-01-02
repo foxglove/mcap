@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -996,7 +998,7 @@ func TestCorruptRecordLengths(t *testing.T) {
 		it, err := reader.Messages()
 		require.NoError(t, err)
 		_, _, _, err = it.NextInto(nil)
-		require.ErrorIs(t, err, ErrLengthOutOfRange)
+		require.ErrorContains(t, err, "cannot decompress to")
 	})
 	t.Run("chunk uncompressed size with CRC validation", func(t *testing.T) {
 		data := bytes.Clone(buf.Bytes())
@@ -1008,7 +1010,7 @@ func TestCorruptRecordLengths(t *testing.T) {
 		for err == nil {
 			_, _, err = lexer.Next(nil)
 		}
-		require.ErrorIs(t, err, ErrLengthOutOfRange)
+		require.ErrorContains(t, err, "cannot decompress to")
 	})
 	// A length below 9 cannot hold the chunk's opcode and record length.
 	for _, length := range []uint64{8, uint64(buf.Len()), math.MaxUint64} {
@@ -2069,4 +2071,143 @@ func TestIndexedReadWithCorruptRecordBeforeMissingChannel(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = it.NextInto(nil)
 	require.ErrorContains(t, err, "extends past the data section")
+}
+
+func TestImpossibleChunkUncompressedSize(t *testing.T) {
+	zstdEncoder, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer zstdEncoder.Close()
+	// Like the writer, a streaming encoder leaves the content size out of a large frame's header.
+	streamed := &bytes.Buffer{}
+	streamEncoder, err := zstd.NewWriter(streamed)
+	require.NoError(t, err)
+	_, err = streamEncoder.Write(make([]byte, 64<<20))
+	require.NoError(t, err)
+	require.NoError(t, streamEncoder.Close())
+	var header zstd.Header
+	require.NoError(t, header.Decode(streamed.Bytes()))
+	require.False(t, header.HasFCS)
+	for _, tc := range []struct {
+		name         string
+		compression  CompressionFormat
+		records      []byte
+		declaredSize uint64
+		wantError    string
+	}{
+		{"none 1 GiB", CompressionNone, make([]byte, 100), 1 << 30,
+			"uncompressed chunk declares uncompressed size 1073741824 but carries 100 bytes"},
+		{"zstd 1 GiB", CompressionZSTD, make([]byte, 100), 1 << 30, "cannot decompress to"},
+		{"zstd max", CompressionZSTD, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
+		{"lz4 1 GiB", CompressionLZ4, make([]byte, 100), 1 << 30, "cannot decompress to"},
+		{"lz4 max", CompressionLZ4, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
+		{"unsupported max", "foo", make([]byte, 100), math.MaxUint64, "unsupported compression"},
+		// The size is possible, but the data decompresses to far more.
+		{"zstd 64 MiB of data", CompressionZSTD, zstdEncoder.EncodeAll(make([]byte, 64<<20), nil), 100,
+			"chunk has more than the expected 100 bytes"},
+		{"zstd 64 MiB of streamed data", CompressionZSTD, streamed.Bytes(), 100,
+			"chunk has more than the expected 100 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			writer, err := NewWriter(buf, &WriterOptions{})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
+				UncompressedSize: tc.declaredSize,
+				Compression:      string(tc.compression),
+				Records:          tc.records,
+			}, nil))
+			require.NoError(t, writer.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			defer reader.Close()
+			it, err := reader.Messages()
+			require.NoError(t, err)
+			_, _, _, err = it.NextInto(nil)
+			require.ErrorContains(t, err, tc.wantError)
+
+			lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+			require.NoError(t, err)
+			defer lexer.Close()
+			_, _, err = lexer.Next(nil) // header
+			require.NoError(t, err)
+			_, _, err = lexer.Next(nil)
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+func TestMostCompressibleChunks(t *testing.T) {
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	start := buf.Len()
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
+	data := make([]byte, 32<<20)
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: data}))
+	records := buf.Bytes()[start:]
+
+	lz4Data := &bytes.Buffer{}
+	lz4Writer := lz4.NewWriter(lz4Data)
+	_, err = lz4Writer.Write(records)
+	require.NoError(t, err)
+	require.NoError(t, lz4Writer.Close())
+
+	// The zstd encoder does not come close to the highest ratio, so write the frame by hand: a header
+	// with a window of 128 KiB, a raw block, and blocks that each repeat one zero 128 Ki times.
+	const blockSize, repeatedBlocks = 128 << 10, 256
+	raw := records[:len(records)-repeatedBlocks*blockSize]
+	zstdData := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 7 << 3}
+	zstdData = append(zstdData, byte(len(raw)<<3), byte(len(raw)>>5), byte(len(raw)>>13))
+	zstdData = append(zstdData, raw...)
+	for i := range repeatedBlocks {
+		blockHeader := blockSize<<3 | 1<<1
+		if i == repeatedBlocks-1 {
+			blockHeader |= 1 // last block
+		}
+		zstdData = append(zstdData, byte(blockHeader), byte(blockHeader>>8), byte(blockHeader>>16), 0)
+	}
+
+	for _, tc := range []struct {
+		compression CompressionFormat
+		compressed  []byte
+		minRatio    int
+	}{
+		{CompressionZSTD, zstdData, 29000},
+		{CompressionLZ4, lz4Data.Bytes(), 250},
+	} {
+		t.Run(string(tc.compression), func(t *testing.T) {
+			require.Greater(t, len(records)/len(tc.compressed), tc.minRatio)
+			buf := &bytes.Buffer{}
+			writer, err := NewWriter(buf, &WriterOptions{})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
+				UncompressedSize: uint64(len(records)),
+				Compression:      string(tc.compression),
+				Records:          tc.compressed,
+			}, nil))
+			require.NoError(t, writer.Close())
+
+			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+			require.NoError(t, err)
+			defer reader.Close()
+			it, err := reader.Messages()
+			require.NoError(t, err)
+			_, _, message, err := it.NextInto(nil)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(data, message.Data))
+
+			lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+			require.NoError(t, err)
+			defer lexer.Close()
+			for _, expected := range []TokenType{TokenHeader, TokenChannel, TokenMessage} {
+				token, _, err := lexer.Next(nil)
+				require.NoError(t, err)
+				require.Equal(t, expected, token)
+			}
+		})
+	}
 }
