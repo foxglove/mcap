@@ -279,8 +279,7 @@ void LZ4Compress(CompressionLevel level, const std::byte* data, size_t size,
   preferences.compressionLevel = LZ4CompressionLevel(level);
   const auto dstCapacity = LZ4F_compressFrameBound(size, &preferences);
   compressed.resize(dstCapacity);
-  const auto dstSize =
-    LZ4F_compressFrame(compressed.data(), dstCapacity, data, size, &preferences);
+  const auto dstSize = LZ4F_compressFrame(compressed.data(), dstCapacity, data, size, &preferences);
   if (LZ4F_isError(dstSize)) {
     std::cerr << "LZ4F_compressFrame failed: " << LZ4F_getErrorName(dstSize) << "\n";
     std::abort();
@@ -460,10 +459,9 @@ constexpr size_t MessageHeaderSize = /* opcode */ 1 + /* record length */ 8 + /*
 // Serializes the fixed-size part of a Message record into dst, which must hold
 // MessageHeaderSize bytes.
 inline void SerializeMessageHeader(std::byte* dst, const MessageHeader& header,
-                                    uint64_t recordSize) {
+                                   uint64_t recordSize) {
   static_assert(sizeof(OpCode) + sizeof(recordSize) + sizeof(header.channelId) +
-                    sizeof(header.sequence) + sizeof(header.logTime) +
-                    sizeof(header.publishTime) ==
+                    sizeof(header.sequence) + sizeof(header.logTime) + sizeof(header.publishTime) ==
                   MessageHeaderSize,
                 "Message header layout does not match MessageHeaderSize");
   size_t offset = 0;
@@ -482,10 +480,10 @@ inline void SerializeMessageHeader(std::byte* dst, const MessageHeader& header,
 
 // Appends a serialized Message record to buffer and returns its size in bytes.
 inline uint64_t AppendMessage(ByteBuffer& buffer, const MessageHeader& header,
-                               const ByteSpan* payload, std::size_t payloadCount) {
-  static const uint64_t emptyMessageRecordSize = McapWriter::getRecordSize(Message{});
+                              const ByteSpan* payload, std::size_t payloadCount) {
   const uint64_t payloadSize = ByteSpanArraySize(payload, payloadCount);
-  const uint64_t recordSize = emptyMessageRecordSize + payloadSize;
+  // The record length does not count the opcode or the length itself.
+  const uint64_t recordSize = MessageHeaderSize - 9 + payloadSize;
 
   if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
     // The payload size would not fit the size_t passed to extend().
@@ -930,6 +928,7 @@ bool McapWriter::compressChunk() {
                              uncompressedChunk_.size(), compressedChunk_);
       return true;
 #endif
+    case Compression::None:
     default:
       return false;
   }
