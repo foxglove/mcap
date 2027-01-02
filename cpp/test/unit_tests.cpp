@@ -2224,9 +2224,11 @@ TEST_CASE("Read Order", "[reader][writer]") {
     const auto onProblem = [&](const mcap::Status& status) {
       problems.push_back(status);
     };
-    const auto readLogTimes = [&](mcap::ReadMessageOptions::ReadOrder readOrder) {
+    const auto readLogTimes = [&](mcap::ReadMessageOptions::ReadOrder readOrder,
+                                  mcap::Timestamp startTime = 0) {
       mcap::ReadMessageOptions options;
       options.readOrder = readOrder;
+      options.startingAt(startTime);
       std::vector<mcap::Timestamp> logTimes;
       for (const auto& msgView : reader.readMessages(onProblem, options)) {
         logTimes.push_back(msgView.message.logTime);
@@ -2241,6 +2243,20 @@ TEST_CASE("Read Order", "[reader][writer]") {
     REQUIRE(readLogTimes(mcap::ReadMessageOptions::ReadOrder::LogTimeOrder).empty());
     REQUIRE(problems.size() == 1);
     REQUIRE(problems[0].code == mcap::StatusCode::NoMessageIndexesAvailable);
+
+    // The read above scanned the file. Reads in file order still return every message.
+    REQUIRE(readLogTimes(mcap::ReadMessageOptions::ReadOrder::FileOrder) ==
+            std::vector<mcap::Timestamp>{1, 2});
+    REQUIRE(problems.size() == 1);
+    REQUIRE(reader.byteRange(0).second == buffer.size() - dataEndAndFooterSize);
+
+    // The same holds for a time range that overlaps no chunk.
+    REQUIRE(readLogTimes(mcap::ReadMessageOptions::ReadOrder::FileOrder, 2) ==
+            std::vector<mcap::Timestamp>{2});
+    REQUIRE(problems.size() == 1);
+    REQUIRE(readLogTimes(mcap::ReadMessageOptions::ReadOrder::LogTimeOrder, 2).empty());
+    REQUIRE(problems.size() == 2);
+    REQUIRE(problems[1].code == mcap::StatusCode::NoMessageIndexesAvailable);
   }
 }
 
