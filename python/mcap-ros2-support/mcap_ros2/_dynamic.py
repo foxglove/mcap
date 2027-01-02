@@ -2,6 +2,7 @@
 
 import array as py_array
 import re
+import sys
 from collections.abc import Mapping
 from io import BytesIO
 from numbers import Number
@@ -16,7 +17,7 @@ from ._vendor.rosidl_adapter.parser import (
     parse_message_string,
 )
 
-# cSpell:words ftype wstring msgdefs typecode tobytes
+# cSpell:words ftype wstring msgdefs typecode tobytes itemsize dtype ndarray isnative
 
 DecodedMessage = SimpleNamespace
 DecoderFunction = Callable[[bytes], DecodedMessage]
@@ -56,6 +57,51 @@ def _as_uint8_bytes(array: Any) -> Optional[bytes]:
     if view.ndim != 1 or view.format != "B":
         return None
     return view.tobytes()
+
+
+# Native type codes that can hold each primitive type, and its size in bytes. The
+# size of a type code such as "l" depends on the platform. bool is left out because
+# its memory can hold bytes other than 0 and 1, and uint8 types are written by
+# `_as_uint8_bytes`.
+RAW_ARRAY_TYPES = {
+    "int8": (("b",), 1),
+    "int16": (("h",), 2),
+    "uint16": (("H",), 2),
+    "int32": (("i", "l"), 4),
+    "uint32": (("I", "L"), 4),
+    "int64": (("l", "q"), 8),
+    "uint64": (("L", "Q"), 8),
+    "float32": (("f",), 4),
+    "float64": (("d",), 8),
+}
+
+
+def _as_raw_array(array: Any, ftype: Type, little_endian: bool) -> Any:
+    """Return the array, cut to the field's size, if its memory is already the CDR
+    encoding of the field's elements. Otherwise return None.
+
+    Only accepts `array.array` and `numpy.ndarray` themselves. Subclasses such as
+    numpy masked arrays can have elements that differ from their memory.
+    """
+    if type(array) is py_array.array:
+        code = array.typecode
+    else:
+        # If numpy is not imported, the array cannot be a numpy array
+        numpy_array = getattr(sys.modules.get("numpy"), "ndarray", None)
+        if type(array) is not numpy_array or not array.dtype.isnative:
+            return None
+        code = array.dtype.char
+
+    codes, size = RAW_ARRAY_TYPES.get(ftype.type, ((), 0))
+    if code not in codes or array.itemsize != size:
+        return None
+    if little_endian != (sys.byteorder == "little"):
+        return None
+    if ftype.array_size is not None:
+        if ftype.is_fixed_size_array() and len(array) < ftype.array_size:
+            return None  # Needs padding
+        return array[: ftype.array_size]
+    return array
 
 
 def _parseWstring(reader: CdrReader) -> str:
@@ -465,7 +511,7 @@ def _write_complex_type(
             if nested_definition is None:
                 raise ValueError(
                     f'Message definition not found for field "{field.name}" with '
-                    'type "{ftype.type}"'
+                    f'type "{ftype.type}"'
                 )
 
             if ftype.is_array:
@@ -578,6 +624,11 @@ def _write_complex_type(
                     or isinstance(array, (bytes, bytearray, memoryview, py_array.array))
                     else None
                 )
+                raw_array = (
+                    _as_raw_array(array, ftype, writer.little_endian)
+                    if uint8_bytes is None
+                    else None
+                )
                 if uint8_bytes is not None:
                     byte_array: bytes = uint8_bytes
                     if not is_uint8_field:
@@ -606,6 +657,11 @@ def _write_complex_type(
                         writer.write_uint32(len(byte_array))
                         # Write the byte array values
                         writer.write_bytes(byte_array)
+                elif raw_array is not None:
+                    if not ftype.is_fixed_size_array():
+                        # Dynamic length array, write a uint32 prefix
+                        writer.write_uint32(len(raw_array))
+                    writer.write_aligned_bytes(raw_array.tobytes(), raw_array.itemsize)
                 else:
                     array_writer_fn = ARRAY_WRITERS.get(ftype.type)
                     if array_writer_fn is None:
@@ -739,6 +795,10 @@ def _coerce_values(
     values: Union[List[Any], Tuple[Any]], type_name: str
 ) -> List[PrimitiveValue]:
     # An array field's default is the whole array, not a value for each element
+    if type_name in FLOAT_TYPES:
+        return [float(value) if value is not None else 0.0 for value in values]
+    if type_name in INT_TYPES and type_name != "byte":
+        return [int(value) if value is not None else 0 for value in values]
     return [_coerce_value(value, type_name, None) for value in values]
 
 
