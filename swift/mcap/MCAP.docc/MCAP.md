@@ -45,6 +45,8 @@ Package(
 )
 ```
 
+Swift Package Manager does not let other packages add a package that uses `revision:` by version, such as with `from:`. This matters if you publish a library that depends on MCAP.
+
 If Swift Package Manager reports a Git LFS error, set the environment variable `GIT_LFS_SKIP_SMUDGE=1` and try again. The package does not need the LFS files.
 
 Import the library using `import MCAP`.
