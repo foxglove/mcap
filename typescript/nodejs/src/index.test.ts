@@ -1,5 +1,6 @@
 import { McapWriter, McapIndexedReader } from "@mcap/core";
 import { mkdtemp, open, rm } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -49,5 +50,35 @@ describe("FileHandleReadable & FileHandleWritable", () => {
     } finally {
       await rm(dir, { recursive: true });
     }
+  });
+
+  it("completes reads that return fewer bytes than requested", async () => {
+    const data = new Uint8Array([0, 1, 2, 3, 4, 5, 6]);
+    const handle = {
+      read: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+        const chunk = data.subarray(position, position + Math.min(length, 2));
+        buffer.set(chunk, offset);
+        return { bytesRead: chunk.byteLength, buffer };
+      },
+    } as unknown as FileHandle;
+
+    const readable = new FileHandleReadable(handle);
+    expect(await readable.read(1n, 5n)).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
+    await expect(readable.read(4n, 5n)).rejects.toThrow(
+      "Read only 3 bytes from offset 4, expected 5",
+    );
+  });
+
+  it("splits reads that are too large for Node.js", async () => {
+    const lengths: number[] = [];
+    const handle = {
+      read: async (buffer: Uint8Array, _offset: number, length: number) => {
+        lengths.push(length);
+        return { bytesRead: length, buffer };
+      },
+    } as unknown as FileHandle;
+
+    await new FileHandleReadable(handle).read(0n, 2n ** 30n + 1n);
+    expect(lengths).toEqual([2 ** 30, 1]);
   });
 });

@@ -234,6 +234,7 @@ async function validate(
       processed = true;
     } catch (error) {
       log("Unable to read file as indexed; falling back to streaming:", error);
+      recordCounts.clear();
     } finally {
       await handle.close();
     }

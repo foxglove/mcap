@@ -380,6 +380,12 @@ export class McapIndexedReader<TReadOptions = unknown> {
    * upper bound (`endingAt` or `endingBefore`). The bounds resolve to a
    * half-open range `[start, end)`. `start > end` throws; `start == end` is a
    * valid empty range.
+   *
+   * Throws if the file's statistics count messages but there are no chunk indexes, for example
+   * because the file was written without chunks. Use `McapStreamReader` to read such a file.
+   * If such a file also has no Statistics record, no messages are returned.
+   *
+   * If a file has messages both inside and outside of chunks, only those in chunks are returned.
    */
   async *readMessages(
     args: {
@@ -407,6 +413,13 @@ export class McapIndexedReader<TReadOptions = unknown> {
       this.#messageStartTime,
       this.#messageEndTime,
     );
+
+    // Only messages in chunks are indexed. Say so rather than reading nothing from the file.
+    if (this.chunkIndexes.length === 0 && (this.statistics?.messageCount ?? 0n) > 0n) {
+      throw this.#errorWithLibrary(
+        "Cannot read messages because the file has no chunk indexes; use McapStreamReader instead",
+      );
+    }
 
     if (startingAt == undefined || endingAt == undefined) {
       return;

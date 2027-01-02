@@ -130,6 +130,25 @@ struct MCAPRandomAccessReaderTests {
     }
   }
 
+  @Test(arguments: [true, false])
+  func throwsWhenMessagesAreNotIndexed(hasMessage: Bool) async throws {
+    let buffer = Buffer()
+    let writer = MCAPWriter(buffer, MCAPWriter.Options(useChunks: false))
+    await writer.start(library: "lib", profile: "prof")
+    let chan = await writer.addChannel(schemaID: 0, topic: "topic", messageEncoding: "enc", metadata: [:])
+    if hasMessage {
+      await writer.addMessage(Message(channelID: chan, sequence: 0, logTime: 1, publishTime: 1, data: Data()))
+    }
+    await writer.end()
+
+    let iterator = try MCAPRandomAccessReader(buffer).messageIterator()
+    if hasMessage {
+      #expect(throws: MCAPReadError.missingSummary) { try iterator.next() }
+    } else {
+      #expect(try iterator.next() == nil)
+    }
+  }
+
   @Test
   func rejectsRecordLengthBeyondChunkWithoutMessageIndexes() async throws {
     let buffer = Buffer()
