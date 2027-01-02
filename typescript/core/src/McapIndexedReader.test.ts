@@ -1808,4 +1808,37 @@ describe("McapIndexedReader", () => {
       /Incorrect chunk uncompressed size/,
     );
   });
+
+  it("throws when reading messages from a file without chunks", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer, useChunks: false });
+    await writer.start({ library: "", profile: "" });
+    const channelId = await writer.registerChannel({
+      topic: "a",
+      schemaId: 0,
+      messageEncoding: "",
+      metadata: new Map(),
+    });
+    await writer.addMessage({
+      channelId,
+      sequence: 0,
+      logTime: 1n,
+      publishTime: 1n,
+      data: new Uint8Array(),
+    });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    await expect(collect(reader.readMessages())).rejects.toThrow(/use McapStreamReader/);
+  });
+
+  it("reads nothing from a file without messages", async () => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer });
+    await writer.start({ library: "", profile: "" });
+    await writer.end();
+
+    const reader = await McapIndexedReader.Initialize({ readable: tempBuffer });
+    expect(await collect(reader.readMessages())).toEqual([]);
+  });
 });

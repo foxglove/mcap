@@ -1138,7 +1138,7 @@ mod tests {
         assert!(matches!(
             reader.next(),
             Some(Err(
-                McapError::UnexpectedEof | McapError::RecordTooLarge { .. }
+                McapError::UnexpectedEoc | McapError::RecordTooLarge { .. }
             ))
         ));
         assert!(reader.next().is_none(), "the reader ends after the error");
