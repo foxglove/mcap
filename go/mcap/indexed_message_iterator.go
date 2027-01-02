@@ -224,6 +224,12 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 	}
 
 	compressedChunkLength := chunkIndex.ChunkLength
+	// The length comes from the file, so check it before allocating. seekTo has checked the offset.
+	maxLength := min(uint64(it.fileSize)-chunkIndex.ChunkStartOffset, math.MaxInt32)
+	if compressedChunkLength < 1+8 || compressedChunkLength > maxLength {
+		return fmt.Errorf("chunk index has chunk length %d, outside the supported range of 9 to %d",
+			compressedChunkLength, maxLength)
+	}
 	if uint64(cap(it.recordBuf)) < compressedChunkLength {
 		newCapacity := int(float64(compressedChunkLength) * chunkBufferGrowthMultiple)
 		it.recordBuf = make([]byte, compressedChunkLength, newCapacity)
@@ -253,7 +259,10 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 	chunkSlot := &it.chunkSlots[chunkSlotIndex]
 	bufSize := parsedChunk.UncompressedSize
 	if uint64(cap(chunkSlot.buf)) < bufSize {
-		chunkSlot.buf = make([]byte, bufSize)
+		chunkSlot.buf, err = makeSafe(bufSize)
+		if err != nil {
+			return fmt.Errorf("failed to allocate %d bytes for uncompressed chunk: %w", bufSize, err)
+		}
 	} else {
 		chunkSlot.buf = chunkSlot.buf[:bufSize]
 	}
@@ -271,14 +280,16 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 		if err != nil {
 			return fmt.Errorf("failed to decode chunk data: %w", err)
 		}
+		if uint64(len(chunkSlot.buf)) != bufSize {
+			return fmt.Errorf("chunk has %d bytes, expected %d", len(chunkSlot.buf), bufSize)
+		}
 	case CompressionLZ4:
 		if it.lz4Reader == nil {
 			it.lz4Reader = lz4.NewReader(bytes.NewReader(parsedChunk.Records))
 		} else {
 			it.lz4Reader.Reset(bytes.NewReader(parsedChunk.Records))
 		}
-		_, err = io.ReadFull(it.lz4Reader, chunkSlot.buf)
-		if err != nil {
+		if err := readExactly(it.lz4Reader, chunkSlot.buf); err != nil {
 			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
 		}
 	default:
@@ -373,6 +384,56 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) error {
 	return nil
 }
 
+// metadataNeedsScan returns true if the statistics count more metadata than the summary indexes, or
+// if the summary has neither statistics nor a metadata index. The Python reader does the same.
+func (it *indexedMessageIterator) metadataNeedsScan() bool {
+	if it.statistics == nil {
+		return len(it.metadataIndexes) == 0
+	}
+	return uint64(it.statistics.MetadataCount) > uint64(len(it.metadataIndexes))
+}
+
+// scanMetadataOffsets replaces it.metadataIndexes with the offsets of the metadata records in the
+// data section. It seeks past the content of every record that is not already buffered, so that a
+// run of small records, such as message indexes, does not cost a seek each.
+func (it *indexedMessageIterator) scanMetadataOffsets() error {
+	it.metadataIndexes = nil
+	offset := uint64(len(Magic))
+	if err := it.seekTo(offset); err != nil {
+		return err
+	}
+	reader := bufio.NewReader(it.rs)
+	header := make([]byte, 1+8)
+	for {
+		if _, err := io.ReadFull(reader, header); err != nil {
+			return fmt.Errorf("failed to read record header: %w", err)
+		}
+		switch OpCode(header[0]) {
+		case OpMetadata:
+			it.metadataIndexes = append(it.metadataIndexes, &MetadataIndex{Offset: offset})
+		case OpDataEnd, OpFooter:
+			return nil
+		}
+		length := binary.LittleEndian.Uint64(header[1:])
+		next, overflow := checkedAdd(offset+1+8, length)
+		if overflow {
+			return fmt.Errorf("record at offset %d extends past uint64 range", offset)
+		}
+		offset = next
+		// At the end of the file, seekTo returns an error that is not io.EOF.
+		if length <= uint64(reader.Buffered()) && offset < uint64(it.fileSize) {
+			if _, err := reader.Discard(int(length)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := it.seekTo(offset); err != nil {
+			return err
+		}
+		reader.Reset(it.rs)
+	}
+}
+
 func readRecord(r io.Reader, buf []byte) (OpCode, []byte, error) {
 	if cap(buf) < 9 {
 		buf = make([]byte, 9)
@@ -386,7 +447,10 @@ func readRecord(r io.Reader, buf []byte) (OpCode, []byte, error) {
 	opcode := OpCode(buf[0])
 	recordLen := binary.LittleEndian.Uint64(buf[1:])
 	if uint64(cap(buf)) < recordLen {
-		buf = make([]byte, recordLen)
+		buf, err = makeSafe(recordLen)
+		if err != nil {
+			return 0, nil, fmt.Errorf("failed to allocate %d bytes for %s record: %w", recordLen, opcode, err)
+		}
 	} else {
 		buf = buf[:recordLen]
 	}
@@ -410,6 +474,11 @@ func (it *indexedMessageIterator) NextInto(msg *Message) (*Schema, *Channel, *Me
 		}
 		// take care of the metadata here
 		if it.metadataCallback != nil {
+			if it.metadataNeedsScan() {
+				if err := it.scanMetadataOffsets(); err != nil {
+					return nil, nil, nil, fmt.Errorf("failed to scan for metadata: %w", err)
+				}
+			}
 			for _, idx := range it.metadataIndexes {
 				err := it.seekTo(idx.Offset)
 				if err != nil {

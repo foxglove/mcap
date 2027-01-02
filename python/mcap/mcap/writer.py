@@ -176,7 +176,7 @@ class Writer:
                 length=self.__record_builder.count,
                 create_time=attachment.create_time,
                 log_time=attachment.log_time,
-                data_size=len(attachment.data),
+                data_size=memoryview(attachment.data).nbytes,  # cspell:disable-line
                 name=attachment.name,
                 media_type=attachment.media_type,
             )

@@ -4,7 +4,7 @@
 import json
 import os
 import warnings
-from io import BytesIO
+from io import BufferedReader, BytesIO, FileIO
 from pathlib import Path
 from typing import IO, Any, Dict, List, Optional, Tuple, Type, Union
 
@@ -56,6 +56,37 @@ def test_make_not_seeking(pipe: Tuple[IO[bytes], IO[bytes]]):
     r, _ = pipe
     reader: McapReader = make_reader(r)
     assert isinstance(reader, NonSeekingReader)
+
+
+class SeekablePipe(BufferedReader):
+    """A pipe that claims to be seekable, as pipes do on Windows before Python 3.16."""
+
+    def seekable(self) -> bool:
+        return True
+
+
+def test_make_reader_from_pipe_claiming_to_be_seekable():
+    """test that pipes get read with the non-seeking reader whatever seekable() says."""
+    r, w = os.pipe()
+    with SeekablePipe(FileIO(r)) as source:
+        with os.fdopen(w, "wb") as sink:
+            sink.write(_topic_filter_mcap())
+        reader = make_reader(source)
+        assert isinstance(reader, NonSeekingReader)
+        log_times = [message.log_time for _, _, message in reader.iter_messages()]
+        assert log_times == [0, 1, 2, 3, 4]
+
+
+def test_make_reader_leaves_fileno_of_other_streams_alone():
+    """test that in-memory streams are not asked for a file descriptor, because that makes
+    a SpooledTemporaryFile move to disk."""
+
+    class InMemoryStream(BytesIO):
+        def fileno(self) -> int:
+            raise AssertionError("fileno() called")
+
+    reader = make_reader(InMemoryStream(_topic_filter_mcap()))
+    assert isinstance(reader, SeekingReader)
 
 
 READER_SUBCLASSES = [SeekingReader, NonSeekingReader]
@@ -773,3 +804,23 @@ def test_seeking_reader_orders_overlapping_chunks():
     assert read(reverse=True) == forward[::-1]
     file_order = [b"0:1", b"0:5", b"1:3", b"1:7", b"2:5", b"2:2"]
     assert read(log_time_order=False) == file_order
+
+
+def test_file_order_with_reordered_chunk_indexes():
+    buffer = BytesIO()
+    writer = Writer(buffer)
+    writer.start()
+    channel = writer.register_channel("/a", "raw", 0)
+    for sequence, time in enumerate([30, 10, 20]):
+        writer.add_message(channel, time, b"", time, sequence=sequence)
+        writer.flush()
+    writer.finish()
+
+    buffer.seek(0)
+    reader = SeekingReader(buffer)
+    summary = reader.get_summary()
+    assert summary is not None
+    # The spec does not require chunk indexes to follow the order of their chunks.
+    summary.chunk_indexes.reverse()
+    messages = reader.iter_messages(log_time_order=False)
+    assert [message.sequence for _, _, message in messages] == [0, 1, 2]

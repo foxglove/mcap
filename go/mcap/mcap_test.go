@@ -21,6 +21,13 @@ func TestChannelCounts(t *testing.T) {
 		}
 		assert.Equal(t, map[string]uint64{"/foo": 10}, info.ChannelCounts())
 	})
+	t.Run("channels sharing a topic are summed", func(t *testing.T) {
+		info := &Info{
+			Statistics: &Statistics{ChannelMessageCounts: map[uint16]uint64{1: 10, 2: 5}},
+			Channels:   map[uint16]*Channel{1: {ID: 1, Topic: "/foo"}, 2: {ID: 2, Topic: "/foo"}},
+		}
+		assert.Equal(t, map[string]uint64{"/foo": 15}, info.ChannelCounts())
+	})
 }
 
 func TestGetUint16(t *testing.T) {

@@ -81,7 +81,8 @@ class ChunkBuilder:
             log_time,
             publish_time,
         )
-        buffer += data
+        # Not +=, which numpy overrides with its own addition.
+        buffer.extend(data)
         return len(buffer)
 
     def reset(self):

@@ -934,6 +934,40 @@ describe("McapStreamReader", () => {
     expect(reader.nextRecord()).toBeUndefined();
   });
 
+  it("keeps the data of a record with an unknown opcode after more data is appended", () => {
+    const reader = new McapStreamReader();
+    reader.append(
+      new Uint8Array([
+        ...MCAP_MAGIC,
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- deliberately unknown opcode
+        ...record(0x80 as Opcode, [1, 2, 3, 4]),
+      ]),
+    );
+    const unknownRecord = reader.nextRecord();
+    expect(unknownRecord).toEqual({
+      type: "Unknown",
+      opcode: 0x80,
+      data: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(reader.nextRecord()).toBeUndefined();
+
+    // The first record has been consumed, so the reader moves this record to the start of its
+    // buffer, over the bytes of the first one.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- deliberately unknown opcode
+    reader.append(record(0x81 as Opcode, new Array<number>(16).fill(0xff)));
+    expect(reader.nextRecord()).toEqual({
+      type: "Unknown",
+      opcode: 0x81,
+      data: new Uint8Array(16).fill(0xff),
+    });
+
+    expect(unknownRecord).toEqual({
+      type: "Unknown",
+      opcode: 0x80,
+      data: new Uint8Array([1, 2, 3, 4]),
+    });
+  });
+
   it.each([false, true])(
     "emits raw chunks without expanding or validating them when emitChunks is set (includeChunks=%s)",
     (includeChunks) => {

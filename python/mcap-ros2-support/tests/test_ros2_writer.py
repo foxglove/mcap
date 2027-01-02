@@ -517,3 +517,21 @@ def test_write_omitted_field_named_like_a_dict_method():
     assert decoded.items == ""
     assert decoded.keys == 1.5
     assert list(decoded.values) == []
+
+
+@pytest.mark.parametrize("value", [b"\x00", b"\x02", b"1", b"\xff", bytearray(b"\x02")])
+def test_write_byte_as_bytes(value):
+    # Messages from rclpy hold a byte as bytes of length 1
+    decoded = _write_one("byte level", {"level": value})
+    assert decoded.level == value[0]
+
+
+@pytest.mark.parametrize("msgdef", ["byte[] values", "byte[3] values"])
+def test_write_byte_array_as_list_of_bytes(msgdef):
+    decoded = _write_one(msgdef, {"values": [b"\x00", b"1", b"\xff"]})
+    assert decoded.values == b"\x001\xff"
+
+
+def test_write_byte_as_bytes_of_wrong_length():
+    with pytest.raises(TypeError, match="length 2"):
+        _write_one("byte level", {"level": b"12"})

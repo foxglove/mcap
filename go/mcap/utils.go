@@ -2,6 +2,7 @@ package mcap
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 )
 
@@ -80,17 +81,21 @@ func putPrefixedBytes(buf []byte, s []byte) int {
 	return offset
 }
 
-func skipReader(r io.Reader, n int64) error {
+// skipReader skips n bytes and returns how many it skipped. If r cannot seek, and ends before that,
+// the error is io.ErrUnexpectedEOF.
+func skipReader(r io.Reader, n int64) (int64, error) {
 	if rs, ok := r.(io.ReadSeeker); ok {
-		_, err := rs.Seek(n, io.SeekCurrent)
-		if err != nil {
-			return err
+		// Having a Seek method does not mean it works: os.Stdin has one even when it is a pipe.
+		if _, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			if _, err := rs.Seek(n, io.SeekCurrent); err != nil {
+				return 0, err
+			}
+			return n, nil
 		}
-		return nil
 	}
-	_, err := io.CopyN(io.Discard, r, n)
-	if err != nil {
-		return err
+	skipped, err := io.CopyN(io.Discard, r, n)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
 	}
-	return nil
+	return skipped, err
 }
