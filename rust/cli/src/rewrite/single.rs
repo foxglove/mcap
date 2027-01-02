@@ -676,6 +676,18 @@ mod tests {
     }
 
     #[test]
+    fn indexed_filtering_rejects_a_chunk_that_does_not_match_its_index() {
+        let mut input = write_uncompressed_chunked_input(false);
+        let summary = mcap::Summary::read(&input)
+            .expect("summary")
+            .expect("has a summary");
+        // The uncompressed size follows the opcode, record length, start time and end time.
+        input[summary.chunk_indexes[0].chunk_start_offset as usize + 1 + 8 + 8 + 8] ^= 1;
+        let err = filter_bytes(&input, &include_all_options()).expect_err("the sizes differ");
+        assert!(format!("{err:#}").contains("mcap recover"), "{err:?}");
+    }
+
+    #[test]
     fn last_per_channel_rejects_a_corrupt_chunk() {
         // Every message is before the start, so only the read of the earlier messages loads the
         // chunk.

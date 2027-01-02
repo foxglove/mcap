@@ -183,9 +183,9 @@ pub fn service_indexed_chunk(
         .insert_chunk_record_data(offset, &data)
         .map_err(|err| {
             let context = match err {
-                mcap::McapError::BadChunkCrc { .. } => {
-                    "a chunk is damaged; run `mcap doctor` for details, or `mcap recover` to write \
-                     a copy that keeps the damaged payloads"
+                mcap::McapError::BadChunkCrc { .. } | mcap::McapError::BadIndex => {
+                    "a chunk or its index is damaged; run `mcap doctor` for details, or \
+                     `mcap recover` to write a copy of what can be read, including damaged messages"
                 }
                 _ => "failed to insert chunk data into indexed reader",
             };
