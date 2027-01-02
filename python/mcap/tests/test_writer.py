@@ -6,7 +6,7 @@ import struct
 import zlib
 from io import BytesIO
 from tempfile import TemporaryFile
-from typing import List, cast
+from typing import Any, Dict, List, cast
 
 import lz4.frame
 import numpy as np
@@ -97,7 +97,7 @@ def test_default_library_identifier():
 @pytest.mark.parametrize("use_chunking", [True, False])
 def test_pipe_output_matches_seekable_output(use_chunking: bool):
     def record(output):
-        writer = Writer(output, use_chunking=use_chunking, enable_data_crcs=True)
+        writer = Writer(output, use_chunking=use_chunking)
         writer.start()
         schema = writer.register_schema("scan", "custom", b"definition")
         channel = writer.register_channel("/scan", "raw", schema)
@@ -306,7 +306,7 @@ def _data_section_crc(data: bytes):
 @pytest.mark.parametrize("trailing", ["schema", "channel", "both"])
 def test_unchunked_data_section_crc_covers_trailing_schema_and_channel(trailing: str):
     output = BytesIO()
-    writer = Writer(output, use_chunking=False, enable_data_crcs=True)
+    writer = Writer(output, use_chunking=False)
     writer.start()
     schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
     channel_id = writer.register_channel(
@@ -327,12 +327,38 @@ def test_unchunked_data_section_crc_covers_trailing_schema_and_channel(trailing:
 
 def test_unchunked_data_section_crc_without_any_message():
     output = BytesIO()
-    writer = Writer(output, use_chunking=False, enable_data_crcs=True)
+    writer = Writer(output, use_chunking=False)
     writer.start()
     writer.register_channel(topic="/a", message_encoding="json", schema_id=0)
     writer.finish()
     stored, actual = _data_section_crc(output.getvalue())
     assert stored == actual
+
+
+@pytest.mark.parametrize(
+    "options, expect_crcs, expect_data_crc",
+    [
+        ({}, True, True),
+        ({"enable_crcs": False}, False, False),
+        ({"enable_data_crcs": False}, True, False),
+        ({"enable_crcs": False, "enable_data_crcs": True}, False, True),
+    ],
+)
+def test_crc_options(options: Dict[str, Any], expect_crcs: bool, expect_data_crc: bool):
+    output = BytesIO()
+    writer = Writer(output, **options)
+    writer.start()
+    channel_id = writer.register_channel("/a", message_encoding="json", schema_id=0)
+    writer.add_message(channel_id, log_time=1, data=b"{}", publish_time=1)
+    writer.finish()
+    data = output.getvalue()
+    records = list(StreamReader(BytesIO(data), emit_chunks=True).records)
+    (chunk,) = [r for r in records if isinstance(r, Chunk)]
+    (footer,) = [r for r in records if isinstance(r, Footer)]
+    assert (chunk.uncompressed_crc != 0) == expect_crcs
+    assert (footer.summary_crc != 0) == expect_crcs
+    stored, actual = _data_section_crc(data)
+    assert stored == (actual if expect_data_crc else 0)
 
 
 def _data_section_record_types(data: bytes) -> List[str]:
@@ -364,7 +390,7 @@ def test_chunked_schema_and_channel_without_messages_are_in_data_section(
 
 def test_chunked_schema_and_channel_after_a_full_chunk_are_in_data_section():
     output = BytesIO()
-    writer = Writer(output, chunk_size=1, enable_data_crcs=True)
+    writer = Writer(output, chunk_size=1)
     writer.start()
     schema_id = writer.register_schema(name="s", encoding="jsonschema", data=b"{}")
     channel_id = writer.register_channel(

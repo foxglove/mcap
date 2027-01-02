@@ -85,6 +85,54 @@ func TestRejectsTooLargeChunks(t *testing.T) {
 	require.ErrorIs(t, err, ErrChunkTooLarge)
 }
 
+func TestLexerMovesPastRejectedChunk(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		compression  CompressionFormat
+		declaredSize uint64
+		maxChunkSize int
+		wantError    string
+	}{
+		{"none impossible", CompressionNone, 1 << 20, 0, "uncompressed chunk declares"},
+		{"zstd impossible", CompressionZSTD, math.MaxUint64, 0, "cannot decompress to"},
+		{"lz4 impossible", CompressionLZ4, math.MaxUint64, 0, "cannot decompress to"},
+		{"none over the maximum", CompressionNone, 1 << 20, 1000, ErrChunkTooLarge.Error()},
+		{"zstd over the maximum", CompressionZSTD, 1 << 20, 1000, ErrChunkTooLarge.Error()},
+		{"lz4 over the maximum", CompressionLZ4, 1 << 20, 1000, ErrChunkTooLarge.Error()},
+		{"zstd too large to allocate", CompressionZSTD, 2 << 30, 0, "failed to allocate chunk buffer"},
+		{"unsupported", "foo", 1 << 20, 0, "unsupported compression: foo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &bytes.Buffer{}
+			writer, err := NewWriter(buf, &WriterOptions{})
+			require.NoError(t, err)
+			require.NoError(t, writer.WriteHeader(&Header{}))
+			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
+				UncompressedSize: tc.declaredSize,
+				Compression:      string(tc.compression),
+				Records:          make([]byte, 64<<10), // enough for 2 GiB, if it were zstd data
+			}, nil))
+			require.NoError(t, writer.WriteMetadata(&Metadata{Name: "after"}))
+			require.NoError(t, writer.Close())
+
+			lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{
+				MaxDecompressedChunkSize: tc.maxChunkSize,
+				ValidateChunkCRCs:        true,
+			})
+			require.NoError(t, err)
+			defer lexer.Close()
+			token, _, err := lexer.Next(nil)
+			require.NoError(t, err)
+			require.Equal(t, TokenHeader, token)
+			_, _, err = lexer.Next(nil)
+			require.ErrorContains(t, err, tc.wantError)
+			token, _, err = lexer.Next(nil)
+			require.NoError(t, err)
+			require.Equal(t, TokenMetadata, token)
+		})
+	}
+}
+
 func TestLargeChunksOKIfNotCheckingCRC(t *testing.T) {
 	bigChunk := chunk(t, CompressionZSTD, true, channelInfo(), message(), message())
 	binary.LittleEndian.PutUint64(bigChunk[1+8+8+8:], 1000)

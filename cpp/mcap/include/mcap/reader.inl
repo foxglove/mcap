@@ -1,3 +1,4 @@
+#include "crc32.hpp"
 #include "internal.hpp"
 #include <algorithm>
 #include <cassert>
@@ -27,6 +28,19 @@ inline Status CheckUncompressedSize(const std::string_view compression, uint64_t
     return Status{StatusCode::DecompressionSizeMismatch,
                   StrCat(compressedSize, " bytes of ", compression, " data cannot decompress to ",
                          uncompressedSize, " bytes")};
+  }
+  return Status();
+}
+
+// Checks the decompressed records of a chunk. A CRC of zero means that there is none to check.
+inline Status CheckChunkCRC(const Chunk& chunk, const std::byte* records, uint64_t size) {
+  if (chunk.uncompressedCrc == 0) {
+    return Status();
+  }
+  const uint32_t crc = crc32Final(crc32Update(CRC32_INIT, records, size));
+  if (crc != chunk.uncompressedCrc) {
+    return Status{StatusCode::InvalidCRC, StrCat("invalid CRC ", crc, ", expected ",
+                                                 chunk.uncompressedCrc)};
   }
   return Status();
 }
@@ -428,6 +442,11 @@ void McapReader::reset_() {
 }
 
 Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& onProblem) {
+  return readSummary_(method, onProblem, false);
+}
+
+Status McapReader::readSummary_(ReadSummaryMethod method, const ProblemCallback& onProblem,
+                                bool validateChunkCRCs) {
   if (!input_) {
     const Status status{StatusCode::NotOpen};
     onProblem(status);
@@ -455,8 +474,12 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
   }
 
   if (!parsed) {
-    auto status = readSummaryFromScan_(reader);
-    if (incomplete) {
+    auto status = readSummaryFromScan_(reader, validateChunkCRCs);
+    if (status.code == StatusCode::InvalidCRC) {
+      // Drop what the scan found, so that later reads scan again.
+      channels_.clear();
+      schemas_.clear();
+    } else if (incomplete) {
       // Keep the channels and schemas that the scan found, but use the indexes in the Summary
       // section. They include message indexes, and cover the whole file if the scan stopped early.
       if (!status.ok()) {
@@ -642,7 +665,7 @@ void McapReader::findMissingChannels_() {
   }
 }
 
-Status McapReader::readSummaryFromScan_(IReadable& reader) {
+Status McapReader::readSummaryFromScan_(IReadable& reader, bool validateChunkCRCs) {
   bool done = false;
   Statistics statistics{};
   statistics.messageStartTime = EndOffset;
@@ -658,6 +681,7 @@ Status McapReader::readSummaryFromScan_(IReadable& reader) {
   // An earlier summary may have moved this
   dataEnd_ = reader.size() - internal::FooterLength;
   TypedRecordReader typedReader{reader, dataStart_, dataEnd_};
+  typedReader.validateChunkCRCs = validateChunkCRCs;
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
   };
@@ -1567,6 +1591,14 @@ void TypedChunkReader::reset(const Chunk& chunk, Compression compression) {
   decompressor->reset(chunk.records, chunk.compressedSize, chunk.uncompressedSize);
   reader_.reset(*decompressor, 0, decompressor->size());
   status_ = decompressor->status();
+  if (validateCRC && status_.ok()) {
+    std::byte* records = nullptr;
+    const uint64_t size = decompressor->read(&records, 0, decompressor->size());
+    status_ = internal::CheckChunkCRC(chunk, records, size);
+    if (!status_.ok()) {
+      reader_.reset(*decompressor, 0, 0);
+    }
+  }
 }
 
 bool TypedChunkReader::next() {
@@ -1775,8 +1807,12 @@ bool TypedRecordReader::next() {
           }
 
           // Start iterating through this chunk
+          chunkReader_.validateCRC = validateChunkCRCs;
           chunkReader_.reset(chunk, maybeCompression.value());
           status_ = chunkReader_.status();
+          if (status_.code == StatusCode::InvalidCRC) {
+            status_.message += internal::StrCat(" in chunk at offset ", reader_.curRecordOffset());
+          }
           parsingChunk_ = true;
         }
       }
@@ -1970,6 +2006,7 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   auto readMessageOptions = view.readMessageOptions_;
   if (readMessageOptions.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
     recordReader_.emplace(*(view_.mcapReader_.dataSource()), dataStart, dataEnd);
+    recordReader_->validateChunkCRCs = readMessageOptions.validateChunkCRCs;
 
     recordReader_->onSchema = [this](const SchemaPtr schema, ByteOffset,
                                      std::optional<ByteOffset>) {
@@ -2181,7 +2218,8 @@ IndexedMessageReader::IndexedMessageReader(
     , queue_(options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
   const auto& chunkIndexes = mcapReader_.chunkIndexes();
   if (chunkIndexes.empty()) {
-    status_ = mcapReader_.readSummary(ReadSummaryMethod::AllowFallbackScan);
+    status_ = mcapReader_.readSummary_(
+      ReadSummaryMethod::AllowFallbackScan, [](const Status&) {}, options_.validateChunkCRCs);
     if (!status_.ok()) {
       return;
     }
@@ -2381,6 +2419,14 @@ bool IndexedMessageReader::next() {
         return false;
       }
       decompressChunk(chunk, chunkSlot);
+      if (status_.ok() && options_.validateChunkCRCs) {
+        status_ = internal::CheckChunkCRC(chunk, chunkSlot.decompressedChunk.data(),
+                                          chunkSlot.decompressedChunk.size());
+        if (!status_.ok()) {
+          status_.message +=
+            internal::StrCat(" in chunk at offset ", decompressChunkJob.chunkStartOffset);
+        }
+      }
       if (!status_.ok()) {
         return false;
       }

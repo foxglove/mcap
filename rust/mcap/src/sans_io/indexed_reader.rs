@@ -1,4 +1,4 @@
-use binrw::BinRead;
+use binrw::{BinRead, BinReaderExt};
 
 use crate::{
     records::{op, ChunkIndex, MessageHeader},
@@ -116,21 +116,61 @@ pub struct IndexedReader {
     /// If used in conjunction with `prevalidate_chunk_crcs`, the reader will return an error on any
     /// chunk record where the compressed OR decompressed length are > `limit`.
     pub record_length_limit: Option<usize>,
+    validate_chunk_crcs: bool,
+}
+
+/// The offset and length of the part of a chunk record that the reader needs: the compressed data,
+/// preceded by the rest of the record if the CRC in the chunk header is to be checked. `None` if
+/// the length does not fit in memory.
+fn chunk_request_range(index: &ChunkIndex, validate_chunk_crcs: bool) -> Option<(u64, usize)> {
+    let data_offset = index
+        .compressed_data_offset()
+        .expect("chunk data offset checked in new()");
+    let offset = if validate_chunk_crcs {
+        index.chunk_start_offset
+    } else {
+        data_offset
+    };
+    let length = (data_offset - offset).checked_add(index.compressed_size)?;
+    Some((offset, check_len(length, None)?))
 }
 
 fn chunk_request(
     index: &ChunkIndex,
     record_length_limit: Option<usize>,
+    validate_chunk_crcs: bool,
 ) -> Option<McapResult<IndexedReadEvent<'static>>> {
-    let Some(length) = check_len(index.compressed_size, record_length_limit) else {
+    let range = check_len(index.compressed_size, record_length_limit)
+        .and_then(|_| chunk_request_range(index, validate_chunk_crcs));
+    let Some((offset, length)) = range else {
         return Some(Err(McapError::ChunkTooLarge(index.compressed_size)));
     };
-    Some(Ok(IndexedReadEvent::ReadChunkRequest {
-        offset: index
-            .compressed_data_offset()
-            .expect("chunk data offset checked in new()"),
-        length,
-    }))
+    Some(Ok(IndexedReadEvent::ReadChunkRequest { offset, length }))
+}
+
+/// Splits a chunk record into the CRC from its header and its compressed data. Returns
+/// [`McapError::BadIndex`] if the record's opcode, sizes or compression do not match `index`.
+fn split_chunk_record<'a>(index: &ChunkIndex, record: &'a [u8]) -> McapResult<(u32, &'a [u8])> {
+    let compression = index.compression.as_bytes();
+    let mut cursor = std::io::Cursor::new(record);
+    let (opcode, _record_length): (u8, u64) = cursor.read_le()?;
+    let (_start_time, _end_time): (u64, u64) = cursor.read_le()?;
+    let (uncompressed_size, crc, compression_len): (u64, u32, u32) = cursor.read_le()?;
+    // The compression name is compared in place, so a damaged length is never allocated.
+    let rest = &record[cursor.position() as usize..];
+    let data = rest
+        .strip_prefix(compression)
+        .and_then(|rest| rest.strip_prefix(&index.compressed_size.to_le_bytes()));
+    match data {
+        Some(data)
+            if opcode == op::CHUNK
+                && uncompressed_size == index.uncompressed_size
+                && compression_len as usize == compression.len() =>
+        {
+            Ok((crc, data))
+        }
+        _ => Err(McapError::BadIndex),
+    }
 }
 
 impl IndexedReader {
@@ -248,6 +288,7 @@ impl IndexedReader {
             },
             decompressors: Mutex::new(Decompressors::builtin()),
             record_length_limit: options.record_length_limit,
+            validate_chunk_crcs: options.validate_chunk_crcs,
         })
     }
 
@@ -282,7 +323,11 @@ impl IndexedReader {
             if self.cur_chunk_index < self.chunk_indexes.len() {
                 let chunk_index = &self.chunk_indexes[self.cur_chunk_index];
                 if self.yield_chunk_first(chunk_index, message_index) {
-                    return chunk_request(chunk_index, self.record_length_limit);
+                    return chunk_request(
+                        chunk_index,
+                        self.record_length_limit,
+                        self.validate_chunk_crcs,
+                    );
                 }
             }
             // slice the message out of its decompressed chunk buffer and yield it.
@@ -332,35 +377,45 @@ impl IndexedReader {
         chunk_request(
             &self.chunk_indexes[self.cur_chunk_index],
             self.record_length_limit,
+            self.validate_chunk_crcs,
         )
     }
 
-    /// Call to insert new compressed records into this reader. `offset` must be a valid file
-    /// offset to the start of the compressed data in a chunk. `compressed_data` must be a slice
-    /// containing the entire compressed data for that chunk.
+    /// Call to insert a chunk into this reader. `offset` and `chunk_data` must be the file offset
+    /// and the bytes that an [`IndexedReadEvent::ReadChunkRequest`] asks for. By default, that is
+    /// all of the chunk's compressed data. With [`IndexedReaderOptions::validate_chunk_crcs`], it
+    /// is the chunk record from its opcode to the end of its compressed data.
     /// Chunk contents can be inserted into this reader in a different order than they are requested
     /// from `next_event`. Inserting the same chunk contents twice will result in an error.
-    pub fn insert_chunk_record_data(
-        &mut self,
-        offset: u64,
-        compressed_data: &[u8],
-    ) -> McapResult<()> {
+    pub fn insert_chunk_record_data(&mut self, offset: u64, chunk_data: &[u8]) -> McapResult<()> {
         let chunk_indexes = &self.chunk_indexes[self.cur_chunk_index..];
         // linear search through our chunk indexes to figure out which one it is. In the common case,
         // the first chunk index will be right.
-        let Some((i, chunk_index)) = chunk_indexes.iter().enumerate().find(|(_, chunk_index)| {
-            let chunk_start_offset = chunk_index
-                .compressed_data_offset()
-                .expect("chunk data start offset checked in new()");
-            chunk_start_offset == offset
-        }) else {
+        let Some((i, chunk_index, length)) =
+            chunk_indexes
+                .iter()
+                .enumerate()
+                .find_map(|(i, chunk_index)| {
+                    let (start, length) =
+                        chunk_request_range(chunk_index, self.validate_chunk_crcs)?;
+                    (start == offset).then_some((i, chunk_index, length))
+                })
+        else {
             return Err(McapError::UnexpectedChunkDataInserted);
         };
-        if compressed_data.len() != chunk_index.compressed_size as usize {
+        if chunk_data.len() != length {
             return Err(McapError::UnexpectedChunkDataInserted);
         }
+        let (crc, compressed_data) = if self.validate_chunk_crcs {
+            split_chunk_record(chunk_index, chunk_data)?
+        } else {
+            (0, chunk_data)
+        };
         let uncompressed_size = chunk_index.uncompressed_size as usize;
-        let slot_idx = find_or_make_chunk_slot(&mut self.chunk_slots, offset);
+        let data_start = chunk_index
+            .compressed_data_offset()
+            .expect("chunk data offset checked in new()");
+        let slot_idx = find_or_make_chunk_slot(&mut self.chunk_slots, data_start);
 
         let decompressors = unpoisoned(&mut self.decompressors);
         let slot = &mut self.chunk_slots[slot_idx];
@@ -384,6 +439,16 @@ impl IndexedReader {
                 &mut slot.buf,
                 uncompressed_size,
             )?;
+        }
+        // A CRC of zero means that the writer did not record one.
+        if crc != 0 {
+            let calculated = crc32fast::hash(&slot.buf);
+            if calculated != crc {
+                return Err(McapError::BadChunkCrc {
+                    saved: crc,
+                    calculated,
+                });
+            }
         }
         // index the current chunk slot
         // before starting, check if all existing message indexes have been exhausted and clear them
@@ -581,6 +646,12 @@ pub struct IndexedReaderOptions {
     /// reader will also return an error on any chunk record where the compressed OR decompressed
     /// length are > `limit`.
     pub record_length_limit: Option<usize>,
+    /// Enables chunk CRC validation. The reader checks each chunk that it loads before yielding any
+    /// messages from it. Chunks written without a CRC are not checked. Defaults to false.
+    ///
+    /// This changes the range in each [`IndexedReadEvent::ReadChunkRequest`]: it starts at the chunk
+    /// record instead of at its compressed data. Insert exactly the range that the event asks for.
+    pub validate_chunk_crcs: bool,
 }
 
 impl IndexedReaderOptions {
@@ -695,6 +766,12 @@ impl IndexedReaderOptions {
     /// length are > `limit`.
     pub fn with_record_length_limit(mut self, limit: usize) -> Self {
         self.record_length_limit = Some(limit);
+        self
+    }
+
+    /// Configure whether the reader validates chunk CRCs. See [`Self::validate_chunk_crcs`].
+    pub fn with_validate_chunk_crcs(mut self, validate_chunk_crcs: bool) -> Self {
+        self.validate_chunk_crcs = validate_chunk_crcs;
         self
     }
 }
@@ -908,6 +985,84 @@ mod tests {
         assert!(saw_request, "expected a chunk read request");
     }
 
+    /// Asks a new reader for its first chunk and inserts it.
+    fn insert_first_chunk(
+        mcap: &[u8],
+        summary: &crate::Summary,
+        validate_chunk_crcs: bool,
+    ) -> McapResult<()> {
+        let options = IndexedReaderOptions::new().with_validate_chunk_crcs(validate_chunk_crcs);
+        let mut reader = IndexedReader::new_with_options(summary, options)?;
+        match reader.next_event().expect("expected a chunk request")? {
+            IndexedReadEvent::ReadChunkRequest { offset, length } => {
+                reader.insert_chunk_record_data(offset, &mcap[offset as usize..][..length])
+            }
+            IndexedReadEvent::Message { .. } => panic!("expected a chunk request"),
+        }
+    }
+
+    fn test_chunk_crc(compression: Option<crate::Compression>) {
+        const CRC_OFFSET: usize = 1 + 8 + 8 + 8 + 8;
+        let mut mcap = make_mcap(compression, &[&[(1, 10)]]);
+        let summary = crate::Summary::read(&mcap).unwrap().unwrap();
+        let crc_start = summary.chunk_indexes[0].chunk_start_offset as usize + CRC_OFFSET;
+        let crc_bytes = crc_start..crc_start + 4;
+        assert_ne!(mcap[crc_bytes.clone()], [0; 4], "expected a recorded CRC");
+        insert_first_chunk(&mcap, &summary, true).expect("the CRC should match");
+
+        mcap[crc_start] ^= 1;
+        let result = insert_first_chunk(&mcap, &summary, true);
+        assert!(
+            matches!(result, Err(McapError::BadChunkCrc { .. })),
+            "{result:?}"
+        );
+        insert_first_chunk(&mcap, &summary, false).expect("the CRC should not be checked");
+
+        mcap[crc_bytes].fill(0);
+        insert_first_chunk(&mcap, &summary, true).expect("a zero CRC should not be checked");
+    }
+
+    #[test]
+    fn test_uncompressed_chunk_crc() {
+        test_chunk_crc(None);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_chunk_crc() {
+        test_chunk_crc(Some(crate::Compression::Zstd));
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_lz4_chunk_crc() {
+        test_chunk_crc(Some(crate::Compression::Lz4));
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_chunk_header_disagreeing_with_the_index_is_an_error() {
+        let mcap = make_mcap(Some(crate::Compression::Zstd), &[&[(1, 10)]]);
+        let summary = crate::Summary::read(&mcap).unwrap().unwrap();
+        let chunk_start = summary.chunk_indexes[0].chunk_start_offset as usize;
+        for (field, offset) in [
+            ("opcode", 0),
+            ("uncompressed size", 25),
+            ("compression length", 40),
+            ("compression", 41),
+            ("compressed size", 45),
+        ] {
+            let mut mcap = mcap.clone();
+            mcap[chunk_start + offset] ^= 0xff;
+            let result = insert_first_chunk(&mcap, &summary, true);
+            assert!(
+                matches!(result, Err(McapError::BadIndex)),
+                "{field}: {result:?}"
+            );
+            insert_first_chunk(&mcap, &summary, false).expect("the header should not be read");
+        }
+    }
+
     #[test]
     fn a_chunk_that_fails_to_insert_leaves_no_messages_behind() {
         // The chunks overlap, so the second is inserted while the first has an unread message.
@@ -1031,6 +1186,11 @@ mod tests {
             }
             let found = read_mcap(IndexedReaderOptions::new().with_order(order), &mcap);
             assert_eq!(&found, &expected, "(seeking) order: {order:?}");
+            let options = IndexedReaderOptions::new()
+                .with_order(order)
+                .with_validate_chunk_crcs(true);
+            let found = read_mcap(options, &mcap);
+            assert_eq!(&found, &expected, "(validating) order: {order:?}");
             let found_noseek =
                 read_mcap_noseek(IndexedReaderOptions::new().with_order(order), &mcap);
             assert_eq!(&found_noseek, &expected, "(no seeking) order: {order:?}");

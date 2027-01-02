@@ -52,7 +52,10 @@ There are several TS packages; updating any follows a similar process.
 ## Swift
 
 1. Update `mcapLibraryVersion` in `swift/mcap/Version.swift`
-2. Tag a release matching the version number `releases/swift/vX.Y.Z`
+2. Update the release tag in the installation instructions in `swift/mcap/MCAP.docc/MCAP.md`
+3. Tag a release matching the version number `releases/swift/vX.Y.Z`
+
+The tag version must match `mcapLibraryVersion`; CI fails the release if they differ.
 
 ## Rust
 

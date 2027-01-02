@@ -4,7 +4,7 @@ from collections import defaultdict
 from enum import Enum, Flag, auto
 from importlib.metadata import PackageNotFoundError, version
 from io import BufferedWriter, RawIOBase
-from typing import IO, Any, Dict, List, OrderedDict, Union
+from typing import IO, Any, Dict, List, Optional, OrderedDict, Union
 
 from .exceptions import UnsupportedCompressionError
 
@@ -82,6 +82,9 @@ class Writer:
     :param use_chunking: Group data in chunks.
     :param use_statistics: Write statistics record.
     :param use_summary_offsets: Write summary offset records if there are summary records.
+    :param enable_crcs: Write CRCs for chunks and the summary section. Attachment CRCs are always
+        written.
+    :param enable_data_crcs: Write the CRC of the whole data section. Defaults to `enable_crcs`.
     """
 
     def __init__(
@@ -96,7 +99,7 @@ class Writer:
         use_statistics: bool = True,
         use_summary_offsets: bool = True,
         enable_crcs: bool = True,
-        enable_data_crcs: bool = False,
+        enable_data_crcs: Optional[bool] = None,
     ):
         self.__should_close = False
         self.__owned_buffer = None
@@ -136,7 +139,9 @@ class Writer:
         self.__use_statistics = use_statistics
         self.__use_summary_offsets = use_summary_offsets
         self.__enable_crcs = enable_crcs
-        self.__enable_data_crcs = enable_data_crcs
+        self.__enable_data_crcs = (
+            enable_crcs if enable_data_crcs is None else enable_data_crcs
+        )
         self.__data_section_crc = 0
 
         # validate compression

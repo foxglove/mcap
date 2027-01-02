@@ -2,7 +2,7 @@
 //! engine consumes, and the topic-selection predicate shared by the read paths.
 use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use regex::Regex;
 
 use crate::cli::{
@@ -13,6 +13,7 @@ use crate::cli::{
 pub(crate) struct RewriteOptions {
     pub(crate) file: Option<PathBuf>,
     pub(crate) output: Option<PathBuf>,
+    pub(crate) exact_topics: Vec<String>,
     pub(crate) include_topic_regex: Vec<String>,
     pub(crate) exclude_topic_regex: Vec<String>,
     pub(crate) last_per_channel_topic_regex: Vec<String>,
@@ -39,6 +40,7 @@ impl From<&CommonRewriteArgs> for RewriteOptions {
         Self {
             file: args.file.clone(),
             output: args.output(),
+            exact_topics: Vec::new(),
             include_topic_regex: Vec::new(),
             exclude_topic_regex: Vec::new(),
             last_per_channel_topic_regex: Vec::new(),
@@ -57,6 +59,7 @@ impl From<&CommonRewriteArgs> for RewriteOptions {
 impl From<&FilterCommand> for RewriteOptions {
     fn from(args: &FilterCommand) -> Self {
         Self {
+            exact_topics: args.exact_topics.clone(),
             include_topic_regex: args.include_topic_regex.clone(),
             exclude_topic_regex: args.exclude_topic_regex.clone(),
             last_per_channel_topic_regex: args.last_per_channel_topic_regex.clone(),
@@ -106,6 +109,7 @@ impl RewriteOptions {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedOptions {
     pub(crate) output: Option<PathBuf>,
+    pub(crate) exact_topics: Vec<String>,
     pub(crate) include_topics: Vec<Regex>,
     pub(crate) exclude_topics: Vec<Regex>,
     pub(crate) last_per_channel_topics: Vec<Regex>,
@@ -124,12 +128,9 @@ pub(crate) fn resolve_options(args: &RewriteOptions) -> Result<ResolvedOptions> 
     let (start, end) = args.time_range.resolve()?;
     let end = end.unwrap_or(u64::MAX);
 
-    if !args.include_topic_regex.is_empty() && !args.exclude_topic_regex.is_empty() {
-        bail!("can only use one of --include-topic-regex and --exclude-topic-regex");
-    }
-
     Ok(ResolvedOptions {
         output: args.output.clone(),
+        exact_topics: args.exact_topics.clone(),
         include_topics: compile_matchers(&args.include_topic_regex)
             .context("invalid included topic regex")?,
         exclude_topics: compile_matchers(&args.exclude_topic_regex)
@@ -162,6 +163,9 @@ fn compile_matchers(regex_strings: &[String]) -> Result<Vec<Regex>> {
 }
 
 pub(crate) fn include_topic(topic: &str, opts: &ResolvedOptions) -> bool {
+    if !opts.exact_topics.is_empty() {
+        return opts.exact_topics.iter().any(|name| name == topic);
+    }
     if !opts.include_topics.is_empty() {
         return opts
             .include_topics
@@ -184,9 +188,7 @@ fn build_filter_options(args: &FilterCommand) -> Result<ResolvedOptions> {
 
 #[cfg(test)]
 mod tests {
-    use regex::Regex;
-
-    use super::{build_filter_options, include_topic, ResolvedOptions, RewriteOptions};
+    use super::{build_filter_options, include_topic, RewriteOptions};
     use crate::cli::{
         CommonRewriteArgs, CompressionFormat, FilterCommand, MessageOrder, SortCommand,
         TimeRangeArgs,
@@ -201,6 +203,7 @@ mod tests {
                 chunk_size: mcap::WriteOptions::DEFAULT_CHUNK_SIZE,
                 no_crc: false,
             },
+            exact_topics: Vec::new(),
             include_topic_regex: Vec::new(),
             exclude_topic_regex: Vec::new(),
             last_per_channel_topic_regex: Vec::new(),
@@ -217,17 +220,6 @@ mod tests {
     }
 
     #[test]
-    fn build_filter_options_rejects_include_exclude_conflict() {
-        let mut args = default_filter_command();
-        args.include_topic_regex.push("camera.*".to_string());
-        args.exclude_topic_regex.push("radar.*".to_string());
-        let err = build_filter_options(&args).expect_err("should fail");
-        assert!(err
-            .to_string()
-            .contains("can only use one of --include-topic-regex and --exclude-topic-regex"));
-    }
-
-    #[test]
     fn build_filter_options_accepts_exact_timestamps() {
         let mut args = default_filter_command();
         args.time_range.start = Some("250ms".to_string());
@@ -241,24 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn include_topic_honors_include_then_exclude() {
-        let opts = ResolvedOptions {
-            output: None,
-            include_topics: vec![Regex::new("^camera_.*$").expect("regex")],
-            exclude_topics: vec![Regex::new("^camera_a$").expect("regex")],
-            last_per_channel_topics: Vec::new(),
-            start: 0,
-            end: u64::MAX,
-            include_metadata: false,
-            include_attachments: false,
-            compression: Some(mcap::Compression::Zstd),
-            chunk_size: mcap::WriteOptions::DEFAULT_CHUNK_SIZE,
-            use_chunks: true,
-            include_crc: true,
-            order: MessageOrder::Preserve,
-        };
-        assert!(include_topic("camera_a", &opts));
-        assert!(!include_topic("radar_a", &opts));
+    fn include_topic_distinguishes_an_empty_name_from_no_selector() {
+        let mut args = default_filter_command();
+        let unfiltered = build_filter_options(&args).expect("options");
+        assert!(include_topic("camera_a", &unfiltered));
+        assert!(include_topic("", &unfiltered));
+
+        args.exact_topics.push(String::new());
+        let filtered = build_filter_options(&args).expect("options");
+        assert!(!include_topic("camera_a", &filtered));
+        assert!(include_topic("", &filtered));
     }
 
     #[test]
