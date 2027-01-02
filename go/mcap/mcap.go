@@ -373,7 +373,11 @@ func checkUncompressedSize(compression CompressionFormat, compressedSize, uncomp
 	var maxRatio uint64
 	switch compression {
 	case CompressionNone:
-		maxRatio = 1
+		if uncompressedSize != compressedSize {
+			return fmt.Errorf("uncompressed chunk declares uncompressed size %d but carries %d bytes",
+				uncompressedSize, compressedSize)
+		}
+		return nil
 	case CompressionZSTD:
 		maxRatio = 128 * 1024 / 4 // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
 	case CompressionLZ4:

@@ -2093,7 +2093,8 @@ func TestImpossibleChunkUncompressedSize(t *testing.T) {
 		declaredSize uint64
 		wantError    string
 	}{
-		{"none 1 GiB", CompressionNone, make([]byte, 100), 1 << 30, "1073741824"},
+		{"none 1 GiB", CompressionNone, make([]byte, 100), 1 << 30,
+			"uncompressed chunk declares uncompressed size 1073741824 but carries 100 bytes"},
 		{"zstd 1 GiB", CompressionZSTD, make([]byte, 100), 1 << 30, "cannot decompress to"},
 		{"zstd max", CompressionZSTD, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
 		{"lz4 1 GiB", CompressionLZ4, make([]byte, 100), 1 << 30, "cannot decompress to"},
