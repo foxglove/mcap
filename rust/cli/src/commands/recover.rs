@@ -4,7 +4,7 @@ use std::io::{IsTerminal as _, Seek, Write};
 use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 
-use mcap::records::{Channel, Record};
+use mcap::records::{op, Channel, Record};
 use mcap::sans_io::{LinearReadEvent, LinearReader as SansIoReader, LinearReaderOptions};
 use mcap::{Compression, WriteOptions};
 
@@ -32,7 +32,8 @@ enum CompressionSelection {
 //   (for example, a corrupt leading header means the output gets a default profile) but do not
 //   imply message/attachment/metadata loss by themselves.
 // - warn!: corrupt or malformed input records and chunks that are skipped, messages dropped because
-//   their channel could not be recovered (reported once per channel), or an early stop caused by
+//   their channel could not be recovered (reported once per channel), channels restored from the
+//   summary because the data section has no usable definition, or an early stop caused by
 //   truncation/corrupt top-level framing. Every warning corresponds to data loss and therefore to
 //   exit code 3.
 // - Err: output/write/setup failures, invalid CLI options, or inputs too broken to recover at all.
@@ -52,8 +53,8 @@ struct RecordRecoveryStats {
 
 /// Statistics describing what `recover` salvaged and what it had to discard.
 ///
-/// Discarded counts and `truncated` cover real input data loss. Rebuilt indexes/CRCs and missing
-/// records are not counted as loss.
+/// Discarded counts, `used_summary` and `truncated` cover real input data loss. Rebuilt
+/// indexes/CRCs and missing records are not counted as loss.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RecoverStats {
     headers: RecordRecoveryStats,
@@ -64,6 +65,10 @@ struct RecoverStats {
     attachments: RecordRecoveryStats,
     metadata: RecordRecoveryStats,
     other_records: RecordRecoveryStats,
+    /// A channel with messages had no usable definition before them in the data section, so its
+    /// definition or schema came from the summary. This counts as loss: whatever held the original
+    /// may have held messages too.
+    used_summary: bool,
     /// Recovery stopped before a clean end (truncated mid-record, or corrupt top-level framing
     /// halted the scan), so trailing data was lost.
     truncated: bool,
@@ -74,6 +79,7 @@ impl RecoverStats {
     /// stopped before a clean end so a partial trailing message was dropped).
     fn is_lossy(&self) -> bool {
         self.truncated
+            || self.used_summary
             || self.headers.discarded > 0
             || self.schemas.discarded > 0
             || self.channels.discarded > 0
@@ -171,6 +177,14 @@ impl PendingChannels {
         Ok(())
     }
 
+    /// The schema that a deferred definition of `channel_id` is waiting for.
+    fn awaited_schema(&self, channel_id: u16) -> Option<u16> {
+        self.by_schema
+            .iter()
+            .find(|(_, channels)| channels.iter().any(|(channel, _)| channel.id == channel_id))
+            .map(|(schema_id, _)| *schema_id)
+    }
+
     fn take(&mut self, schema_id: u16) -> impl Iterator<Item = Channel> {
         let channels = self.by_schema.remove(&schema_id).unwrap_or_default();
         self.len -= channels.len();
@@ -179,13 +193,24 @@ impl PendingChannels {
     }
 }
 
-struct RecoveryState {
+/// Schemas and channels repeated in the summary section, by ID.
+#[derive(Default)]
+struct SummaryDefinitions {
+    schemas: BTreeMap<u16, Record<'static>>,
+    channels: BTreeMap<u16, Channel>,
+}
+
+struct RecoveryState<'a> {
+    input: &'a mut dyn ByteSource,
     stats: RecoverStats,
     // Messages are written only after their channel is registered with the writer.
     known_channels: BTreeSet<u16>,
-    // Unknown channels already warned about. Losing the chunk that defines a channel can orphan
-    // every later message on it, so warn once per channel rather than once per message.
-    warned_channels: BTreeSet<u16>,
+    // Read when the first message on an unknown channel turns up. Empty if it can't be read.
+    summary: Option<SummaryDefinitions>,
+    // Unknown channels already looked up in the summary, and warned about if that didn't help.
+    // Losing the chunk that defines a channel can orphan every later message on it, so do this once
+    // per channel rather than once per message.
+    unknown_channels: BTreeSet<u16>,
     pending_channels: PendingChannels,
 }
 
@@ -201,9 +226,9 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
     if let (Some(input), Some(output)) = (args.file.as_deref(), args.output.as_deref()) {
         source::ensure_distinct_local_input_output(input, output)?;
     }
-    // Recovery only scans forward, so stdin is read as it arrives rather than spooled; a path or
-    // URL opens as a random-access source. A remote needs the opt-in whether it is ranged or
-    // downloaded, checked before any request goes out.
+    // Recovery scans forward, and uses the summary only if it can seek, so stdin is read as it
+    // arrives rather than spooled; a path or URL opens as a random-access source. A remote needs
+    // the opt-in whether it is ranged or downloaded, checked before any request goes out.
     let mut input: Box<dyn ByteSource> = match args.file.as_deref() {
         Some(path) => byte_source::open_byte_source_for_scan(path, source_options)?,
         None => Box::new(byte_source::SequentialSource::stdin()?),
@@ -252,6 +277,9 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
         }
         if !discarded.is_empty() {
             parts.push(format!("discarded {}", discarded.join(" and ")));
+        }
+        if stats.used_summary {
+            parts.push("used channel definitions from the summary".to_string());
         }
         if stats.truncated {
             parts.push("stopped early (input truncated), so trailing data may be lost".to_string());
@@ -396,9 +424,11 @@ fn recover_records<W: Write + Seek>(
     let mut header = None;
     let mut pending_records: Vec<Record<'static>> = Vec::new();
     let mut state = RecoveryState {
+        input,
         stats: RecoverStats::default(),
         known_channels: BTreeSet::new(),
-        warned_channels: BTreeSet::new(),
+        summary: None,
+        unknown_channels: BTreeSet::new(),
         pending_channels,
     };
     let mut saw_any_record = false;
@@ -409,7 +439,7 @@ fn recover_records<W: Write + Seek>(
         match event {
             Ok(LinearReadEvent::ReadRequest(need)) => {
                 let buf = reader.insert(need);
-                let n = match input.read_into(pos, buf) {
+                let n = match state.input.read_into(pos, buf) {
                     Ok(n) => n,
                     Err(err) if saw_any_record => {
                         warn!("{err:#} -- stopping recovery scan");
@@ -682,6 +712,105 @@ fn recover_channel<W: Write + Seek>(
     Ok(())
 }
 
+/// Reads the schemas and channels in the summary section. Fails if the section is missing or
+/// damaged, including when its CRC doesn't match.
+fn read_summary_definitions(input: &mut dyn ByteSource) -> Result<SummaryDefinitions> {
+    // The opcode, length and CRC of the data end record, which comes right before the summary.
+    const DATA_END_RECORD_LEN: u64 = 9 + 4;
+
+    let (footer_start, footer) = byte_source::read_footer(input)?;
+    if footer.summary_start == 0 {
+        bail!("the file has no summary");
+    }
+    // The reader starts checking the summary CRC at the data end record, so start there.
+    let mut pos = footer
+        .summary_start
+        .checked_sub(DATA_END_RECORD_LEN)
+        .filter(|_| footer.summary_start <= footer_start)
+        .context("the footer has a bad summary offset")?;
+    let mut reader = SansIoReader::new_with_options(
+        LinearReaderOptions::default()
+            .with_skip_start_magic(true)
+            .with_skip_end_magic(true)
+            .with_emit_chunks(true)
+            .with_validate_summary_section_crc(true)
+            .with_record_length_limit(RECOVER_RECORD_LENGTH_LIMIT),
+    );
+    let mut definitions = SummaryDefinitions::default();
+    let mut saw_data_end = false;
+    while let Some(event) = reader.next_event() {
+        match event? {
+            LinearReadEvent::ReadRequest(need) => {
+                let n = input.read_into(pos, reader.insert(need))?;
+                reader.notify_read(n);
+                pos += n as u64;
+            }
+            LinearReadEvent::Record { opcode, data } => match opcode {
+                op::DATA_END if !saw_data_end => saw_data_end = true,
+                _ if !saw_data_end => bail!("the footer has a bad summary offset"),
+                op::SCHEMA | op::CHANNEL => match mcap::parse_record(opcode, data)?.into_owned() {
+                    Record::Channel(channel) => {
+                        definitions.channels.insert(channel.id, channel);
+                    }
+                    Record::Schema { header, data } => {
+                        definitions
+                            .schemas
+                            .insert(header.id, Record::Schema { header, data });
+                    }
+                    _ => {}
+                },
+                op::FOOTER => {
+                    // A damaged opcode can make another record look like a footer without a CRC.
+                    if !matches!(mcap::parse_record(opcode, data)?, Record::Footer(found) if found == footer)
+                    {
+                        bail!("the summary has an unexpected footer");
+                    }
+                    return Ok(definitions);
+                }
+                _ => {}
+            },
+        }
+    }
+    bail!("the summary has no footer")
+}
+
+/// Registers a channel that has messages but no usable definition before them, using the summary.
+/// Does nothing if the summary can't help. A definition already found in the data section takes
+/// priority, even if it is still waiting for its schema.
+fn restore_channel_from_summary<W: Write + Seek>(
+    writer: &mut mcap::Writer<W>,
+    state: &mut RecoveryState,
+    channel_id: u16,
+) -> Result<()> {
+    if state.summary.is_none() {
+        // This always fails for stdin, which has no known size and can only be read forward.
+        let definitions = read_summary_definitions(state.input).unwrap_or_else(|err| {
+            info!("can't look up lost channels in the summary: {err}");
+            SummaryDefinitions::default()
+        });
+        state.summary = Some(definitions);
+    }
+    if state.pending_channels.awaited_schema(channel_id).is_none() {
+        let summary = state.summary.as_mut().expect("summary was just set");
+        if let Some(channel) = summary.channels.remove(&channel_id) {
+            recover_channel(writer, state, channel)?;
+        }
+    }
+    // The channel is still waiting if its schema is lost too. Recovering the schema registers
+    // every channel that waits for it.
+    if let Some(schema_id) = state.pending_channels.awaited_schema(channel_id) {
+        let summary = state.summary.as_mut().expect("summary was just set");
+        if let Some(schema) = summary.schemas.remove(&schema_id) {
+            recover_record(writer, state, schema)?;
+        }
+    }
+    if state.known_channels.contains(&channel_id) {
+        warn!("no usable definition of channel id {channel_id} before its messages; using the summary");
+        state.stats.used_summary = true;
+    }
+    Ok(())
+}
+
 fn recover_record<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     state: &mut RecoveryState,
@@ -718,13 +847,18 @@ fn recover_record<W: Write + Seek>(
         }
         Record::Channel(channel) => recover_channel(writer, state, channel)?,
         Record::Message { header, data } => {
-            if !state.known_channels.contains(&header.channel_id) {
-                if state.warned_channels.insert(header.channel_id) {
+            if !state.known_channels.contains(&header.channel_id)
+                && state.unknown_channels.insert(header.channel_id)
+            {
+                restore_channel_from_summary(writer, state, header.channel_id)?;
+                if !state.known_channels.contains(&header.channel_id) {
                     warn!(
                         "skipping messages for unknown channel id {}",
                         header.channel_id
                     );
                 }
+            }
+            if !state.known_channels.contains(&header.channel_id) {
                 state.stats.messages.discarded += 1;
                 return Ok(());
             }
@@ -1669,5 +1803,148 @@ mod tests {
         assert_eq!(stats.chunks.recovered, 0);
         assert_eq!(stats.chunks.discarded, 1);
         assert!(!stats.truncated);
+    }
+
+    /// Three chunks of ten messages on channel 1, whose schema and channel are only in the first
+    /// chunk and the summary.
+    fn lost_first_chunk_input() -> Vec<u8> {
+        let mut writer = mcap::WriteOptions::new()
+            .create(Cursor::new(Vec::new()))
+            .unwrap();
+        let schema = writer.add_schema("Test", "jsonschema", b"{}").unwrap();
+        let metadata = BTreeMap::from([("unit".to_string(), "meters".to_string())]);
+        let channel_id = writer
+            .add_channel(schema, "/test", "json", &metadata)
+            .unwrap();
+        for sequence in 0..30 {
+            if sequence == 10 || sequence == 20 {
+                writer.flush().unwrap();
+            }
+            let header = MessageHeader {
+                channel_id,
+                sequence,
+                log_time: u64::from(sequence),
+                publish_time: u64::from(sequence),
+            };
+            writer.write_to_known_channel(&header, b"{}").unwrap();
+        }
+        writer.finish().unwrap();
+        let mut input = writer.into_inner().into_inner();
+        let payload = chunk_payloads(&input)[0].clone();
+        input[payload].fill(0xFF);
+        input
+    }
+
+    #[test]
+    fn restores_lost_channel_and_schema_from_summary() {
+        let input = lost_first_chunk_input();
+        let (output, stats) = recover_to_vec(&input, "preserve");
+        assert_eq!(output_sequences(&output), (10..30).collect::<Vec<_>>());
+        assert_eq!(stats.messages.discarded, 0);
+        assert!(stats.used_summary);
+        let before = mcap::Summary::read(&input).unwrap().unwrap();
+        let after = mcap::Summary::read(&output).unwrap().unwrap();
+        assert_eq!(after.channels, before.channels);
+        assert_eq!(after.schemas, before.schemas);
+    }
+
+    #[test]
+    fn ignores_damaged_summary() {
+        let input = lost_first_chunk_input();
+        let footer = input.len() - crate::parse::FOOTER_RECORD_AND_END_MAGIC_LEN;
+        let start = u64::from_le_bytes(input[footer + 9..footer + 17].try_into().unwrap()) as usize;
+        let topic = start
+            + input[start..]
+                .windows(5)
+                .position(|w| w == b"/test")
+                .unwrap();
+        let mut statistics = start;
+        while input[statistics] != op::STATISTICS {
+            let length = input[statistics + 1..statistics + OPCODE_LEN_SIZE].try_into();
+            statistics += OPCODE_LEN_SIZE + u64::from_le_bytes(length.unwrap()) as usize;
+        }
+        for (offset, bytes) in [
+            // A changed topic still parses, so only the summary CRC shows the damage.
+            (topic + 1, b"b".as_slice()),
+            // The reader starts one data end record before the summary offset. Here that is the
+            // summary's first record, and the CRC isn't checked without a data end record.
+            (footer + 9, (start as u64 + 13).to_le_bytes().as_slice()),
+            // A statistics record that now parses as a footer with a CRC of 0 ends the section
+            // before the CRC check.
+            (statistics, [op::FOOTER].as_slice()),
+        ] {
+            let mut input = input.clone();
+            input[offset..offset + bytes.len()].copy_from_slice(bytes);
+            let (output, stats) = recover_to_vec(&input, "preserve");
+            assert!(output_sequences(&output).is_empty());
+            assert_eq!(stats.messages.discarded, 20);
+            assert!(!stats.used_summary);
+        }
+    }
+
+    #[test]
+    fn input_that_cannot_seek_does_not_use_summary() {
+        let mut source = crate::byte_source::SequentialSource::new(
+            Cursor::new(lost_first_chunk_input()),
+            "<pipe>",
+        );
+        let target = super::resolve_compression("none").unwrap();
+        let (stats, _) =
+            recover_to_sink(&mut source, Cursor::new(Vec::new()), target, 1024, false).unwrap();
+        assert_eq!(stats.messages.discarded, 20);
+        assert!(!stats.truncated);
+    }
+
+    #[test]
+    fn data_section_definitions_take_priority_over_summary() {
+        for with_schema in [false, true] {
+            let mut records = Vec::new();
+            // The data section's channel 7 waits for schema 9. The summary disagrees about the
+            // channel, and has the schema.
+            append_fixture_record(&mut records, op::CHANNEL, &fixture_channel(7, 9), &[]);
+            if with_schema {
+                append_fixture_schema(&mut records, 9);
+            }
+            append_fixture_message(&mut records, 7, 1);
+            append_fixture_message(&mut records, 8, 2);
+            let mut input = out_of_order_input(&records, true);
+
+            let summary_start = input.len() as u64;
+            append_fixture_record(
+                &mut input,
+                op::SCHEMA,
+                &mcap::records::SchemaHeader {
+                    id: 9,
+                    name: "FromSummary".into(),
+                    encoding: "jsonschema".into(),
+                },
+                b"\x02\x00\x00\x00{}",
+            );
+            let mut channel = fixture_channel(7, 9);
+            channel.topic = "/summary".into();
+            append_fixture_record(&mut input, op::CHANNEL, &channel, &[]);
+            append_fixture_record(&mut input, op::CHANNEL, &fixture_channel(8, 9), &[]);
+            append_fixture_record(
+                &mut input,
+                op::FOOTER,
+                &mcap::records::Footer {
+                    summary_start,
+                    ..Default::default()
+                },
+                &[],
+            );
+            input.extend_from_slice(mcap::MAGIC);
+
+            let (output, stats) = recover_to_vec(&input, "preserve");
+            assert_eq!(output_sequences(&output), [1, 2]);
+            assert!(stats.used_summary);
+            assert_eq!(stats.schemas.discarded, 0);
+            assert_eq!(stats.channels.discarded, 0);
+            assert!(stats.is_lossy());
+            let summary = mcap::Summary::read(&output).unwrap().unwrap();
+            assert_eq!(summary.channels[&7].topic, "/test/7");
+            let expected = if with_schema { "Test" } else { "FromSummary" };
+            assert_eq!(summary.schemas[&9].name, expected);
+        }
     }
 }

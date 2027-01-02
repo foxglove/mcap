@@ -250,6 +250,7 @@ fn recover_warns_once_per_damaged_chunk_and_lost_channel() {
     let mut writer = mcap::WriteOptions::new()
         .chunk_size(Some(256))
         .compression(None)
+        .repeat_channels(false)
         .create(Cursor::new(Vec::new()))
         .unwrap();
     let channel_id = writer
