@@ -1614,6 +1614,63 @@ describe("McapIndexedReader", () => {
     },
   );
 
+  it.each([{ useMessageIndex: true }, { useMessageIndex: false }])(
+    "rejects a topic filter when the summary is missing a channel (useMessageIndex=$useMessageIndex)",
+    async ({ useMessageIndex }) => {
+      const channels = ["a", "b"].map((topic, id): TypedMcapRecords["Channel"] => ({
+        type: "Channel",
+        id,
+        schemaId: 0,
+        topic,
+        messageEncoding: "",
+        metadata: new Map(),
+      }));
+      const messages = [0, 0, 1].map((channelId, idx): TypedMcapRecords["Message"] => ({
+        type: "Message",
+        channelId,
+        sequence: idx,
+        logTime: BigInt(idx),
+        publishTime: 0n,
+        data: new Uint8Array(),
+      }));
+      const builder = new McapRecordBuilder();
+      builder.writeMagic();
+      builder.writeHeader({ profile: "", library: "" });
+      const chunkIndexes = [messages.slice(0, 1), messages.slice(1)].map((chunkMessages) => {
+        const chunk = new ChunkBuilder({ useMessageIndex });
+        for (const message of chunkMessages) {
+          chunk.addChannel(channels[message.channelId]!);
+          chunk.addMessage(message);
+        }
+        return writeChunkWithMessageIndexes(builder, chunk);
+      });
+      builder.writeDataEnd({ dataSectionCrc: 0 });
+      const summaryStart = BigInt(builder.length);
+      builder.writeChannel(channels[0]!);
+      for (const index of chunkIndexes) {
+        builder.writeChunkIndex(index);
+      }
+      builder.writeFooter({ summaryStart, summaryOffsetStart: 0n, summaryCrc: 0 });
+      builder.writeMagic();
+
+      const reader = await McapIndexedReader.Initialize({ readable: makeReadable(builder.buffer) });
+      await expect(collect(reader.readMessages({ topics: ["a"] }))).rejects.toThrow(
+        "the summary section has no record for channel 1",
+      );
+      if (useMessageIndex) {
+        await expect(collect(reader.readMessages({ topics: ["b"] }))).rejects.toThrow(
+          "the summary section has no record for channel 1",
+        );
+      }
+      // These reads do not depend on the topic of the missing channel.
+      await expect(collect(reader.readMessages())).resolves.toEqual(messages);
+      await expect(collect(reader.readMessages({ topics: ["a"], endingAt: 0n }))).resolves.toEqual(
+        messages.slice(0, 1),
+      );
+      await expect(collect(reader.readMessages({ topics: [] }))).resolves.toEqual([]);
+    },
+  );
+
   it("rejects a message index entry that points at a message on a channel that is not being read", async () => {
     const makeChannel = (id: number, topic: string): TypedMcapRecords["Channel"] => ({
       type: "Channel",

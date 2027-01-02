@@ -923,3 +923,36 @@ func TestStatisticsTimeRangeWithCopiedChunk(t *testing.T) {
 	assert.Equal(t, uint64(3), info.Statistics.MessageStartTime)
 	assert.Equal(t, uint64(12), info.Statistics.MessageEndTime)
 }
+
+func TestWriterSnapshotsSchemasAndChannelsForSummary(t *testing.T) {
+	buf := &bytes.Buffer{}
+	w, err := NewWriter(buf, &WriterOptions{Chunked: true})
+	require.NoError(t, err)
+	require.NoError(t, w.WriteHeader(&Header{}))
+	schema := &Schema{ID: 1, Name: "camera", Encoding: "jsonschema", Data: []byte("{}")}
+	channel := &Channel{
+		ID: 1, SchemaID: 1, Topic: "/front", MessageEncoding: "json",
+		Metadata: map[string]string{"frame_id": "front"},
+	}
+	require.NoError(t, w.WriteSchema(schema))
+	require.NoError(t, w.WriteChannel(channel))
+	require.NoError(t, w.WriteMessage(&Message{ChannelID: 1, Data: []byte("{}")}))
+	schema.Name = "lidar"
+	copy(schema.Data, "[]")
+	channel.Topic = "/rear"
+	channel.Metadata["frame_id"] = "rear"
+	require.NoError(t, w.Close())
+
+	for _, useIndex := range []bool{false, true} {
+		reader, err := NewReader(bytes.NewReader(buf.Bytes()))
+		require.NoError(t, err)
+		it, err := reader.Messages(UsingIndex(useIndex))
+		require.NoError(t, err)
+		readSchema, readChannel, _, err := it.NextInto(nil)
+		require.NoError(t, err)
+		assert.Equal(t, &Schema{ID: 1, Name: "camera", Encoding: "jsonschema", Data: []byte("{}")}, readSchema)
+		assert.Equal(t, "/front", readChannel.Topic)
+		assert.Equal(t, map[string]string{"frame_id": "front"}, readChannel.Metadata)
+		reader.Close()
+	}
+}

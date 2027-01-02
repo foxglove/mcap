@@ -77,6 +77,17 @@ struct MCAP_PUBLIC McapWriterOptions {
    */
   CompressionLevel compressionLevel = CompressionLevel::Default;
   /**
+   * @brief Number of worker threads to use for compressing each Zstd Chunk. 0
+   * (the default) compresses on the calling thread. Writing still waits for
+   * each Chunk to be compressed, so 1 is slower than 0. Each Chunk is split
+   * into about one job per thread, but a job is at least 512 KiB, and about
+   * 8 MiB at `CompressionLevel::Slowest`. Raise `chunkSize` to several MiB to
+   * benefit from more than two threads. Splitting a Chunk makes it slightly
+   * larger. This option has no effect with other compression algorithms, or if
+   * libzstd was built without multithreading support.
+   */
+  uint32_t compressionThreads = 0;
+  /**
    * @brief By default, Chunks that do not benefit from compression will be
    * written uncompressed. This option can be used to force compression on all
    * Chunks. This option is ignored if `noChunking=true`.
