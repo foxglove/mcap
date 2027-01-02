@@ -12,7 +12,7 @@ MCAP libraries are available for [C++](https://github.com/foxglove/mcap/tree/mai
 | Indexed attachment reading          | Yes <sup>1</sup> | Yes <sup>1</sup> | Yes              | Yes  | Yes <sup>1</sup> | Yes <sup>1</sup> |
 | Non-materialized attachment reading | Yes <sup>2</sup> | No               | No               | Yes  | No               | No               |
 | Non-indexed reading                 | Yes              | Yes              | Yes              | Yes  | Yes              | Yes              |
-| CRC validation                      | No               | Yes              | No               | Yes  | Yes              | Yes              |
+| CRC validation                      | Yes              | Yes              | Yes              | Yes  | Yes              | Yes              |
 | ROS1 wrapper                        | No               | No               | Yes              | No   | No               | No               |
 | ROS2 wrapper                        | Yes <sup>3</sup> | No               | Yes <sup>3</sup> | No   | No               | No               |
 | Protobuf wrapper                    | No               | No               | Yes              | No   | No               | No               |
