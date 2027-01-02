@@ -856,7 +856,7 @@ impl LinearReader {
                             let record_len =
                                 check!(check_record_len(len, self.options.record_length_limit)
                                     .ok_or(McapError::RecordTooLarge { opcode, len }));
-                            // Check before decompressing, which allocates the whole record.
+                            // Check before decompressing any of it.
                             let available = self.decompressed_content.len() as u64
                                 + state.uncompressed_remaining;
                             if record_len as u64 > available {
@@ -993,8 +993,9 @@ fn get_decompressor(
 const DEFAULT_COMPRESSED_READ_SIZE: usize = 64 * 1024;
 
 /// When the output buffer is full, it grows by at least this much, or by what the record still
-/// needs if that is less.
-const MIN_OUTPUT_GROWTH: usize = 64 * 1024;
+/// needs if that is less. It matches the largest mmap threshold of 64-bit glibc, so growing a
+/// buffer past this size there does not copy it.
+const MIN_OUTPUT_GROWTH: usize = 32 * 1024 * 1024;
 
 // decompresses up to `n` bytes from `src_buf` into `dest_buf`. Repeatedly calls `decompress` until
 // either the input is exhausted or enough data has been written. Returns None if all required
@@ -1640,7 +1641,7 @@ mod tests {
 
     #[cfg(any(feature = "zstd", feature = "lz4"))]
     #[test]
-    fn a_compressed_record_longer_than_its_chunk_buffers_only_what_decompresses() {
+    fn a_compressed_record_buffers_only_what_decompresses() {
         // Large enough to tell apart from the buffer's growth step, small enough that a
         // regression stays cheap.
         const CLAIMED: u64 = 64 << 20;
@@ -1697,7 +1698,9 @@ mod tests {
     #[cfg(any(feature = "zstd", feature = "lz4"))]
     #[test]
     fn a_compressed_message_larger_than_the_growth_step_round_trips() -> McapResult<()> {
-        let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..MIN_OUTPUT_GROWTH + 1)
+            .map(|i| (i % 251) as u8)
+            .collect();
         let compressions = [
             #[cfg(feature = "zstd")]
             Compression::Zstd,
