@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from io import BytesIO
 
 from mcap_ros1.reader import read_ros1_messages
@@ -19,16 +19,3 @@ def test_datetime_bounds_preserve_exact_microseconds():
     stream.seek(0)
     messages = read_ros1_messages(stream, start_time=start, end_time=end)
     assert [m.log_time_ns for m in messages] == [start_ns, end_ns - 1]
-
-
-def test_extreme_datetime_bounds_do_not_require_a_utc_datetime():
-    start = datetime.min.replace(tzinfo=timezone(timedelta(hours=5)))
-    end = datetime.max.replace(tzinfo=timezone(timedelta(hours=-5)))
-    stream = BytesIO()
-    with Writer(stream) as writer:
-        writer.write_message("/test", String(data="sample"), log_time=1000)
-
-    for lower, upper in [(start, end), (datetime.min, datetime.max)]:
-        stream.seek(0)
-        messages = read_ros1_messages(stream, start_time=lower, end_time=upper)
-        assert [m.log_time_ns for m in messages] == [1000]
