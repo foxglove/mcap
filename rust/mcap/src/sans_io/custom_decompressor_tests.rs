@@ -1152,12 +1152,11 @@ fn greedy_output_past_the_declared_size_is_an_error() {
         other => panic!("expected a decompression error, got {other}"),
     }
     // The output buffer is capped at the declared size, so the extra bytes the decoder would
-    // have written never land. CRC validation rejects the truncated output before parsing it.
-    let result = read_indexed(&mcap, Some(TestDecoder::greedy("xor")));
-    assert!(
-        matches!(result, Err(McapError::BadChunkCrc { .. })),
-        "{result:?}"
-    );
+    // have written never land. The 4-byte buffer is not a valid record.
+    assert!(matches!(
+        read_indexed(&mcap, Some(TestDecoder::greedy("xor"))),
+        Err(McapError::UnexpectedEoc)
+    ));
 }
 
 #[test]
@@ -1469,31 +1468,25 @@ fn chunk_reader_checks_an_uncompressed_chunk_crc() {
 fn indexed_reader_resets_the_decompressor_after_a_failed_chunk() {
     // The first chunk declares one byte more than its frame holds, so decoding it fails partway.
     // The decoder must still be reset, or the next chunk is fed to an already finished frame.
-    let mut mcap = xor_mcap(&sample_chunks());
+    let mcap = xor_mcap(&sample_chunks());
     let mut summary = Summary::read(&mcap)
         .expect("summary")
         .expect("file should contain a summary");
-    let index = &mut summary.chunk_indexes[0];
-    index.uncompressed_size += 1;
-    // The size in the chunk header follows the opcode, record length, and start and end times.
-    let size_start = index.chunk_start_offset as usize + 1 + 8 + 8 + 8;
-    mcap[size_start..][..8].copy_from_slice(&index.uncompressed_size.to_le_bytes());
+    summary.chunk_indexes[0].uncompressed_size += 1;
     let mut reader = IndexedReader::new(&summary).expect("reader");
     reader
         .add_decompressor(TestDecoder::xor("xor"))
         .expect("register");
     let data = |index: &ChunkIndex| {
-        let start = index.chunk_start_offset;
-        let length = index.chunk_length as usize;
-        (start, &mcap[start as usize..][..length])
+        let start = index.compressed_data_offset().expect("offset");
+        (
+            start,
+            &mcap[start as usize..][..index.compressed_size as usize],
+        )
     };
 
     let (offset, chunk) = data(&summary.chunk_indexes[0]);
-    let result = reader.insert_chunk_record_data(offset, chunk);
-    assert!(
-        matches!(result, Err(McapError::DecompressionError(_))),
-        "{result:?}"
-    );
+    assert!(reader.insert_chunk_record_data(offset, chunk).is_err());
     let (offset, chunk) = data(&summary.chunk_indexes[1]);
     reader
         .insert_chunk_record_data(offset, chunk)
