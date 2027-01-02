@@ -24,7 +24,8 @@ export class FileHandleReadable implements IReadable {
       throw new Error(`Read too large: offset ${offset}, length ${length}`);
     }
     if (length > this.#buffer.byteLength) {
-      this.#buffer = new ArrayBuffer(Number(length * 2n));
+      // Leave room to reuse the buffer for a longer read, unless that would take too much memory.
+      this.#buffer = new ArrayBuffer(Number(length > MAX_READ_LENGTH ? length : length * 2n));
     }
     const buffer = new Uint8Array(this.#buffer, 0, Number(length));
     let bytesRead = 0;
