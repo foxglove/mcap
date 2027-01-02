@@ -901,6 +901,63 @@ describe("McapWriter", () => {
     ]);
   });
 
+  it.each([
+    {
+      name: "writes a channel that is only in the summary section",
+      options: {},
+      messagesBefore: 0,
+      expected: ["Schema", "Channel", "Message"],
+    },
+    {
+      name: "writes the channel and its schema again without Statistics",
+      options: { useStatistics: false },
+      messagesBefore: 1,
+      expected: ["Schema", "Channel", "Message", "Schema", "Channel", "Message"],
+    },
+    {
+      name: "does not write a channel whose schema is missing from the summary section",
+      options: { repeatSchemas: false, useStatistics: false },
+      messagesBefore: 1,
+      expected: ["Schema", "Channel", "Message", "Message"],
+    },
+  ])("when appending, $name", async ({ options, messagesBefore, expected }) => {
+    const tempBuffer = new TempBuffer();
+    const writer = new McapWriter({ writable: tempBuffer, ...options });
+    await writer.start();
+    const schemaId = await writer.registerSchema({
+      name: "schema1",
+      encoding: "json",
+      data: new Uint8Array(),
+    });
+    const channelId = await writer.registerChannel({
+      topic: "channel1",
+      schemaId,
+      messageEncoding: "json",
+      metadata: new Map(),
+    });
+    const message = {
+      channelId,
+      sequence: 0,
+      logTime: 0n,
+      publishTime: 0n,
+      data: new Uint8Array(),
+    };
+    for (let i = 0; i < messagesBefore; i++) {
+      await writer.addMessage(message);
+    }
+    await writer.end();
+
+    const appendWriter = await McapWriter.InitializeForAppending(tempBuffer, {});
+    await appendWriter.addMessage(message);
+    await appendWriter.end();
+
+    const types = readAsMcapStream(tempBuffer.get()).map(({ type }) => type);
+    const dataSection = types.slice(0, types.indexOf("DataEnd"));
+    expect(dataSection.filter((type) => ["Schema", "Channel", "Message"].includes(type))).toEqual(
+      expected,
+    );
+  });
+
   it.each([true, false])(
     "respects data_section_crc present=%s when appending",
     async (useDataSectionCrc) => {
