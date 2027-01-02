@@ -167,6 +167,7 @@ async function compileMcapClass(): Promise<Mcap> {
 
 export default class KaitaiStructReaderTestRunner extends StreamedReadTestRunner {
   readonly name = "ksy-reader";
+  override readonly returnsRecordsBeforeError = false;
 
   supportsVariant(_variant: TestVariant): boolean {
     return true;

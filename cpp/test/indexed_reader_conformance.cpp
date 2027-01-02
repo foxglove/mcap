@@ -32,8 +32,9 @@ static void onProblem(const mcap::Status& problem) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    std::cerr << "Usage: " << argv[0] << " <input.mcap>\n";
+  const std::string readOrder = argc == 3 ? argv[2] : "";
+  if (readOrder != "file-order" && readOrder != "log-time-order") {
+    std::cerr << "Usage: " << argv[0] << " <input.mcap> <file-order|log-time-order>\n";
     return 1;
   }
 
@@ -61,7 +62,8 @@ int main(int argc, char** argv) {
     }
   }
   mcap::ReadMessageOptions options;
-  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.readOrder = readOrder == "file-order" ? mcap::ReadMessageOptions::ReadOrder::FileOrder
+                                                : mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
   for (const auto& msgView : reader.readMessages(onProblem, options)) {
     if (knownSchemas.find(msgView.schema->id) == knownSchemas.end()) {
       schemas.push_back(json::object({
@@ -99,9 +101,6 @@ int main(int argc, char** argv) {
                  })},
     }));
   }
-  if (hadProblem) {
-    return 1;
-  }
   auto statsRecord = reader.statistics();
   if (statsRecord != std::nullopt) {
     statistics.push_back(json::object({
@@ -126,5 +125,5 @@ int main(int argc, char** argv) {
     {"statistics", statistics},
   };
   std::cout << output.dump() << "\n";
-  return 0;
+  return hadProblem ? 1 : 0;
 }

@@ -20,8 +20,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut json_records: Vec<Value> = vec![];
     let mut buf: Vec<u8> = Vec::new();
+    let mut result = Ok(());
     while let Some(opcode) = reader.next_record(&mut buf).await {
-        let opcode = opcode?;
+        let opcode = match opcode {
+            Ok(opcode) => opcode,
+            Err(err) => {
+                result = Err(err.into());
+                break;
+            }
+        };
         if opcode != mcap::records::op::MESSAGE_INDEX {
             let parsed = mcap::parse_record(opcode, &buf[..])?;
             json_records.push(as_json(&parsed));
@@ -29,5 +36,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let out = json!({ "records": json_records });
     print!("{}", serde_json::to_string_pretty(&out).unwrap());
-    Ok(())
+    result
 }
