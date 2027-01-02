@@ -22,7 +22,7 @@ enum struct ReadSummaryMethod {
    * statistics. If the Summary section is not present or corrupt, a failure
    * Status is returned and the seeking indexes and summary statistics are not
    * populated. If the Summary section omits channels or schemas, later reads can
-   * stop at a message that needs them; use AllowFallbackScan for such files.
+   * stop at a message that needs them. ForceScan finds them.
    */
   NoFallbackScan,
   /**
