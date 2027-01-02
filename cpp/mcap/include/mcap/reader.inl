@@ -394,6 +394,7 @@ void McapReader::reset_() {
   dataEnd_ = EndOffset;
   parsedSummary_ = false;
   hasUnchunkedMessages_ = false;
+  scanStatus_ = Status();
 }
 
 Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& onProblem) {
@@ -412,6 +413,7 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
     if (status.ok()) {
       // Summary section parsing was successful
       parsed = true;
+      scanStatus_ = Status();
     } else if (method == ReadSummaryMethod::NoFallbackScan) {
       // No fallback allowed, fail immediately
       onProblem(status);
@@ -425,6 +427,10 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
       // Scanning failed, fail immediately
       onProblem(status);
       return status;
+    }
+    if (!scanStatus_.ok()) {
+      // The scan stopped early, e.g. because the file is truncated. What it found is still usable.
+      onProblem(scanStatus_);
     }
   }
 
@@ -503,11 +509,13 @@ Status McapReader::readSummarySection_(IReadable& reader) {
     readStatistics = true;
   };
 
-  while (typedReader.next()) {
-    const auto& status = typedReader.status();
-    if (!status.ok()) {
-      return status;
-    }
+  while (typedReader.next() && typedReader.status().ok()) {
+  }
+  // next() also returns false for a record that cannot be read
+  if (!typedReader.status().ok()) {
+    // An incomplete index would hide messages from later reads
+    chunkIndexes_.clear();
+    return typedReader.status();
   }
 
   dataEnd_ = summaryStart;
@@ -526,6 +534,8 @@ Status McapReader::readSummaryFromScan_(IReadable& reader) {
   chunkIndexes_.clear();
   hasUnchunkedMessages_ = false;
 
+  // An earlier summary may have moved this
+  dataEnd_ = reader.size() - internal::FooterLength;
   TypedRecordReader typedReader{reader, dataStart_, dataEnd_};
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
@@ -577,8 +587,14 @@ Status McapReader::readSummaryFromScan_(IReadable& reader) {
   while (!done && typedReader.next()) {
     const auto& status = typedReader.status();
     if (!status.ok()) {
+      // An incomplete index would hide messages from later reads
+      chunkIndexes_.clear();
       return status;
     }
+  }
+  scanStatus_ = typedReader.status();
+  if (!done && scanStatus_.ok()) {
+    scanStatus_ = Status{StatusCode::InvalidFile, "scan did not reach a DataEnd record"};
   }
 
   if (statistics.messageStartTime == EndOffset) {
@@ -1146,7 +1162,7 @@ Status McapReader::ParseAttachment(const Record& record, Attachment* attachment)
     return Status{StatusCode::InvalidRecord, msg};
   }
 
-  uint32_t offset = 0;
+  uint64_t offset = 0;
   // log_time
   if (auto status =
         internal::ParseUint64(record.data + offset, record.dataSize - offset, &attachment->logTime);
@@ -1167,14 +1183,14 @@ Status McapReader::ParseAttachment(const Record& record, Attachment* attachment)
       !status.ok()) {
     return status;
   }
-  offset += 4 + (uint32_t)(attachment->name.size());
+  offset += 4ULL + attachment->name.size();
   // media_type
   if (auto status = internal::ParseString(record.data + offset, record.dataSize - offset,
                                           &attachment->mediaType);
       !status.ok()) {
     return status;
   }
-  offset += 4 + (uint32_t)(attachment->mediaType.size());
+  offset += 4ULL + attachment->mediaType.size();
   // data_size
   if (auto status = internal::ParseUint64(record.data + offset, record.dataSize - offset,
                                           &attachment->dataSize);
@@ -1188,7 +1204,7 @@ Status McapReader::ParseAttachment(const Record& record, Attachment* attachment)
     return Status{StatusCode::InvalidRecord, msg};
   }
   attachment->data = record.data + offset;
-  offset += (uint32_t)(attachment->dataSize);
+  offset += attachment->dataSize;
   // crc
   if (auto status =
         internal::ParseUint32(record.data + offset, record.dataSize - offset, &attachment->crc);
@@ -1794,8 +1810,17 @@ void LinearMessageView::reportProblem(const Status& status) {
   onProblem_(status);
 }
 
+void LinearMessageView::reportScanProblem() {
+  if (!mcapReader_.scanStatus_.ok()) {
+    reportProblem(mcapReader_.scanStatus_);
+  }
+}
+
 LinearMessageView::Iterator LinearMessageView::begin() {
   if (dataStart_ == dataEnd_ || !mcapReader_.dataSource()) {
+    if (status_.ok()) {
+      reportScanProblem();
+    }
     return end();
   }
   return LinearMessageView::Iterator{*this};
@@ -1900,6 +1925,9 @@ void LinearMessageView::Iterator::Impl::increment() {
       }
 
       if (!found) {
+        if (status.ok()) {
+          view_.reportScanProblem();
+        }
         recordReader_ = std::nullopt;
         return;
       }
@@ -2221,6 +2249,10 @@ bool IndexedMessageReader::next() {
       onMessage_(message, readMessageJob.offset);
       return true;
     }
+  }
+  if (status_.ok()) {
+    // If the scan for the summary stopped early, messages after that point may be missing.
+    status_ = mcapReader_.scanStatus_;
   }
   return false;
 }

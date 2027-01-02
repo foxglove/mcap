@@ -1,6 +1,6 @@
 import time
 from io import BufferedWriter
-from typing import IO, Any, Dict, Optional, Union
+from typing import IO, Any, Dict, Optional, Tuple, Union
 
 from mcap.exceptions import McapError
 from mcap.records import Schema
@@ -37,8 +37,9 @@ class Writer:
             compression=compression,
             enable_crcs=enable_crcs,
         )
+        self._schemas: Dict[Tuple[str, str], Schema] = {}
         self._encoders: Dict[int, EncoderFunction] = {}
-        self._channel_ids: Dict[str, int] = {}
+        self._channel_ids: Dict[Tuple[str, int], int] = {}
         self._writer.start(profile="ros2", library=_library_identifier())
         self._finished = False
 
@@ -49,14 +50,26 @@ class Writer:
             self._finished = True
 
     def register_msgdef(self, datatype: str, msgdef_text: str) -> Schema:
-        """Write a Schema record for a ROS2 message definition."""
-        msgdef_data = msgdef_text.encode()
-        schema_id = self._writer.register_schema(
-            datatype, SchemaEncoding.ROS2, msgdef_data
-        )
-        return Schema(
-            id=schema_id, name=datatype, encoding=SchemaEncoding.ROS2, data=msgdef_data
-        )
+        """
+        Register a ROS2 message definition, for use with :meth:`write_message`.
+
+        Registering the same datatype and definition again returns the existing schema.
+        """
+        schema_key = (datatype, msgdef_text)
+        schema = self._schemas.get(schema_key)
+        if schema is None:
+            msgdef_data = msgdef_text.encode()
+            schema_id = self._writer.register_schema(
+                datatype, SchemaEncoding.ROS2, msgdef_data
+            )
+            schema = Schema(
+                id=schema_id,
+                name=datatype,
+                encoding=SchemaEncoding.ROS2,
+                data=msgdef_data,
+            )
+            self._schemas[schema_key] = schema
+        return schema
 
     def write_message(
         self,
@@ -68,9 +81,11 @@ class Writer:
         sequence: int = 0,
     ):
         """
-        Write a ROS2 Message record, automatically registering a channel as needed.
+        Write a ROS2 Message record, automatically registering a channel as needed. Each schema
+        written to a topic gets its own channel.
 
         :param topic: The topic of the message.
+        :param schema: The schema of the message, as returned by :meth:`register_msgdef`.
         :param message: The message to write.
         :param log_time: The time at which the message was logged as a nanosecond UNIX timestamp.
             Will default to the current time if not specified.
@@ -93,14 +108,15 @@ class Writer:
             encoder = type_dict[schema.name]
             self._encoders[schema.id] = encoder
 
-        if topic not in self._channel_ids:
+        channel_key = (topic, schema.id)
+        channel_id = self._channel_ids.get(channel_key)
+        if channel_id is None:
             channel_id = self._writer.register_channel(
                 topic=topic,
                 message_encoding="cdr",
                 schema_id=schema.id,
             )
-            self._channel_ids[topic] = channel_id
-        channel_id = self._channel_ids[topic]
+            self._channel_ids[channel_key] = channel_id
 
         data = encoder(message)
 

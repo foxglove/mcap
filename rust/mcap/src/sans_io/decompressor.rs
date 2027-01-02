@@ -116,6 +116,15 @@ impl Decompressors {
             Some(i) => self.0[i].as_mut(),
             None => return Err(McapError::UnsupportedCompression(name.into())),
         };
+        // The size comes from the file, so check it before allocating.
+        if let Some(ratio) = max_compression_ratio(name) {
+            if uncompressed_size / ratio > src.len() {
+                return Err(McapError::DecompressionError(format!(
+                    "{} bytes of {name} data cannot decompress to {uncompressed_size} bytes",
+                    src.len()
+                )));
+            }
+        }
         dst.clear();
         dst.resize(uncompressed_size, 0);
         decompressor
@@ -151,6 +160,17 @@ impl Decompressors {
         self.0
             .iter()
             .position(|decompressor| decompressor.name() == name)
+    }
+}
+
+/// The most bytes that one compressed byte can decompress to, for the formats in the MCAP spec.
+fn max_compression_ratio(compression: &str) -> Option<usize> {
+    match compression {
+        // A non-empty block takes at least 4 bytes and holds at most 128 KiB.
+        "zstd" => Some(128 * 1024 / 4),
+        // Each byte of a match length adds at most 255 bytes.
+        "lz4" => Some(255),
+        _ => None,
     }
 }
 
@@ -199,4 +219,45 @@ pub(crate) fn check_decompress_result(
 
 pub(crate) fn no_progress_error() -> McapError {
     McapError::DecompressionError("decompressor made no progress".into())
+}
+
+#[cfg(all(test, feature = "zstd", feature = "lz4"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_impossible_uncompressed_size_is_rejected_before_it_is_allocated() {
+        for name in ["zstd", "lz4"] {
+            for size in [usize::MAX / 2, usize::MAX] {
+                let mut dst = Vec::new();
+                let err = Decompressors::builtin()
+                    .decompress_chunk(name, &[0; 100], &mut dst, size)
+                    .unwrap_err();
+                assert!(matches!(err, McapError::DecompressionError(_)), "{err:?}");
+                assert_eq!(dst.capacity(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_most_compressible_chunks_still_decompress() {
+        // Zeros come close to the highest ratio that each format allows.
+        let data = vec![0; 32 << 20];
+        let mut encoder = lz4::EncoderBuilder::new()
+            .level(12)
+            .build(Vec::new())
+            .unwrap();
+        std::io::Write::write_all(&mut encoder, &data).unwrap();
+        let chunks = [
+            ("lz4", encoder.finish().0),
+            ("zstd", zstd::encode_all(&data[..], 19).unwrap()),
+        ];
+        for (name, compressed) in chunks {
+            let mut dst = Vec::new();
+            Decompressors::builtin()
+                .decompress_chunk(name, &compressed, &mut dst, data.len())
+                .unwrap();
+            assert!(dst == data, "{name}");
+        }
+    }
 }
