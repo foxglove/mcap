@@ -125,6 +125,48 @@ def test_record_size_limit_without_indexes(method: str):
         list(getattr(SeekingReader(BytesIO(data), record_size_limit=100), method)())
 
 
+@pytest.fixture
+def indexed_recording() -> Tuple[bytes, int]:
+    data = _write(index_types=IndexType.ALL, records=0, size=256)
+    summary = SeekingReader(BytesIO(data)).get_summary()
+    assert summary is not None and len(summary.chunk_indexes) == 1
+    # A record's length excludes its opcode and eight-byte length prefix.
+    return data, summary.chunk_indexes[0].chunk_length - 9
+
+
+@pytest.mark.parametrize(
+    "log_time_order,reverse", [(True, False), (False, False), (True, True)]
+)
+def test_indexed_chunk_respects_record_size_limit(
+    indexed_recording: Tuple[bytes, int], log_time_order: bool, reverse: bool
+) -> None:
+    data, record_length = indexed_recording
+    limit = record_length - 1
+    stream = _CountingStream(data)
+    reader = SeekingReader(stream, record_size_limit=limit)
+    summary = reader.get_summary()
+    assert summary is not None
+    stream.reads.clear()
+    with pytest.raises(
+        RecordLengthLimitExceeded,
+        match=f"CHUNK record has length {record_length} that exceeds limit {limit}",
+    ):
+        list(reader.iter_messages(log_time_order=log_time_order, reverse=reverse))
+    assert _chunk_bytes_read(stream, summary) == 0
+
+
+@pytest.mark.parametrize("use_limit", [False, True])
+def test_indexed_chunk_at_limit_or_without_limit(
+    indexed_recording: Tuple[bytes, int], use_limit: bool
+) -> None:
+    data, record_length = indexed_recording
+    limit = record_length if use_limit else None
+    reader = SeekingReader(BytesIO(data), record_size_limit=limit)
+    messages = list(reader.iter_messages())
+    assert len(messages) == 4
+    assert all(message.data == MESSAGE_DATA * 256 for _, _, message in messages)
+
+
 def _big_chunks(index_types: IndexType, statistics: bool = True) -> bytes:
     out = BytesIO()
     writer = Writer(

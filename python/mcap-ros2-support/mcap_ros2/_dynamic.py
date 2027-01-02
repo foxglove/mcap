@@ -168,6 +168,13 @@ TimeDefinition = MessageSpecification(
     [],
 )
 
+DurationDefinition = MessageSpecification(
+    "builtin_interfaces",
+    "Duration",
+    [Field(Type("int32"), "sec"), Field(Type("uint32"), "nanosec")],
+    [],
+)
+
 
 def generate_dynamic(schema_name: str, schema_text: str) -> Dict[str, DecoderFunction]:
     """Convert a ROS2 concatenated message definition into a dictionary of message parsers.
@@ -180,7 +187,7 @@ def generate_dynamic(schema_name: str, schema_text: str) -> Dict[str, DecoderFun
     """
     msgdefs: Dict[str, MessageSpecification] = {
         "builtin_interfaces/Time": TimeDefinition,
-        "builtin_interfaces/Duration": TimeDefinition,
+        "builtin_interfaces/Duration": DurationDefinition,
     }
     decoders: Dict[str, DecoderFunction] = {}
 
@@ -209,7 +216,7 @@ def serialize_dynamic(schema_name: str, schema_text: str) -> Dict[str, EncoderFu
     """
     msgdefs: Dict[str, MessageSpecification] = {
         "builtin_interfaces/Time": TimeDefinition,
-        "builtin_interfaces/Duration": TimeDefinition,
+        "builtin_interfaces/Duration": DurationDefinition,
     }
     encoders: Dict[str, EncoderFunction] = {}
 
@@ -686,9 +693,9 @@ def _get_property(obj: Any, name: str) -> Any:
         return obj[name]
     except (KeyError, TypeError):
         pass
-    if hasattr(obj, name):
-        return getattr(obj, name)
-    return None
+    value = getattr(obj, name, None)
+    # Skip methods, such as dict.items when a dict message has no "items" key
+    return None if callable(value) else value
 
 
 def _coerce_value(
@@ -709,6 +716,9 @@ def _coerce_value(
             if value is not None
             else default_value if default_value is not None else 0.0
         )
+    elif type_name == "byte" and isinstance(value, (bytes, bytearray)):
+        # rclpy represents a byte as a bytes object of length 1
+        return ord(value)
     elif type_name in INT_TYPES:
         return (
             int(value)

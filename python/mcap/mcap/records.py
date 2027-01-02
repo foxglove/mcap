@@ -5,6 +5,7 @@ from itertools import chain
 from typing import Dict, List, Tuple
 
 from .data_stream import ReadDataStream, RecordBuilder
+from .exceptions import McapError
 from .opcode import Opcode
 
 # A message record header: opcode, length, channel id, sequence, log time, publish time.
@@ -35,7 +36,7 @@ class Attachment(McapRecord):
         builder.write8(self.create_time)
         builder.write_prefixed_string(self.name)
         builder.write_prefixed_string(self.media_type)
-        builder.write8(len(self.data))
+        builder.write8(memoryview(self.data).nbytes)  # cspell:disable-line
         builder.write(self.data)
         builder.write4(0)  # crc
         builder.finish_record()
@@ -140,6 +141,8 @@ class Channel(McapRecord):
             key = stream.read_prefixed_string()
             value = stream.read_prefixed_string()
             metadata[key] = value
+        if stream.count != metadata_end:
+            raise McapError("channel metadata exceeds its declared length")
         return Channel(
             id=id,
             topic=topic,
@@ -230,6 +233,8 @@ class ChunkIndex(McapRecord):
             channel_id = stream.read2()
             channel_offset = stream.read8()
             message_index_offsets[channel_id] = channel_offset
+        if stream.count != offsets_end:
+            raise McapError("message index offsets exceed their declared length")
         message_index_length = stream.read8()
         compression = stream.read_prefixed_string()
         compressed_size = stream.read8()
@@ -363,6 +368,8 @@ class MessageIndex(McapRecord):
             timestamp = stream.read8()
             offset = stream.read8()
             entries.append((timestamp, offset))
+        if stream.count != records_end:
+            raise McapError("message index records exceed their declared length")
         return MessageIndex(channel_id, entries)
 
 
@@ -395,6 +402,8 @@ class Metadata(McapRecord):
             key = stream.read_prefixed_string()
             value = stream.read_prefixed_string()
             metadata[key] = value
+        if stream.count != metadata_end:
+            raise McapError("metadata exceeds its declared length")
         return Metadata(name=name, metadata=metadata)
 
 
@@ -431,7 +440,7 @@ class Schema(McapRecord):
         stream.write2(self.id)
         stream.write_prefixed_string(self.name)
         stream.write_prefixed_string(self.encoding)
-        stream.write4(len(self.data))
+        stream.write4(memoryview(self.data).nbytes)  # cspell:disable-line
         stream.write(self.data)
         stream.finish_record()
 
@@ -490,6 +499,8 @@ class Statistics(McapRecord):
             channel_id = stream.read2()
             channel_message_count = stream.read8()
             message_counts[channel_id] = channel_message_count
+        if stream.count != counts_end:
+            raise McapError("channel message counts exceed their declared length")
         return Statistics(
             attachment_count=attachment_count,
             channel_count=channel_count,

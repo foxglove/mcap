@@ -38,11 +38,12 @@ class MessageIndexCursor: Comparable {
   }
 
   static func == (lhs: MessageIndexCursor, rhs: MessageIndexCursor) -> Bool {
-    lhs.records[lhs.index].logTime == rhs.records[rhs.index].logTime
+    lhs.records[lhs.index] == rhs.records[rhs.index]
   }
 
+  /// Orders by log time, then by offset in the chunk, so that messages with the same log time are read in file order.
   static func < (lhs: MessageIndexCursor, rhs: MessageIndexCursor) -> Bool {
-    lhs.records[lhs.index].logTime < rhs.records[rhs.index].logTime
+    lhs.records[lhs.index] < rhs.records[rhs.index]
   }
 }
 
@@ -87,24 +88,37 @@ class ChunkCursor: Comparable {
     messageIndexCursors != nil
   }
 
-  func loadMessageIndexes(_ readable: IRandomAccessReadable) throws {
+  /**
+   Find the messages to read from the chunk.
+   - Parameter loadChunkData: Returns the chunk's uncompressed records. It is called only when the
+     chunk has no Message Index records, to find the messages by scanning the chunk.
+   */
+  func loadMessageIndexes(_ readable: IRandomAccessReadable, loadChunkData: () throws -> Data) throws {
     var messageIndexCursors = Heap<MessageIndexCursor>()
     defer {
       self.messageIndexCursors = messageIndexCursors
     }
 
-    guard let messageIndexStart = chunkIndex.messageIndexOffsets.values.min() else {
-      return
+    let nextRecord: () throws -> Record?
+    if chunkIndex.messageIndexLength > 0, let messageIndexStart = chunkIndex.messageIndexOffsets.values.min() {
+      let messageIndexes = try readable.checkedRead(offset: messageIndexStart, length: chunkIndex.messageIndexLength)
+      let reader = RecordReader(messageIndexes)
+      nextRecord = { try reader.nextRecord() }
+    } else {
+      var messageIndexes = try Self.scanForMessages(loadChunkData()).makeIterator()
+      nextRecord = { messageIndexes.next() }
     }
-    let messageIndexes = try readable.checkedRead(offset: messageIndexStart, length: chunkIndex.messageIndexLength)
-    let reader = RecordReader(messageIndexes)
-    while let record = try reader.nextRecord() {
+    while let record = try nextRecord() {
       switch record {
       case let record as MessageIndex:
         guard relevantChannels?.contains(record.channelID) ?? true else {
           continue
         }
-        let records = record.records.sorted { $0.logTime < $1.logTime }
+        var records = record.records.sorted { $0 < $1 }
+        if let endTime = endTime {
+          // Drop the messages after the end of the time range.
+          records.removeSubrange(records.partitioningIndex { $0.logTime > endTime }...)
+        }
         let startIndex: Int
         if let startTime = startTime {
           startIndex = records.partitioningIndex { $0.logTime >= startTime }
@@ -114,14 +128,49 @@ class ChunkCursor: Comparable {
         if startIndex >= records.count {
           continue
         }
-        if let endTime = endTime, records[startIndex].logTime > endTime {
-          continue
-        }
 
         messageIndexCursors.insert(MessageIndexCursor(channelID: record.channelID, index: startIndex, records: records))
       default: break
       }
     }
+  }
+
+  /**
+   Build the Message Index records for a chunk that has none, from its uncompressed records.
+   - Returns: One record for each channel with a message in the chunk, in order of first appearance.
+   */
+  private static func scanForMessages(_ chunkData: Data) throws -> [MessageIndex] {
+    var messageIndexes: [MessageIndex] = []
+    var positionsByChannel: [ChannelID: Int] = [:]
+    try chunkData.withUnsafeBytes { buffer in
+      var offset = 0
+      while offset < buffer.count {
+        let recordOffset = UInt64(offset)
+        let opcode = try buffer.read(littleEndian: UInt8.self, from: &offset)
+        let length = try buffer.read(littleEndian: UInt64.self, from: &offset)
+        guard length <= UInt64(buffer.count - offset) else {
+          throw MCAPReadError.readBeyondBounds(offset: UInt64(offset), length: length)
+        }
+        defer {
+          offset += Int(length)
+        }
+        guard opcode == Opcode.message.rawValue else {
+          continue
+        }
+        let fields = UnsafeRawBufferPointer(rebasing: buffer[offset ..< offset + Int(length)])
+        var fieldOffset = 0
+        let channelID = try fields.read(littleEndian: ChannelID.self, from: &fieldOffset)
+        _ = try fields.read(littleEndian: UInt32.self, from: &fieldOffset) // sequence
+        let logTime = try fields.read(littleEndian: Timestamp.self, from: &fieldOffset)
+        if let position = positionsByChannel[channelID] {
+          messageIndexes[position].records.append((logTime: logTime, offset: recordOffset))
+        } else {
+          positionsByChannel[channelID] = messageIndexes.count
+          messageIndexes.append(MessageIndex(channelID: channelID, records: [(logTime: logTime, offset: recordOffset)]))
+        }
+      }
+    }
+    return messageIndexes
   }
 
   var hasMoreMessages: Bool {
@@ -211,6 +260,10 @@ public class MCAPRandomAccessReader {
       let headerLength = try magicAndHeader.withUnsafeBytes {
         try $0.read(littleEndian: UInt64.self, from: &offset)
       }
+      // The length comes from the file. Adding it to the offset unchecked would trap on overflow.
+      guard headerLength <= readableSize, UInt64(offset) <= readableSize - headerLength else {
+        throw MCAPReadError.readBeyondBounds(offset: UInt64(offset), length: headerLength)
+      }
       magicAndHeaderLength = UInt64(offset) + headerLength
       let headerData = try readable.checkedRead(offset: UInt64(offset), length: headerLength)
       header = try Header.deserializingFields(from: headerData)
@@ -243,6 +296,10 @@ public class MCAPRandomAccessReader {
 
     if footer.summaryStart == 0 {
       throw MCAPReadError.missingSummary
+    }
+    // The summary ends where the footer starts. A summary start past that would trap in the subtraction below.
+    guard footer.summaryStart <= footerOffset else {
+      throw MCAPReadError.readBeyondBounds(offset: footer.summaryStart, length: 0)
     }
 
     // Read summary
@@ -322,6 +379,10 @@ public class MCAPRandomAccessReader {
      read with no lower time bound.
    - Parameter endTime: Upper bound on ``Message/logTime`` (inclusive). If `nil`, messages will be
      read with no upper time bound.
+
+   Only messages in indexed chunks are read. If the file's statistics count messages but there are no chunk
+   indexes, for example because the file was written without chunks, ``MessageIterator/next()`` throws
+   ``MCAPReadError/missingSummary``. Use ``MCAPStreamedReader`` to read such a file.
    */
   public func messageIterator(
     topics: [String]? = nil,
@@ -346,6 +407,9 @@ public class MCAPRandomAccessReader {
         relevantChannels = Set(reader.channelsById.lazy.filter { topics.contains($1.topic) }.map(\.key))
       }
       chunkCursors = Heap<ChunkCursor>(reader.chunkIndexes.compactMap {
+        if relevantChannels?.isEmpty == true {
+          return nil
+        }
         if let startTime = startTime, $0.messageEndTime < startTime {
           return nil
         }
@@ -356,30 +420,39 @@ public class MCAPRandomAccessReader {
       })
     }
 
+    /// Returns a chunk's uncompressed records, which are kept until the last message is read from the chunk.
+    private func loadChunkData(_ chunkIndex: ChunkIndex) throws -> Data {
+      if let data = chunkDataByStartOffset[chunkIndex.chunkStartOffset] {
+        return data
+      }
+      let data = try reader.loadChunkData(chunkIndex)
+      chunkDataByStartOffset[chunkIndex.chunkStartOffset] = data
+      return data
+    }
+
     /**
      Retrieve the next message from the file.
      - Returns: A ``Message``, or `nil` if reading is complete.
      - Throws: Any error encountered during reading, decompression, or parsing.
      */
     public func next() throws -> Message? {
+      if reader.chunkIndexes.isEmpty, let statistics = reader.statistics, statistics.messageCount > 0 {
+        throw MCAPReadError.missingSummary
+      }
       var minCursor = chunkCursors.popMin()
       while let cursor = minCursor, !cursor.hasMessageIndexes {
-        try cursor.loadMessageIndexes(reader.readable)
+        try cursor.loadMessageIndexes(reader.readable) { try loadChunkData(cursor.chunkIndex) }
         if cursor.hasMoreMessages {
           chunkCursors.insert(cursor)
+        } else {
+          chunkDataByStartOffset[cursor.chunkIndex.chunkStartOffset] = nil
         }
         minCursor = chunkCursors.popMin()
       }
       guard let minCursor = minCursor else {
         return nil
       }
-      let chunkData: Data
-      if let data = chunkDataByStartOffset[minCursor.chunkIndex.chunkStartOffset] {
-        chunkData = data
-      } else {
-        chunkData = try reader.loadChunkData(minCursor.chunkIndex)
-        chunkDataByStartOffset[minCursor.chunkIndex.chunkStartOffset] = chunkData
-      }
+      let chunkData = try loadChunkData(minCursor.chunkIndex)
 
       let (logTime: _, offset) = minCursor.popMessage()
       if offset >= chunkData.count {

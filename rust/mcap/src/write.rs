@@ -549,7 +549,7 @@ impl<W: Write + Seek> Writer<W> {
             self.next_schema_id += 1;
         }
         let id = self.next_schema_id;
-        self.next_schema_id += 1;
+        self.next_schema_id = self.next_schema_id.saturating_add(1);
         self.write_schema(Schema {
             id,
             name: name.into(),
@@ -685,7 +685,7 @@ impl<W: Write + Seek> Writer<W> {
             self.next_channel_id += 1;
         }
         let id = self.next_channel_id;
-        self.next_channel_id += 1;
+        self.next_channel_id = self.next_channel_id.saturating_add(1);
         self.write_channel(records::Channel {
             id,
             schema_id,
@@ -1733,7 +1733,7 @@ impl<W: Write + Seek> ChunkWriter<W> {
                 Ok(offsets) => offsets,
                 Err(err) => return Err((sink.inner, err)),
             };
-        let sink = CountingCrcWriter::new(sink, calculate_chunk_crcs);
+        let sink = CountingCrcWriter::new(sink, pre_chunk_crc.is_some());
 
         let compressor = match compression {
             #[cfg(feature = "zstd")]
@@ -2211,6 +2211,43 @@ mod tests {
             panic!("should not be able to add another channel");
         };
         assert!(matches!(too_many, McapError::TooManySchemas));
+    }
+
+    #[test]
+    fn add_schema_allocates_u16_max_without_overflow() {
+        let mut writer = WriteOptions::new()
+            .use_chunks(false)
+            .create(Cursor::new(Vec::new()))
+            .expect("failed to construct writer");
+        for expected_id in 1..=u16::MAX {
+            let id = writer
+                .add_schema(&format!("s{expected_id}"), "jsonschema", &[])
+                .expect("could not add schema");
+            assert_eq!(id, expected_id);
+        }
+        let err = writer
+            .add_schema("overflow", "jsonschema", &[])
+            .expect_err("should not allocate past u16::MAX");
+        assert_matches!(err, McapError::TooManySchemas);
+    }
+
+    #[test]
+    fn add_channel_allocates_u16_max_without_overflow() {
+        let mut writer = WriteOptions::new()
+            .use_chunks(false)
+            .create(Cursor::new(Vec::new()))
+            .expect("failed to construct writer");
+        let metadata = BTreeMap::new();
+        for expected_id in 1..=u16::MAX {
+            let id = writer
+                .add_channel(0, &format!("t{expected_id}"), "json", &metadata)
+                .expect("could not add channel");
+            assert_eq!(id, expected_id);
+        }
+        let err = writer
+            .add_channel(0, "overflow", "json", &metadata)
+            .expect_err("should not allocate past u16::MAX");
+        assert_matches!(err, McapError::TooManyChannels);
     }
 
     #[test]

@@ -37,9 +37,6 @@ export default class SwiftIndexedReaderTestRunner extends IndexedReadTestRunner 
     if (!features.has(TestFeatures.UseRepeatedSchemas)) {
       return false;
     }
-    if (!features.has(TestFeatures.UseMessageIndex)) {
-      return false;
-    }
     return true;
   }
 }

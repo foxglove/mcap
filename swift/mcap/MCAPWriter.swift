@@ -318,7 +318,8 @@ public final class MCAPWriter {
     }
 
     var summaryOffsetStart: UInt64 = 0
-    if options.useSummaryOffsets {
+    // With no summary records, every group is empty and needs no offset.
+    if options.useSummaryOffsets, _position() != summaryStart {
       summaryOffsetStart = _position()
       for record in summaryOffsets {
         record.serialize(to: &buffer)

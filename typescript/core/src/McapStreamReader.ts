@@ -306,6 +306,11 @@ export default class McapStreamReader {
             }
             buffer = decompress(buffer, record.uncompressedSize);
           }
+          if (BigInt(buffer.byteLength) !== record.uncompressedSize) {
+            throw this.#errorWithLibrary(
+              `Incorrect chunk uncompressed size ${buffer.byteLength} (expected ${record.uncompressedSize})`,
+            );
+          }
           if (this.#validateCrcs && record.uncompressedCrc !== 0) {
             const chunkCrc = crc32(buffer);
             if (chunkCrc !== record.uncompressedCrc) {

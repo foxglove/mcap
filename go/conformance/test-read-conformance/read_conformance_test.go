@@ -19,6 +19,9 @@ func TestLexerConformance(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		if info.IsDir() && info.Name() == "Malformed" {
+			return filepath.SkipDir
+		}
 		if !info.IsDir() && filepath.Ext(path) == ".mcap" {
 			inputs = append(inputs, path)
 		}

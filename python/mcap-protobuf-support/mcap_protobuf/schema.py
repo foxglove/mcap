@@ -1,19 +1,30 @@
-from typing import Any, Set
+from typing import Any, Set, Tuple
 
 from google.protobuf.descriptor import FileDescriptor
 from google.protobuf.descriptor_pb2 import FileDescriptorSet
 
+from mcap.well_known import SchemaEncoding
 from mcap.writer import Writer as McapWriter
 
 
 def register_schema(writer: McapWriter, message_class: Any):
-    file_descriptor_set = build_file_descriptor_set(message_class=message_class)
+    schema_id, _ = register_schema_with_data(writer, message_class)
+    return schema_id
 
-    return writer.register_schema(
+
+def register_schema_with_data(
+    writer: McapWriter, message_class: Any
+) -> Tuple[int, bytes]:
+    """Registers the schema for ``message_class`` and returns the schema id together
+    with the serialized ``FileDescriptorSet`` that was written as the schema data.
+    """
+    data = build_file_descriptor_set(message_class=message_class).SerializeToString()
+    schema_id = writer.register_schema(
         name=message_class.DESCRIPTOR.full_name,
-        encoding="protobuf",
-        data=file_descriptor_set.SerializeToString(),
+        encoding=SchemaEncoding.Protobuf,
+        data=data,
     )
+    return schema_id, data
 
 
 def build_file_descriptor_set(message_class: Any) -> FileDescriptorSet:

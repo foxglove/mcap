@@ -430,7 +430,7 @@ describe("McapStreamReader", () => {
         ...record(Opcode.CHUNK, [
           ...uint64LE(0n), // start_time
           ...uint64LE(0n), // end_time
-          ...uint64LE(0n), // decompressed size
+          ...uint64LE(BigInt(message.byteLength)), // decompressed size
           ...uint32LE(crc32(message)), // decompressed crc32
           ...string(""), // compression
           ...uint64LE(BigInt(message.byteLength)),
@@ -581,7 +581,7 @@ describe("McapStreamReader", () => {
         ...record(Opcode.CHUNK, [
           ...uint64LE(0n), // start_time
           ...uint64LE(0n), // end_time
-          ...uint64LE(0n), // decompressed size
+          ...uint64LE(BigInt(channel.byteLength)), // decompressed size
           ...uint32LE(crc32(channel)), // decompressed crc32
           ...string(compressed ? "xyz" : ""), // compression
           ...uint64LE(BigInt(payload.byteLength)),
@@ -666,7 +666,7 @@ describe("McapStreamReader", () => {
                 ? record(Opcode.CHUNK, [
                     ...uint64LE(0n), // start_time
                     ...uint64LE(0n), // end_time
-                    ...uint64LE(0n), // decompressed size
+                    ...uint64LE(BigInt(channel.byteLength + channel2.byteLength)), // decompressed size
                     ...uint32LE(crc32(new Uint8Array([...channel, ...channel2]))), // decompressed crc32
                     ...string(""), // compression
                     ...uint64LE(BigInt(channel.byteLength + channel2.byteLength)),
@@ -677,7 +677,7 @@ describe("McapStreamReader", () => {
                     ...record(Opcode.CHUNK, [
                       ...uint64LE(0n), // start_time
                       ...uint64LE(0n), // end_time
-                      ...uint64LE(0n), // decompressed size
+                      ...uint64LE(BigInt(channel.byteLength)), // decompressed size
                       ...uint32LE(crc32(new Uint8Array(channel))), // decompressed crc32
                       ...string(""), // compression
                       ...uint64LE(BigInt(channel.byteLength)),
@@ -686,7 +686,7 @@ describe("McapStreamReader", () => {
                     ...record(Opcode.CHUNK, [
                       ...uint64LE(0n), // start_time
                       ...uint64LE(0n), // end_time
-                      ...uint64LE(0n), // decompressed size
+                      ...uint64LE(BigInt(channel2.byteLength)), // decompressed size
                       ...uint32LE(crc32(new Uint8Array(channel2))), // decompressed crc32
                       ...string(""), // compression
                       ...uint64LE(BigInt(channel2.byteLength)),
@@ -934,6 +934,40 @@ describe("McapStreamReader", () => {
     expect(reader.nextRecord()).toBeUndefined();
   });
 
+  it("keeps the data of a record with an unknown opcode after more data is appended", () => {
+    const reader = new McapStreamReader();
+    reader.append(
+      new Uint8Array([
+        ...MCAP_MAGIC,
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- deliberately unknown opcode
+        ...record(0x80 as Opcode, [1, 2, 3, 4]),
+      ]),
+    );
+    const unknownRecord = reader.nextRecord();
+    expect(unknownRecord).toEqual({
+      type: "Unknown",
+      opcode: 0x80,
+      data: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(reader.nextRecord()).toBeUndefined();
+
+    // The first record has been consumed, so the reader moves this record to the start of its
+    // buffer, over the bytes of the first one.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- deliberately unknown opcode
+    reader.append(record(0x81 as Opcode, new Array<number>(16).fill(0xff)));
+    expect(reader.nextRecord()).toEqual({
+      type: "Unknown",
+      opcode: 0x81,
+      data: new Uint8Array(16).fill(0xff),
+    });
+
+    expect(unknownRecord).toEqual({
+      type: "Unknown",
+      opcode: 0x80,
+      data: new Uint8Array([1, 2, 3, 4]),
+    });
+  });
+
   it.each([false, true])(
     "emits raw chunks without expanding or validating them when emitChunks is set (includeChunks=%s)",
     (includeChunks) => {
@@ -1004,6 +1038,65 @@ describe("McapStreamReader", () => {
         summaryCrc: 0,
       });
       expect(reader.done()).toBe(true);
+    },
+  );
+
+  it.each([
+    { label: "uncompressed, declared too large", compression: "", delta: 16n, emptyPayload: false },
+    { label: "uncompressed, declared too small", compression: "", delta: -1n, emptyPayload: false },
+    {
+      label: "compressed, decompressed shorter than declared",
+      compression: "xyz",
+      delta: 16n,
+      emptyPayload: false,
+    },
+    {
+      label: "compressed, decompressed longer than declared",
+      compression: "xyz",
+      delta: -1n,
+      emptyPayload: false,
+    },
+    {
+      label: "empty compressed chunk with non-zero uncompressedSize",
+      compression: "lz4",
+      delta: 16n,
+      emptyPayload: true,
+    },
+  ])(
+    "rejects chunk with mismatched uncompressedSize ($label)",
+    ({ compression, delta, emptyPayload }) => {
+      const channel = record(Opcode.CHANNEL, [
+        ...uint16LE(1), // channel id
+        ...uint16LE(0), // schema id
+        ...string("myTopic"), // topic
+        ...string("plain/text"), // message encoding
+        ...keyValues(string, string, []), // user data
+      ]);
+      const records = emptyPayload
+        ? new Uint8Array()
+        : compression !== ""
+          ? new TextEncoder().encode("compressed")
+          : channel;
+      const uncompressedSize = emptyPayload ? delta : BigInt(channel.byteLength) + delta;
+      const reader = new McapStreamReader(
+        compression === "xyz" ? { decompressHandlers: { xyz: () => channel } } : undefined,
+      );
+      reader.append(
+        new Uint8Array([
+          ...MCAP_MAGIC,
+          ...record(Opcode.CHUNK, [
+            ...uint64LE(0n), // start_time
+            ...uint64LE(0n), // end_time
+            ...uint64LE(uncompressedSize), // decompressed size
+            ...uint32LE(0), // decompressed crc32
+            ...string(compression), // compression
+            ...uint64LE(BigInt(records.byteLength)),
+            ...records,
+          ]),
+          ...MCAP_MAGIC,
+        ]),
+      );
+      expect(() => reader.nextRecord()).toThrow(/Incorrect chunk uncompressed size/);
     },
   );
 });

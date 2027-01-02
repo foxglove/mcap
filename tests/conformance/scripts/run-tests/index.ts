@@ -23,6 +23,7 @@ import type {
 } from "./types.ts";
 import { splitMcapRecords } from "../../util/splitMcapRecords.ts";
 import generateTestVariants from "../../variants/generateTestVariants.ts";
+import malformedFiles from "../../variants/malformedFiles.ts";
 
 type TestOptions = {
   dataDir: string;
@@ -104,6 +105,49 @@ async function runReaderTest(
     }
   }
 
+  return { foundAnyTests, hadError };
+}
+
+/** Returns true if `error` means anything other than a conformance program reporting an error. */
+function isUnexpectedError(error: unknown): boolean {
+  if (error instanceof SyntaxError) {
+    // The program succeeded, but its output is not valid JSON.
+    return true;
+  }
+  // `exec` sets both of these. Readers that run in this process throw other errors.
+  return error instanceof Error && "signal" in error && "code" in error && error.code !== 1;
+}
+
+/** Checks that the reader reports an error for each damaged file. */
+async function runMalformedFileTest(
+  runner: StreamedReadTestRunner | IndexedReadTestRunner,
+  options: TestOptions,
+): Promise<{ foundAnyTests: boolean; hadError: boolean }> {
+  const kind = runner instanceof StreamedReadTestRunner ? "streamed" : "indexed";
+  let foundAnyTests = false;
+  let hadError = false;
+  for (const { name, readers } of malformedFiles) {
+    if (options.testRegex && !options.testRegex.test(name)) {
+      continue;
+    }
+    if (readers !== "all" && readers !== kind) {
+      continue;
+    }
+    foundAnyTests = true;
+    const filePath = path.join(options.dataDir, "Malformed", `${name}.mcap`);
+    console.log("  testing", filePath);
+    await fs.access(filePath);
+    try {
+      await runner.runReadTest(filePath);
+      console.error(`Error: no error reported for ${filePath}`);
+      hadError = true;
+    } catch (error) {
+      if (isUnexpectedError(error)) {
+        console.error(`Error: unexpected failure on ${filePath}:`, error);
+        hadError = true;
+      }
+    }
+  }
   return { foundAnyTests, hadError };
 }
 
@@ -225,6 +269,11 @@ async function main(options: TestOptions) {
       );
       hadError ||= newHadError;
       foundAnyTests ||= newFoundAnyTests;
+      if (!options.update) {
+        const malformedResult = await runMalformedFileTest(runner, options);
+        hadError ||= malformedResult.hadError;
+        foundAnyTests ||= malformedResult.foundAnyTests;
+      }
     } else if (runner instanceof WriteTestRunner) {
       const { hadError: newHadError, foundAnyTests: newFoundAnyTests } = await runWriterTest(
         runner,
