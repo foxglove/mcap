@@ -1069,8 +1069,8 @@ void McapWriter::writeChunkRecords(IWritable& output) {
 
   const auto compressionStr = internal::CompressionString(compression);
 
-  // currentChunkStart_ is still MaxTime if this chunk does not contain any messages.
-  const Timestamp messageStartTime = currentChunkStart_ == MaxTime ? 0 : currentChunkStart_;
+  // The start time is still after the end time if this chunk does not contain any messages.
+  const Timestamp messageStartTime = currentChunkStart_ > currentChunkEnd_ ? 0 : currentChunkStart_;
 
   // Write the chunk
   const uint64_t chunkStartOffset = output.size();

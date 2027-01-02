@@ -469,24 +469,50 @@ TEST_CASE("Messages can be written after a chunk was lost", "[writer]") {
       requireOk(records.status());
     }
     REQUIRE(chunkCount == 1);
-    return;
   }
 
-  WriteMsg(writer, channel.id, 1, 1, 1, data);
+  SECTION("more messages") {
+    WriteMsg(writer, channel.id, 1, 1, 1, data);
+    writer.close();
+
+    // The schema and channel were first written in the lost chunk.
+    mcap::McapReader reader;
+    requireOk(reader.open(output.buffer));
+    size_t messageCount = 0;
+    for (const auto& view : reader.readMessages([](const mcap::Status& status) {
+           FAIL(status.message);
+         })) {
+      REQUIRE(view.message.sequence == 1);
+      REQUIRE(view.schema->name == "schema");
+      ++messageCount;
+    }
+    REQUIRE(messageCount == 1);
+  }
+}
+
+TEST_CASE("Chunks with the largest log time keep their start time", "[writer]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  writer.open(buffer, mcap::McapWriterOptions(""));
+  mcap::Channel channel("topic", "encoding", 0);
+  writer.addChannel(channel);
+  WriteMsg(writer, channel.id, 0, mcap::MaxTime, mcap::MaxTime, {});
   writer.close();
 
-  // The schema and channel were first written in the lost chunk.
-  mcap::McapReader reader;
-  requireOk(reader.open(output.buffer));
-  size_t messageCount = 0;
-  for (const auto& view : reader.readMessages([](const mcap::Status& status) {
-         FAIL(status.message);
-       })) {
-    REQUIRE(view.message.sequence == 1);
-    REQUIRE(view.schema->name == "schema");
-    ++messageCount;
+  size_t recordCount = 0;
+  mcap::TypedRecordReader records(buffer, sizeof(mcap::Magic));
+  records.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
+    REQUIRE(chunk.messageStartTime == mcap::MaxTime);
+    ++recordCount;
+  };
+  records.onChunkIndex = [&](const mcap::ChunkIndex& chunkIndex, mcap::ByteOffset) {
+    REQUIRE(chunkIndex.messageStartTime == mcap::MaxTime);
+    ++recordCount;
+  };
+  while (records.next()) {
+    requireOk(records.status());
   }
-  REQUIRE(messageCount == 1);
+  REQUIRE(recordCount == 2);
 }
 
 TEST_CASE("internal::Parse*()", "[reader]") {
