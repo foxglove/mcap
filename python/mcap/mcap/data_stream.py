@@ -69,6 +69,9 @@ class ReadDataStream:
         else:
             raise RuntimeError("requested checksum where calculate_crc == false")
 
+    def reset_checksum(self):
+        self._crc = 0
+
     def read1(self) -> int:
         return _U8.unpack(self.read(1))[0]
 
@@ -115,7 +118,8 @@ class RecordBuilder:
         return buf
 
     def write(self, data: Union[bytes, bytearray, memoryview]):
-        self.buffer += data
+        # Not +=, which numpy overrides with its own addition.
+        self.buffer.extend(data)
 
     def write_prefixed_string(self, value: str):
         bytes = value.encode()

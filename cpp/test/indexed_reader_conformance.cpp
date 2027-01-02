@@ -24,7 +24,10 @@ json ToJson(const std::unordered_map<uint16_t, uint64_t>& map) {
   return output;
 }
 
+static bool hadProblem = false;
+
 static void onProblem(const mcap::Status& problem) {
+  hadProblem = true;
   std::cerr << "failed to read: " << problem.message << std::endl;
 }
 
@@ -48,10 +51,14 @@ int main(int argc, char** argv) {
   auto status = reader.open(input);
   if (!status.ok()) {
     std::cerr << "Could not read input file " << inputFile << ": " << status.message << std::endl;
+    return 1;
   }
   status = reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan);
   if (!status.ok()) {
     std::cerr << "Could not read summary: " << status.message << std::endl;
+    if (status.code != mcap::StatusCode::MissingStatistics) {
+      return 1;
+    }
   }
   mcap::ReadMessageOptions options;
   options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
@@ -91,6 +98,9 @@ int main(int argc, char** argv) {
                    {"sequence", std::to_string(msgView.message.sequence)},
                  })},
     }));
+  }
+  if (hadProblem) {
+    return 1;
   }
   auto statsRecord = reader.statistics();
   if (statsRecord != std::nullopt) {

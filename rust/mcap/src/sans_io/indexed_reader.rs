@@ -424,16 +424,25 @@ impl IndexedReader {
     // determine whether the chunk referred to by `chunk_index` should be loaded before the message
     // referred to by `message_index` is yielded.
     fn yield_chunk_first(&self, chunk_index: &ChunkIndex, message_index: &MessageIndex) -> bool {
+        // Whether the chunk is earlier in the file than the message, which breaks log time ties.
+        let chunk_is_earlier = || {
+            let chunk_slot = &self.chunk_slots[message_index.chunk_slot_idx];
+            let data_offset = chunk_index
+                .compressed_data_offset()
+                .expect("chunk data start offset checked in new()");
+            data_offset < chunk_slot.data_start
+        };
+        let log_time = message_index.log_time;
         match self.order {
-            ReadOrder::File => {
-                let chunk_slot = &self.chunk_slots[message_index.chunk_slot_idx];
-                let data_offset = chunk_index
-                    .compressed_data_offset()
-                    .expect("chunk data start offset checked in new()");
-                data_offset < chunk_slot.data_start
+            ReadOrder::File => chunk_is_earlier(),
+            ReadOrder::LogTime => {
+                let start = chunk_index.message_start_time;
+                start < log_time || (start == log_time && chunk_is_earlier())
             }
-            ReadOrder::LogTime => chunk_index.message_start_time < message_index.log_time,
-            ReadOrder::ReverseLogTime => chunk_index.message_end_time > message_index.log_time,
+            ReadOrder::ReverseLogTime => {
+                let end = chunk_index.message_end_time;
+                end > log_time || (end == log_time && !chunk_is_earlier())
+            }
         }
     }
 }
@@ -1016,6 +1025,18 @@ mod tests {
             &[(3, 6), (3, 7)],
             &[(4, 8), (4, 9)],
         ]);
+    }
+
+    #[test]
+    fn test_equal_log_times_across_chunks() {
+        // The first chunk in the file starts at a log time that the second chunk also contains,
+        // so it must be loaded before the second chunk's message at that time is yielded.
+        test_read_order(&[&[(0, 10), (0, 20)], &[(1, 1), (1, 10), (1, 30)]]);
+    }
+    #[test]
+    fn test_equal_log_times_across_chunks_reversed() {
+        // As above for reverse order: the second chunk ends at a log time inside the first.
+        test_read_order(&[&[(0, 1), (0, 10), (0, 20)], &[(1, 2), (1, 10)]]);
     }
 
     #[test]

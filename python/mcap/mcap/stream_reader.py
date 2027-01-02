@@ -48,6 +48,9 @@ MAGIC_SIZE = 8
 # Opcode and record length. Every record starts with this prefix.
 _RECORD_PREFIX = struct.Struct("<BQ")
 _RECORD_PREFIX_SIZE = _RECORD_PREFIX.size
+# The part of the footer that summary_crc covers: opcode, record length, summary start,
+# summary offset start.
+_FOOTER_PREFIX = struct.Struct("<BQQQ")  # cspell:disable-line
 # Plain ints: Enum.__eq__ is too slow for a per-record comparison.
 _OPCODE_CHANNEL = int(Opcode.CHANNEL)
 _OPCODE_MESSAGE = int(Opcode.MESSAGE)
@@ -65,6 +68,12 @@ class CRCValidationError(ValueError):
             f"crc validation failed in {type(self.record).__name__}, "
             f"expected: {self.expected}, calculated: {self.actual}"
         )
+
+
+def _check_crc(expected: int, actual: int, record: McapRecord):
+    # Zero means that the writer did not calculate a CRC.
+    if expected != 0 and expected != actual:
+        raise CRCValidationError(expected=expected, actual=actual, record=record)
 
 
 class _BorrowedBufferedReader(BufferedReader):
@@ -160,13 +169,7 @@ def _get_chunk_data(chunk: Chunk, validate_crc: bool = False) -> bytes:
         )
 
     if validate_crc and chunk.uncompressed_crc != 0:
-        calculated_crc = zlib.crc32(data)
-        if calculated_crc != chunk.uncompressed_crc:
-            raise CRCValidationError(
-                expected=chunk.uncompressed_crc,
-                actual=calculated_crc,
-                record=chunk,
-            )
+        _check_crc(chunk.uncompressed_crc, zlib.crc32(data), chunk)
     return data
 
 
@@ -192,7 +195,9 @@ class StreamReader:
     :param skip_magic: if ``True``, will not expect MCAP magic at start or end of stream.
     :param emit_chunks: if ``True``, will return Chunk records directly and do not parse out the
         records inside.
-    :param validate_crcs: if ``True``, will validate chunk and data section CRC values.
+    :param validate_crcs: if ``True``, will validate chunk, attachment, data section and summary
+        section CRC values. With ``skip_magic``, the data section CRC is not validated, and the
+        summary section CRC is validated only if the DataEnd record before it was read.
     :param record_size_limit: An upper bound to the size of MCAP records that this reader will
         attempt to load in bytes, defaulting to 4 GiB. If this reader encounters a record with a
         greater length, it will throw an :py:class:`~mcap.exceptions.RecordLengthLimitExceeded`
@@ -225,7 +230,8 @@ class StreamReader:
         self._skip_magic: bool = skip_magic
         self._emit_chunks: bool = emit_chunks
         self._validate_crcs: bool = validate_crcs
-        self._calculated_data_section_crc = None
+        # True when the stream's checksum covers the summary section from its start.
+        self._in_summary: bool = False
         self._record_size_limit = record_size_limit
 
     @property
@@ -239,8 +245,7 @@ class StreamReader:
         checksum_before_read: int = 0
 
         while self._footer is None:
-            # Can't validate the data_end crc if we skip magic.
-            if self._validate_crcs and not self._skip_magic:
+            if self._validate_crcs:
                 checksum_before_read = self._stream.checksum()
             opcode, length = _RECORD_PREFIX.unpack(
                 self._stream.read(_RECORD_PREFIX_SIZE)
@@ -249,23 +254,13 @@ class StreamReader:
                 raise RecordLengthLimitExceeded(opcode, length, self._record_size_limit)
             count = self._stream.count
             record = self._read_record(opcode, length)
-            if (
-                self._validate_crcs
-                and not self._skip_magic
-                and isinstance(record, DataEnd)
-                and record.data_section_crc != 0
-                and record.data_section_crc != checksum_before_read
-            ):
-                raise CRCValidationError(
-                    expected=record.data_section_crc,
-                    actual=checksum_before_read,
-                    record=record,
-                )
             padding = length - (self._stream.count - count)
             if padding > 0:
                 self._stream.read(padding)
             elif padding < 0:
                 raise McapError("record exceeds its declared length")
+            if self._validate_crcs:
+                self._check_section_crc(record, length, checksum_before_read)
             if isinstance(record, Chunk) and not self._emit_chunks:
                 chunk_records = breakup_chunk(record, validate_crc=self._validate_crcs)
                 for chunk_record in chunk_records:
@@ -275,6 +270,26 @@ class StreamReader:
             if isinstance(record, Footer):
                 self._footer = record
                 read_magic(self._stream)
+
+    def _check_section_crc(
+        self, record: Optional[McapRecord], length: int, checksum_before_read: int
+    ):
+        if isinstance(record, DataEnd):
+            # Can't validate the data_end crc if we skip magic.
+            if not self._skip_magic:
+                _check_crc(record.data_section_crc, checksum_before_read, record)
+            self._stream.reset_checksum()
+            self._in_summary = True
+        elif isinstance(record, Footer):
+            fields = _FOOTER_PREFIX.pack(
+                Opcode.FOOTER, length, record.summary_start, record.summary_offset_start
+            )
+            if self._in_summary:
+                actual = zlib.crc32(fields, checksum_before_read)
+                _check_crc(record.summary_crc, actual, record)
+            elif record.summary_start == 0:
+                # There is no summary section, so the CRC covers only the footer.
+                _check_crc(record.summary_crc, zlib.crc32(fields), record)
 
     def _read_record(self, opcode: int, length: int) -> Optional[McapRecord]:
         # Messages first: in an unchunked file they are almost every record.
@@ -289,7 +304,13 @@ class StreamReader:
                 channel_id, log_time, body[MESSAGE_FIELDS_SIZE:], publish_time, sequence
             )
         if opcode == Opcode.ATTACHMENT:
-            return Attachment.read(self._stream)
+            if not self._validate_crcs:
+                return Attachment.read(self._stream)
+            # A second stream, whose checksum covers only this record.
+            stream = ReadDataStream(self._stream, calculate_crc=True)  # type: ignore
+            attachment = Attachment._read_without_crc(stream)
+            _check_crc(self._stream.read4(), stream.checksum(), attachment)
+            return attachment
         if opcode == Opcode.ATTACHMENT_INDEX:
             return AttachmentIndex.read(self._stream)
         if opcode == Opcode.CHANNEL:

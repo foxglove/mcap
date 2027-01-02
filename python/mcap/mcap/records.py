@@ -36,7 +36,7 @@ class Attachment(McapRecord):
         builder.write8(self.create_time)
         builder.write_prefixed_string(self.name)
         builder.write_prefixed_string(self.media_type)
-        builder.write8(len(self.data))
+        builder.write8(memoryview(self.data).nbytes)  # cspell:disable-line
         builder.write(self.data)
         builder.write4(0)  # crc
         builder.finish_record()
@@ -46,13 +46,19 @@ class Attachment(McapRecord):
 
     @staticmethod
     def read(stream: ReadDataStream):
+        attachment = Attachment._read_without_crc(stream)
+        stream.read4()  # skip crc
+        return attachment
+
+    @staticmethod
+    def _read_without_crc(stream: ReadDataStream):
+        """Reads every field up to the CRC, which covers exactly these bytes."""
         log_time = stream.read8()
         create_time = stream.read8()
         name = stream.read_prefixed_string()
         media_type = stream.read_prefixed_string()
         data_length = stream.read8()
         data = stream.read(data_length)
-        stream.read4()  # skip crc
         return Attachment(
             create_time=create_time,
             log_time=log_time,
@@ -440,7 +446,7 @@ class Schema(McapRecord):
         stream.write2(self.id)
         stream.write_prefixed_string(self.name)
         stream.write_prefixed_string(self.encoding)
-        stream.write4(len(self.data))
+        stream.write4(memoryview(self.data).nbytes)  # cspell:disable-line
         stream.write(self.data)
         stream.finish_record()
 

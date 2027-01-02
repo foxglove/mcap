@@ -1,7 +1,9 @@
 import struct
 from io import BytesIO
+from typing import Any
 
 import pytest
+from mcap_ros1._vendor.genpy import dynamic as vendored_dynamic
 from mcap_ros1.decoder import DecoderFactory, McapROS1DecodeError
 
 from mcap.reader import make_reader
@@ -141,3 +143,13 @@ def test_ros_decoder_rejects_invalid_constant_names(data: str):
     )
     with pytest.raises(McapROS1DecodeError, match="invalid ROS 1 constant name"):
         list(reader.iter_decoded_messages())
+
+
+def test_vendored_genpy_does_not_mask_import_errors(monkeypatch: pytest.MonkeyPatch):
+    def fail_open(*args: Any, **kwargs: Any):
+        raise PermissionError("unexpected open()")
+
+    monkeypatch.setattr(vendored_dynamic, "open", fail_open, raising=False)
+    # A field and a constant with the same name make the generated class invalid.
+    with pytest.raises(ValueError, match="'value' in __slots__"):
+        vendored_dynamic.generate_dynamic("test_msgs/Bad", "int32 value=1\nint32 value")
