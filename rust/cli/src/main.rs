@@ -76,6 +76,7 @@ mod tests {
             args.command,
             Command::Cat(CatCommand {
                 files: vec!["a.mcap".into(), "b.mcap".into()],
+                exact_topics: Vec::new(),
                 topics: String::new(),
                 time_range: TimeRangeArgs::default(),
                 format: CatFormat::Text,
@@ -91,6 +92,7 @@ mod tests {
             args.command,
             Command::Cat(CatCommand {
                 files: Vec::new(),
+                exact_topics: Vec::new(),
                 topics: String::new(),
                 time_range: TimeRangeArgs::default(),
                 format: CatFormat::Text,
@@ -118,6 +120,7 @@ mod tests {
             args.command,
             Command::Cat(CatCommand {
                 files: vec!["demo.mcap".into()],
+                exact_topics: Vec::new(),
                 topics: "/tf,/odom".to_string(),
                 time_range: TimeRangeArgs {
                     start: Some("10".to_string()),
@@ -139,6 +142,7 @@ mod tests {
             args.command,
             Command::Cat(CatCommand {
                 files: vec!["demo.mcap".into()],
+                exact_topics: Vec::new(),
                 topics: String::new(),
                 time_range: TimeRangeArgs::default(),
                 format: CatFormat::Text,
@@ -193,6 +197,7 @@ mod tests {
             args.command,
             Command::Cat(CatCommand {
                 files: vec!["demo.mcap".into()],
+                exact_topics: Vec::new(),
                 topics: "/tf".to_string(),
                 time_range: TimeRangeArgs::default(),
                 format: CatFormat::Csv,
@@ -202,13 +207,25 @@ mod tests {
     }
 
     #[test]
-    fn cat_topic_is_a_hidden_alias_for_topics() {
-        let args = Args::try_parse_from(["mcap", "cat", "demo.mcap", "--topic", "/tf"])
-            .expect("--topic should parse as an alias for --topics");
-        assert!(
-            matches!(args.command, Command::Cat(ref c) if c.topics == "/tf"),
-            "--topic should populate the topics field"
-        );
+    fn parses_repeatable_literal_topic_names() {
+        for command in ["cat", "filter"] {
+            let args = Args::try_parse_from([
+                "mcap",
+                command,
+                "--topic",
+                "/tf,/odom",
+                "--topic=/camera.*",
+                "--topic",
+                "",
+            ])
+            .expect("--topic should accept repeated literal names");
+            let names = match args.command {
+                Command::Cat(args) => args.exact_topics,
+                Command::Filter(args) => args.exact_topics,
+                other => panic!("unexpected command {other:?}"),
+            };
+            assert_eq!(names, ["/tf,/odom", "/camera.*", ""]);
+        }
     }
 
     #[test]
@@ -677,8 +694,12 @@ mod tests {
             "out.mcap",
             "-y",
             "camera.*",
+            "--include-topic-regex",
+            "radar.*",
             "-l",
             "camera_.*",
+            "--last-per-channel-topic-regex",
+            "radar_.*",
             "-S",
             "100",
             "-E",
@@ -703,9 +724,10 @@ mod tests {
                     chunk_size: 2048,
                     no_crc: true,
                 },
-                include_topic_regex: vec!["camera.*".to_string()],
+                exact_topics: Vec::new(),
+                include_topic_regex: vec!["camera.*".to_string(), "radar.*".to_string()],
                 exclude_topic_regex: vec![],
-                last_per_channel_topic_regex: vec!["camera_.*".to_string()],
+                last_per_channel_topic_regex: vec!["camera_.*".to_string(), "radar_.*".to_string()],
                 time_range: TimeRangeArgs {
                     start: Some("100".to_string()),
                     end: Some("200".to_string()),
