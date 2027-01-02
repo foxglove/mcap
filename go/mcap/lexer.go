@@ -590,6 +590,21 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	}
 	l.chunkRecordLen = recordLen
 	lr := io.LimitReader(&l.chunkRecord, int64(recordsLength))
+
+	// Check the size before a decoder starts to read the data.
+	if l.validateChunkCRCs {
+		err = checkUncompressedSize(compression, recordsLength, uncompressedSize)
+		if l.maxDecompressedChunkSize > 0 && uncompressedSize > uint64(l.maxDecompressedChunkSize) {
+			err = ErrChunkTooLarge
+		}
+		if err != nil {
+			// With no data to read, the next call to Next moves past the chunk.
+			l.setNoneDecoder(nil)
+			l.inChunk = true
+			return err
+		}
+	}
+
 	switch {
 	case l.decompressors[compression] != nil: // must be top
 		decoder := l.decompressors[compression]
@@ -618,12 +633,6 @@ func loadChunk(l *Lexer, recordLen uint64) error {
 	// decompression for the chunk's data, which may be beneficial to streaming
 	// readers.
 	if l.validateChunkCRCs {
-		if l.maxDecompressedChunkSize > 0 && uncompressedSize > uint64(l.maxDecompressedChunkSize) {
-			return ErrChunkTooLarge
-		}
-		if err := checkUncompressedSize(compression, recordsLength, uncompressedSize); err != nil {
-			return err
-		}
 		if uint64(len(l.uncompressedChunk)) < uncompressedSize {
 			// If doubling the size overflows, max passes the size itself, which makeSafe rejects.
 			l.uncompressedChunk, err = makeSafe(max(uncompressedSize, uncompressedSize*2))

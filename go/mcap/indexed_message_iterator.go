@@ -438,8 +438,13 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	if err != nil {
 		return fmt.Errorf("failed to parse chunk: %w", err)
 	}
-	err = checkUncompressedSize(
-		CompressionFormat(parsedChunk.Compression), uint64(len(parsedChunk.Records)), parsedChunk.UncompressedSize)
+	compression := CompressionFormat(parsedChunk.Compression)
+	switch compression {
+	case CompressionNone, CompressionZSTD, CompressionLZ4:
+	default:
+		return fmt.Errorf("unsupported compression %s", compression)
+	}
+	err = checkUncompressedSize(compression, uint64(len(parsedChunk.Records)), parsedChunk.UncompressedSize)
 	if err != nil {
 		return err
 	}
@@ -465,7 +470,7 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 	} else {
 		chunkSlot.buf = chunkSlot.buf[:bufSize]
 	}
-	switch CompressionFormat(parsedChunk.Compression) {
+	switch compression {
 	case CompressionNone:
 		copy(chunkSlot.buf, parsedChunk.Records)
 	case CompressionZSTD:
@@ -495,8 +500,6 @@ func (it *indexedMessageIterator) loadChunk(chunkIndex *ChunkIndex) (err error) 
 		if err := readExactly(it.lz4Reader, chunkSlot.buf); err != nil {
 			return fmt.Errorf("failed to decompress lz4 chunk: %w", err)
 		}
-	default:
-		return fmt.Errorf("unsupported compression %s", parsedChunk.Compression)
 	}
 	// produce message indexes for the newly decompressed chunk data.
 	var maxLogTime uint64

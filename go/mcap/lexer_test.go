@@ -85,6 +85,41 @@ func TestRejectsTooLargeChunks(t *testing.T) {
 	require.ErrorIs(t, err, ErrChunkTooLarge)
 }
 
+func TestLexerMovesPastChunkWithRejectedSize(t *testing.T) {
+	for _, compression := range []CompressionFormat{CompressionNone, CompressionZSTD, CompressionLZ4} {
+		for _, tc := range []struct {
+			name         string
+			maxChunkSize int
+			wantError    string
+		}{
+			{"impossible", 0, "1073741824"},
+			{"over the maximum", 1000, ErrChunkTooLarge.Error()},
+		} {
+			t.Run(fmt.Sprintf("%q/%s", compression, tc.name), func(t *testing.T) {
+				badChunk := chunk(t, compression, true, channelInfo(), message())
+				binary.LittleEndian.PutUint64(badChunk[1+8+8+8:], 1<<30)
+				goodChunk := chunk(t, compression, true, message())
+				lexer, err := NewLexer(bytes.NewReader(file(header(), badChunk, goodChunk, footer())), &LexerOptions{
+					MaxDecompressedChunkSize: tc.maxChunkSize,
+					ValidateChunkCRCs:        true,
+				})
+				require.NoError(t, err)
+				defer lexer.Close()
+				token, _, err := lexer.Next(nil)
+				require.NoError(t, err)
+				require.Equal(t, TokenHeader, token)
+				_, _, err = lexer.Next(nil)
+				require.ErrorContains(t, err, tc.wantError)
+				for _, expected := range []TokenType{TokenMessage, TokenFooter} {
+					token, _, err = lexer.Next(nil)
+					require.NoError(t, err)
+					require.Equal(t, expected, token)
+				}
+			})
+		}
+	}
+}
+
 func TestLargeChunksOKIfNotCheckingCRC(t *testing.T) {
 	bigChunk := chunk(t, CompressionZSTD, true, channelInfo(), message(), message())
 	binary.LittleEndian.PutUint64(bigChunk[1+8+8+8:], 1000)

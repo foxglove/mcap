@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/pierrec/lz4/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2099,6 +2100,7 @@ func TestImpossibleChunkUncompressedSize(t *testing.T) {
 		{"zstd max", CompressionZSTD, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
 		{"lz4 1 GiB", CompressionLZ4, make([]byte, 100), 1 << 30, "cannot decompress to"},
 		{"lz4 max", CompressionLZ4, make([]byte, 100), math.MaxUint64, "cannot decompress to"},
+		{"unsupported max", "foo", make([]byte, 100), math.MaxUint64, "unsupported compression"},
 		// The size is possible, but the data decompresses to far more.
 		{"zstd 64 MiB of data", CompressionZSTD, zstdEncoder.EncodeAll(make([]byte, 64<<20), nil), 100,
 			"chunk has more than the expected 100 bytes"},
@@ -2137,16 +2139,56 @@ func TestImpossibleChunkUncompressedSize(t *testing.T) {
 }
 
 func TestMostCompressibleChunks(t *testing.T) {
-	// Zeros come close to the highest ratio that each format allows.
+	buf := &bytes.Buffer{}
+	writer, err := NewWriter(buf, &WriterOptions{})
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteHeader(&Header{}))
+	start := buf.Len()
+	require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
 	data := make([]byte, 32<<20)
-	for _, compression := range []CompressionFormat{CompressionZSTD, CompressionLZ4} {
-		t.Run(string(compression), func(t *testing.T) {
+	require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: data}))
+	records := buf.Bytes()[start:]
+
+	lz4Data := &bytes.Buffer{}
+	lz4Writer := lz4.NewWriter(lz4Data)
+	_, err = lz4Writer.Write(records)
+	require.NoError(t, err)
+	require.NoError(t, lz4Writer.Close())
+
+	// The zstd encoder does not come close to the highest ratio, so write the frame by hand: a header
+	// with a window of 128 KiB, a raw block, and blocks that each repeat one zero 128 Ki times.
+	const blockSize, repeatedBlocks = 128 << 10, 256
+	raw := records[:len(records)-repeatedBlocks*blockSize]
+	zstdData := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 7 << 3}
+	zstdData = append(zstdData, byte(len(raw)<<3), byte(len(raw)>>5), byte(len(raw)>>13))
+	zstdData = append(zstdData, raw...)
+	for i := range repeatedBlocks {
+		blockHeader := blockSize<<3 | 1<<1
+		if i == repeatedBlocks-1 {
+			blockHeader |= 1 // last block
+		}
+		zstdData = append(zstdData, byte(blockHeader), byte(blockHeader>>8), byte(blockHeader>>16), 0)
+	}
+
+	for _, tc := range []struct {
+		compression CompressionFormat
+		compressed  []byte
+		minRatio    int
+	}{
+		{CompressionZSTD, zstdData, 29000},
+		{CompressionLZ4, lz4Data.Bytes(), 250},
+	} {
+		t.Run(string(tc.compression), func(t *testing.T) {
+			require.Greater(t, len(records)/len(tc.compressed), tc.minRatio)
 			buf := &bytes.Buffer{}
-			writer, err := NewWriter(buf, &WriterOptions{Chunked: true, Compression: compression})
+			writer, err := NewWriter(buf, &WriterOptions{})
 			require.NoError(t, err)
 			require.NoError(t, writer.WriteHeader(&Header{}))
-			require.NoError(t, writer.WriteChannel(&Channel{ID: 1, Topic: "/foo"}))
-			require.NoError(t, writer.WriteMessage(&Message{ChannelID: 1, Data: data}))
+			require.NoError(t, writer.WriteChunkWithIndexes(&Chunk{
+				UncompressedSize: uint64(len(records)),
+				Compression:      string(tc.compression),
+				Records:          tc.compressed,
+			}, nil))
 			require.NoError(t, writer.Close())
 
 			reader, err := NewReader(bytes.NewReader(buf.Bytes()))
@@ -2157,6 +2199,15 @@ func TestMostCompressibleChunks(t *testing.T) {
 			_, _, message, err := it.NextInto(nil)
 			require.NoError(t, err)
 			require.True(t, bytes.Equal(data, message.Data))
+
+			lexer, err := NewLexer(bytes.NewReader(buf.Bytes()), &LexerOptions{ValidateChunkCRCs: true})
+			require.NoError(t, err)
+			defer lexer.Close()
+			for _, expected := range []TokenType{TokenHeader, TokenChannel, TokenMessage} {
+				token, _, err := lexer.Next(nil)
+				require.NoError(t, err)
+				require.Equal(t, expected, token)
+			}
 		})
 	}
 }
