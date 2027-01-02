@@ -141,7 +141,7 @@ pub enum Command {
     /// Scans records sequentially, skipping corrupt records and damaged parts of chunks, and stopping
     /// early where the data is truncated or a record length is corrupt, then writes a valid MCAP with
     /// indexes and CRCs rebuilt. Diagnostics go to stderr; exits with status 3 if any records were
-    /// discarded or the scan stopped early.
+    /// discarded, the scan stopped early, or channel definitions had to come from the summary.
     Recover(RecoverCommand),
     /// Rewrite an MCAP file with messages reordered.
     ///

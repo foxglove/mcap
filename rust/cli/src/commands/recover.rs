@@ -759,7 +759,14 @@ fn read_summary_definitions(input: &mut dyn ByteSource) -> Result<SummaryDefinit
                     }
                     _ => {}
                 },
-                op::FOOTER => return Ok(definitions),
+                op::FOOTER => {
+                    // A damaged opcode can make another record look like a footer without a CRC.
+                    if !matches!(mcap::parse_record(opcode, data)?, Record::Footer(found) if found == footer)
+                    {
+                        bail!("the summary has an unexpected footer");
+                    }
+                    return Ok(definitions);
+                }
                 _ => {}
             },
         }
@@ -1851,12 +1858,20 @@ mod tests {
                 .windows(5)
                 .position(|w| w == b"/test")
                 .unwrap();
+        let mut statistics = start;
+        while input[statistics] != op::STATISTICS {
+            let length = input[statistics + 1..statistics + OPCODE_LEN_SIZE].try_into();
+            statistics += OPCODE_LEN_SIZE + u64::from_le_bytes(length.unwrap()) as usize;
+        }
         for (offset, bytes) in [
             // A changed topic still parses, so only the summary CRC shows the damage.
             (topic + 1, b"b".as_slice()),
             // The reader starts one data end record before the summary offset. Here that is the
             // summary's first record, and the CRC isn't checked without a data end record.
             (footer + 9, (start as u64 + 13).to_le_bytes().as_slice()),
+            // A statistics record that now parses as a footer with a CRC of 0 ends the section
+            // before the CRC check.
+            (statistics, [op::FOOTER].as_slice()),
         ] {
             let mut input = input.clone();
             input[offset..offset + bytes.len()].copy_from_slice(bytes);
