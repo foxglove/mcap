@@ -200,15 +200,23 @@ export class McapWriter {
     }
 
     writer.#schemas = new Map(reader.schemasById);
-    writer.#writtenSchemaIds = new Set(reader.schemasById.keys());
     for (const schema of reader.schemasById.values()) {
       writer.#nextSchemaId = Math.max(writer.#nextSchemaId, schema.id + 1);
     }
 
     writer.#channels = new Map(reader.channelsById);
-    writer.#writtenChannelIds = new Set(reader.channelsById.keys());
     for (const channel of reader.channelsById.values()) {
       writer.#nextChannelId = Math.max(writer.#nextChannelId, channel.id + 1);
+
+      if (channel.schemaId !== 0 && !reader.schemasById.has(channel.schemaId)) {
+        // The summary does not repeat this channel's schema, so addMessage() could not write it
+        writer.#writtenChannelIds.add(channel.id);
+      } else if ((reader.statistics?.channelMessageCounts.get(channel.id) ?? 0n) > 0n) {
+        writer.#writtenChannelIds.add(channel.id);
+        writer.#writtenSchemaIds.add(channel.schemaId);
+      }
+      // Otherwise the channel may only be in the summary, because it has no messages. So
+      // addMessage() writes it on first use, even if the data section already has a copy.
     }
 
     return writer;
