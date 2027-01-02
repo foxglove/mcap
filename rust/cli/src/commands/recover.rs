@@ -53,8 +53,8 @@ struct RecordRecoveryStats {
 
 /// Statistics describing what `recover` salvaged and what it had to discard.
 ///
-/// Discarded counts, `channels_from_summary` and `truncated` cover real input data loss. Rebuilt indexes/CRCs and missing
-/// records are not counted as loss.
+/// Discarded counts, `used_summary` and `truncated` cover real input data loss. Rebuilt indexes/CRCs
+/// and missing records are not counted as loss.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RecoverStats {
     headers: RecordRecoveryStats,
@@ -65,9 +65,10 @@ struct RecoverStats {
     attachments: RecordRecoveryStats,
     metadata: RecordRecoveryStats,
     other_records: RecordRecoveryStats,
-    /// Channels whose definition, or schema, was missing from the data section and came from the
-    /// summary instead. This counts as loss: whatever held the original may have held messages too.
-    channels_from_summary: u64,
+    /// A channel with messages had no usable definition before them in the data section, so its
+    /// definition or schema came from the summary. This counts as loss: whatever held the original
+    /// may have held messages too.
+    used_summary: bool,
     /// Recovery stopped before a clean end (truncated mid-record, or corrupt top-level framing
     /// halted the scan), so trailing data was lost.
     truncated: bool,
@@ -78,7 +79,7 @@ impl RecoverStats {
     /// stopped before a clean end so a partial trailing message was dropped).
     fn is_lossy(&self) -> bool {
         self.truncated
-            || self.channels_from_summary > 0
+            || self.used_summary
             || self.headers.discarded > 0
             || self.schemas.discarded > 0
             || self.channels.discarded > 0
@@ -225,9 +226,9 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
     if let (Some(input), Some(output)) = (args.file.as_deref(), args.output.as_deref()) {
         source::ensure_distinct_local_input_output(input, output)?;
     }
-    // Recovery scans forward, and uses the summary only if it can seek, so stdin is read as it arrives rather than spooled; a path or
-    // URL opens as a random-access source. A remote needs the opt-in whether it is ranged or
-    // downloaded, checked before any request goes out.
+    // Recovery scans forward, and uses the summary only if it can seek, so stdin is read as it
+    // arrives rather than spooled; a path or URL opens as a random-access source. A remote needs
+    // the opt-in whether it is ranged or downloaded, checked before any request goes out.
     let mut input: Box<dyn ByteSource> = match args.file.as_deref() {
         Some(path) => byte_source::open_byte_source_for_scan(path, source_options)?,
         None => Box::new(byte_source::SequentialSource::stdin()?),
@@ -277,11 +278,8 @@ pub fn run(ctx: &CommandContext, args: RecoverCommand) -> Result<CommandOutcome>
         if !discarded.is_empty() {
             parts.push(format!("discarded {}", discarded.join(" and ")));
         }
-        if stats.channels_from_summary > 0 {
-            parts.push(format!(
-                "restored {} from the summary",
-                count(stats.channels_from_summary, "channel")
-            ));
+        if stats.used_summary {
+            parts.push("used channel definitions from the summary".to_string());
         }
         if stats.truncated {
             parts.push("stopped early (input truncated), so trailing data may be lost".to_string());
@@ -785,7 +783,6 @@ fn restore_channel_from_summary<W: Write + Seek>(
         });
         state.summary = Some(definitions);
     }
-    let known_before = state.known_channels.len();
     if state.pending_channels.awaited_schema(channel_id).is_none() {
         let summary = state.summary.as_mut().expect("summary was just set");
         if let Some(channel) = summary.channels.remove(&channel_id) {
@@ -800,10 +797,9 @@ fn restore_channel_from_summary<W: Write + Seek>(
             recover_record(writer, state, schema)?;
         }
     }
-    let restored = state.known_channels.len() - known_before;
-    if restored > 0 {
+    if state.known_channels.contains(&channel_id) {
         warn!("no usable definition of channel id {channel_id} before its messages; using the summary");
-        state.stats.channels_from_summary += restored as u64;
+        state.stats.used_summary = true;
     }
     Ok(())
 }
@@ -1838,7 +1834,7 @@ mod tests {
         let (output, stats) = recover_to_vec(&input, "preserve");
         assert_eq!(output_sequences(&output), (10..30).collect::<Vec<_>>());
         assert_eq!(stats.messages.discarded, 0);
-        assert_eq!(stats.channels_from_summary, 1);
+        assert!(stats.used_summary);
         let before = mcap::Summary::read(&input).unwrap().unwrap();
         let after = mcap::Summary::read(&output).unwrap().unwrap();
         assert_eq!(after.channels, before.channels);
@@ -1855,18 +1851,19 @@ mod tests {
                 .windows(5)
                 .position(|w| w == b"/test")
                 .unwrap();
-        for (offset, value) in [
+        for (offset, bytes) in [
             // A changed topic still parses, so only the summary CRC shows the damage.
-            (topic + 1, b'b'),
-            // A summary offset that isn't right after the data end record.
-            (footer + 9, input[footer + 9] ^ 1),
+            (topic + 1, b"b".as_slice()),
+            // The reader starts one data end record before the summary offset. Here that is the
+            // summary's first record, and the CRC isn't checked without a data end record.
+            (footer + 9, (start as u64 + 13).to_le_bytes().as_slice()),
         ] {
             let mut input = input.clone();
-            input[offset] = value;
+            input[offset..offset + bytes.len()].copy_from_slice(bytes);
             let (output, stats) = recover_to_vec(&input, "preserve");
             assert!(output_sequences(&output).is_empty());
             assert_eq!(stats.messages.discarded, 20);
-            assert_eq!(stats.channels_from_summary, 0);
+            assert!(!stats.used_summary);
         }
     }
 
@@ -1925,7 +1922,7 @@ mod tests {
 
             let (output, stats) = recover_to_vec(&input, "preserve");
             assert_eq!(output_sequences(&output), [1, 2]);
-            assert_eq!(stats.channels_from_summary, if with_schema { 1 } else { 2 });
+            assert!(stats.used_summary);
             assert_eq!(stats.schemas.discarded, 0);
             assert_eq!(stats.channels.discarded, 0);
             assert!(stats.is_lossy());
