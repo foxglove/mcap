@@ -392,8 +392,8 @@ public:
   ReadOrder readOrder = ReadOrder::FileOrder;
   /**
    * @brief Number of threads that decompress chunks ahead of the message being read, for reads in
-   * (reverse) log time order. 0 decompresses each chunk on the calling thread when it is needed.
-   * Reads in file order do not use threads.
+   * LogTimeOrder and ReverseLogTimeOrder. 0 decompresses each chunk on the calling thread when it
+   * is needed. Reads in FileOrder do not use threads.
    *
    * Messages and problems are the same for any number of threads, and all callbacks stay on the
    * calling thread. The threads also read the chunks if the data source supports it, see
