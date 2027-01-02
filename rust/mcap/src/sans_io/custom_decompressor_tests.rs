@@ -1469,25 +1469,31 @@ fn chunk_reader_checks_an_uncompressed_chunk_crc() {
 fn indexed_reader_resets_the_decompressor_after_a_failed_chunk() {
     // The first chunk declares one byte more than its frame holds, so decoding it fails partway.
     // The decoder must still be reset, or the next chunk is fed to an already finished frame.
-    let mcap = xor_mcap(&sample_chunks());
+    let mut mcap = xor_mcap(&sample_chunks());
     let mut summary = Summary::read(&mcap)
         .expect("summary")
         .expect("file should contain a summary");
-    summary.chunk_indexes[0].uncompressed_size += 1;
+    let index = &mut summary.chunk_indexes[0];
+    index.uncompressed_size += 1;
+    // The size in the chunk header follows the opcode, record length, and start and end times.
+    let size_start = index.chunk_start_offset as usize + 1 + 8 + 8 + 8;
+    mcap[size_start..][..8].copy_from_slice(&index.uncompressed_size.to_le_bytes());
     let mut reader = IndexedReader::new(&summary).expect("reader");
     reader
         .add_decompressor(TestDecoder::xor("xor"))
         .expect("register");
     let data = |index: &ChunkIndex| {
-        let start = index.compressed_data_offset().expect("offset");
-        (
-            start,
-            &mcap[start as usize..][..index.compressed_size as usize],
-        )
+        let start = index.chunk_start_offset;
+        let length = index.chunk_length as usize;
+        (start, &mcap[start as usize..][..length])
     };
 
     let (offset, chunk) = data(&summary.chunk_indexes[0]);
-    assert!(reader.insert_chunk_record_data(offset, chunk).is_err());
+    let result = reader.insert_chunk_record_data(offset, chunk);
+    assert!(
+        matches!(result, Err(McapError::DecompressionError(_))),
+        "{result:?}"
+    );
     let (offset, chunk) = data(&summary.chunk_indexes[1]);
     reader
         .insert_chunk_record_data(offset, chunk)

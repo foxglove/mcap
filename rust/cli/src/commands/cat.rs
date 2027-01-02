@@ -384,7 +384,7 @@ fn cat_remote_indexed(
     }
 
     // When channels/schemas are defined only inside chunks, fetch every chunk once up front to
-    // collect their definitions, caching the compressed data so the indexed read below doesn't
+    // collect their definitions, caching the chunks so the indexed read below doesn't
     // re-fetch. Lazy per-chunk collection would miss a definition in a chunk skipped by a topic or
     // time filter. The remote-scan gate above already required opt-in to reach here.
     let mut chunk_data_cache: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -399,16 +399,7 @@ fn cat_remote_indexed(
             })?;
             let chunk = remote.read_range(chunk_index.chunk_start_offset, chunk_len)?;
             definitions.collect_from_record_bytes(&chunk)?;
-            let data_offset = chunk_index.compressed_data_offset()?;
-            let compressed_start = usize::try_from(data_offset - chunk_index.chunk_start_offset)
-                .with_context(|| {
-                    format!("chunk data offset out of range for this platform: {data_offset}")
-                })?;
-            let compressed = chunk
-                .get(compressed_start..)
-                .ok_or_else(|| anyhow::anyhow!("chunk data out of bounds at offset {data_offset}"))?
-                .to_vec();
-            chunk_data_cache.insert(data_offset, compressed);
+            chunk_data_cache.insert(chunk_index.chunk_start_offset, chunk);
         }
         if matches!(opts.mode, OutputMode::Csv) {
             out.csv
@@ -438,12 +429,12 @@ fn cat_remote_indexed(
         match event? {
             mcap::sans_io::IndexedReadEvent::ReadChunkRequest { offset, length } => {
                 if let Some(cached) = chunk_data_cache.get(&offset) {
-                    let compressed = cached.get(..length).ok_or_else(|| {
+                    let chunk = cached.get(..length).ok_or_else(|| {
                         anyhow::anyhow!(
                             "chunk read out of bounds at offset {offset} length {length}"
                         )
                     })?;
-                    reader.insert_chunk_record_data(offset, compressed)?;
+                    reader.insert_chunk_record_data(offset, chunk)?;
                 } else {
                     let chunk = remote.read_range(offset, length)?;
                     reader.insert_chunk_record_data(offset, &chunk)?;
@@ -2102,10 +2093,12 @@ mod tests {
             let served = served_ranges.lock().expect("ranges lock").clone();
             (lines, served)
         };
-        // The definition pass reads a chunk record from its start; the indexed read starts at
-        // the compressed data instead, so a range starting at the chunk start identifies the pass.
-        let fetched_demo_chunk_for_definitions =
-            |served: &[(usize, usize)]| served.iter().any(|(start, _)| *start == demo_chunk_start);
+        let demo_chunk_reads = |served: &[(usize, usize)]| {
+            served
+                .iter()
+                .filter(|(start, _)| *start == demo_chunk_start)
+                .count()
+        };
 
         // A filter that misses the omitted channel reads only the planned chunk.
         let (lines, served) = run(&["/plain"]);
@@ -2114,17 +2107,17 @@ mod tests {
             lines[0].starts_with("0.000000010 /plain [no schema]"),
             "{lines:?}"
         );
-        assert!(!fetched_demo_chunk_for_definitions(&served), "{served:?}");
+        assert_eq!(demo_chunk_reads(&served), 0, "{served:?}");
 
-        // A filter that selects it runs the pass and resolves the schema (positive control for
-        // the range assertion above).
+        // A filter that selects it runs the definition pass and resolves the schema. The indexed
+        // read then uses the chunk that the pass fetched instead of fetching it again.
         let (lines, served) = run(&["/demo"]);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].starts_with("0.000000020 /demo [Example]"),
             "{lines:?}"
         );
-        assert!(fetched_demo_chunk_for_definitions(&served), "{served:?}");
+        assert_eq!(demo_chunk_reads(&served), 1, "{served:?}");
     }
 
     #[test]
