@@ -759,6 +759,46 @@ TEST_CASE("A scan for channels checks chunk CRCs when asked to", "[reader]") {
   REQUIRE(read(false) == std::make_pair(Topics{"Topic"}, Problems{}));
 }
 
+TEST_CASE("Repeated reads that check chunk CRCs give the same result", "[reader]") {
+  Buffer buffer;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions opts("test");
+  opts.compression = mcap::Compression::None;
+  opts.noRepeatedSchemas = true;
+  writer.open(buffer, opts);
+  mcap::Schema schema("schema", "encoding", "data");
+  writer.addSchema(schema);
+  mcap::Channel channel("topic", "encoding", schema.id);
+  writer.addChannel(channel);
+  // The scan for the schema finds it in the first chunk, and then stops at the second.
+  WriteMsg(writer, channel.id, 0, 1, 1, std::vector<std::byte>(10));
+  writer.closeLastChunk();
+  const size_t secondChunk = buffer.buffer.size();
+  WriteMsg(writer, channel.id, 1, 2, 2, std::vector<std::byte>(10));
+  writer.close();
+  // The CRC follows the opcode, length, two times and uncompressed size.
+  buffer.buffer[secondChunk + 1 + 8 + 8 + 8 + 8] ^= std::byte(1);
+
+  mcap::McapReader reader;
+  requireOk(reader.open(buffer));
+  mcap::ReadMessageOptions options;
+  options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  options.validateChunkCRCs = true;
+  for (int i = 0; i < 2; i++) {
+    std::vector<mcap::StatusCode> problems;
+    const auto onProblem = [&](const mcap::Status& status) {
+      problems.push_back(status.code);
+    };
+    int messages = 0;
+    for (const auto& view : reader.readMessages(onProblem, options)) {
+      (void)view;
+      messages++;
+    }
+    REQUIRE(messages == 0);
+    REQUIRE(problems == std::vector{mcap::StatusCode::InvalidCRC});
+  }
+}
+
 TEST_CASE("Problems from a scan do not outlive it", "[reader]") {
   Buffer buffer;
   mcap::McapWriter writer;

@@ -475,9 +475,11 @@ Status McapReader::readSummary_(ReadSummaryMethod method, const ProblemCallback&
 
   if (!parsed) {
     auto status = readSummaryFromScan_(reader, validateChunkCRCs);
-    // After a CRC mismatch, fail instead, so that later reads scan again rather than use what this
-    // scan found.
-    if (incomplete && status.code != StatusCode::InvalidCRC) {
+    if (status.code == StatusCode::InvalidCRC) {
+      // Drop what the scan found, so that later reads scan again.
+      channels_.clear();
+      schemas_.clear();
+    } else if (incomplete) {
       // Keep the channels and schemas that the scan found, but use the indexes in the Summary
       // section. They include message indexes, and cover the whole file if the scan stopped early.
       if (!status.ok()) {
