@@ -960,8 +960,8 @@ impl LinearReader {
 pub enum LinearReadEvent<'a> {
     /// The reader needs more data to provide the next record. Call [`LinearReader::insert`] then
     /// [`LinearReader::notify_read`] to load more data. The value provided here is a hint for how
-    /// much data to insert. A long record takes several requests, because its length
-    /// may be corrupt.
+    /// much data to insert. A long record or a large decompressor hint takes several requests,
+    /// because the length may be corrupt.
     ReadRequest(usize),
     /// A new record from the MCAP file. Use [`crate::parse_record`] to parse the record.
     Record { data: &'a [u8], opcode: u8 },
@@ -994,7 +994,7 @@ fn get_decompressor(
         .ok_or_else(|| McapError::UnsupportedCompression(name.into()))
 }
 
-/// The most bytes of a record to request at once.
+/// The most bytes to request at once. Record lengths and decompressor hints may be corrupt.
 const MAX_READ_REQUEST: usize = 32 * 1024 * 1024;
 
 /// Compressed bytes to request when a decompressor's `next_read_size()` is 0.
@@ -1035,7 +1035,7 @@ fn decompress_inner(
             .min(remaining)
             .min(max_buffered);
         if need > have {
-            return Ok(Some(need - have));
+            return Ok(Some((need - have).min(MAX_READ_REQUEST)));
         }
         let missing = n.saturating_sub(dest_buf.len());
         if missing == 0 {
@@ -1082,7 +1082,8 @@ fn decompress_inner(
                     .max(have.saturating_mul(2))
                     .min(remaining)
                     .min(max_buffered);
-                return Ok(Some(want - have));
+                // Asking for what is already buffered keeps the doubling past the cap.
+                return Ok(Some((want - have).min(have.max(MAX_READ_REQUEST))));
             }
             return Err(no_progress_error());
         }
@@ -1657,6 +1658,79 @@ mod tests {
             assert_eq!(yielded, 0);
             assert_matches!(err, McapError::UnexpectedEof);
         }
+    }
+
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    #[test]
+    fn a_huge_decompressor_hint_is_read_in_steps() {
+        // Both formats allow skippable frames: a magic number, a length, then bytes to ignore.
+        // The decoders ask for all of them at once.
+        let input = [0x184D2A50u32.to_le_bytes(), u32::MAX.to_le_bytes()].concat();
+        let compressions = [
+            #[cfg(feature = "zstd")]
+            "zstd",
+            #[cfg(feature = "lz4")]
+            "lz4",
+        ];
+        for compression in compressions {
+            let mut reader = LinearReader::for_chunk(ChunkHeader {
+                message_start_time: 0,
+                message_end_time: 0,
+                uncompressed_size: 100,
+                uncompressed_crc: 0,
+                compression: compression.into(),
+                compressed_size: u64::MAX,
+            })
+            .unwrap();
+            let (yielded, err) = read_to_error(&mut reader, &input);
+            assert_eq!(yielded, 0, "{compression}");
+            assert_matches!(err, McapError::UnexpectedEof, "{compression}");
+        }
+    }
+
+    #[test]
+    fn a_huge_hint_after_a_stall_is_read_in_steps() {
+        use crate::sans_io::decompressor::DecompressResult;
+
+        /// Makes no progress, and asks for everything once it has been called.
+        struct Stalls(usize);
+        impl Decompressor for Stalls {
+            fn next_read_size(&self) -> usize {
+                self.0
+            }
+            fn decompress(&mut self, _: &[u8], _: &mut [u8]) -> McapResult<DecompressResult> {
+                self.0 = usize::MAX;
+                Ok(DecompressResult {
+                    consumed: 0,
+                    wrote: 0,
+                })
+            }
+            fn reset(&mut self) -> McapResult<()> {
+                Ok(())
+            }
+            fn name(&self) -> &'static str {
+                "stalls"
+            }
+        }
+        let request = |buffered: usize| {
+            let mut src = RwBuf::default();
+            src.tail_with_size(buffered);
+            src.mark_written(buffered);
+            let mut decompressor: Box<dyn Decompressor> = Box::new(Stalls(0));
+            decompress_inner(
+                &mut decompressor,
+                1,
+                &mut src,
+                &mut RwBuf::default(),
+                &mut u64::MAX.clone(),
+                &mut 1,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(request(1), Some(MAX_READ_REQUEST));
+        // Past the cap, a stall still doubles the input.
+        assert_eq!(request(MAX_READ_REQUEST + 1), Some(MAX_READ_REQUEST + 1));
     }
 
     #[cfg(any(feature = "zstd", feature = "lz4"))]

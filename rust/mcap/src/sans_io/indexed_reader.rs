@@ -76,7 +76,7 @@ struct ChunkSlot {
 ///                 file.seek(std::io::SeekFrom::Start(offset))?;
 ///                 buffer.resize(length, 0);
 ///                 file.read_exact(&mut buffer)?;
-///                 reader.insert_chunk_record_data(offset, &buffer);
+///                 reader.insert_chunk_record_data(offset, &buffer)?;
 ///             },
 ///             IndexedReadEvent::Message{ header, data } => {
 ///                 let channel = summary.channels.get(&header.channel_id).unwrap();
@@ -394,6 +394,7 @@ impl IndexedReader {
             self.message_indexes.clear();
         }
         // load new indexes into `self.message_indexes`
+        let indexes_before = self.message_indexes.len();
         let message_count = index_messages(
             slot_idx,
             &self.chunk_slots,
@@ -402,7 +403,10 @@ impl IndexedReader {
             &mut self.message_indexes,
             self.cur_message_index,
             self.record_length_limit,
-        )?;
+        )
+        // Drop the messages found before the error. Their slot counts as free, so the next chunk
+        // would overwrite it.
+        .inspect_err(|_| self.message_indexes.truncate(indexes_before))?;
         self.chunk_slots[slot_idx].message_count = message_count;
         // If there is more dead space at the front of `self.message_indexes` than the
         // set of new message indexes, compact the message index array now.
@@ -892,6 +896,37 @@ mod tests {
             }
         }
         assert!(saw_request, "expected a chunk read request");
+    }
+
+    #[test]
+    fn a_chunk_that_fails_to_insert_leaves_no_messages_behind() {
+        // The chunks overlap, so the second is inserted while the first has an unread message.
+        let mcap = make_mcap(None, &[&[(1, 10), (1, 30)], &[(1, 20), (1, 40)]]);
+        let summary = crate::Summary::read(&mcap).unwrap().unwrap();
+        let mut reader = IndexedReader::new(&summary).unwrap();
+        let mut failed = BTreeSet::new();
+        let mut log_times = Vec::new();
+        while let Some(event) = reader.next_event() {
+            match event.unwrap() {
+                IndexedReadEvent::ReadChunkRequest { offset, length } => {
+                    let chunk = &mcap[offset as usize..][..length];
+                    if failed.insert(offset) {
+                        // The last message claims to run past the chunk. The one before it is good.
+                        let mut bad_chunk = chunk.to_vec();
+                        let last_message = length - (9 + 22 + 3); // prefix, header, data
+                        bad_chunk[last_message + 1] += 1;
+                        let err = reader.insert_chunk_record_data(offset, &bad_chunk);
+                        assert!(matches!(err, Err(McapError::UnexpectedEoc)), "{err:?}");
+                    } else {
+                        // The reader asks again for a chunk that failed.
+                        reader.insert_chunk_record_data(offset, chunk).unwrap();
+                    }
+                }
+                IndexedReadEvent::Message { header, .. } => log_times.push(header.log_time),
+            }
+        }
+        assert_eq!(failed.len(), 2);
+        assert_eq!(log_times, [10, 20, 30, 40]);
     }
 
     fn read_mcap(options: IndexedReaderOptions, mcap: &[u8]) -> Vec<(u16, u64)> {
