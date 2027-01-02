@@ -77,6 +77,18 @@ def test_make_reader_from_pipe_claiming_to_be_seekable():
         assert log_times == [0, 1, 2, 3, 4]
 
 
+def test_make_reader_leaves_fileno_of_other_streams_alone():
+    """test that in-memory streams are not asked for a file descriptor, because that makes
+    a SpooledTemporaryFile move to disk."""
+
+    class InMemoryStream(BytesIO):
+        def fileno(self) -> int:
+            raise AssertionError("fileno() called")
+
+    reader = make_reader(InMemoryStream(_topic_filter_mcap()))
+    assert isinstance(reader, SeekingReader)
+
+
 READER_SUBCLASSES = [SeekingReader, NonSeekingReader]
 # We use this union rather than the base class McapReader so that the type-checker does not
 # complain about instantiating the class with arguments that the base class constructor does not

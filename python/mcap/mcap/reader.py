@@ -313,10 +313,16 @@ class McapReader(ABC):
 def _is_pipe(stream: IO[bytes]) -> bool:
     """Checks for a pipe, which Python on Windows reports as seekable before version 3.16.
     See https://github.com/python/cpython/issues/86768."""
+    # Pipes open as a FileIO, usually inside a buffer. Leave other streams alone, because
+    # fileno() can have side effects: it makes a SpooledTemporaryFile move to disk.
+    buffered = isinstance(stream, (io.BufferedReader, io.BufferedRandom))
+    raw = stream.raw if buffered else stream
+    if not isinstance(raw, io.FileIO):
+        return False
     try:
-        return stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
-    except (AttributeError, OSError):
-        return False  # not backed by a file descriptor, like BytesIO
+        return stat.S_ISFIFO(os.fstat(raw.fileno()).st_mode)
+    except OSError:
+        return False  # fstat() fails for open files on some shared filesystems
 
 
 def make_reader(
