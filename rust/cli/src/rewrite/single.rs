@@ -141,6 +141,7 @@ fn filter_indexed<W: Write + Seek>(
             let mut reader = mcap::sans_io::IndexedReader::new_with_options(
                 summary,
                 mcap::sans_io::IndexedReaderOptions::new()
+                    .with_validate_chunk_crcs(true)
                     .with_order(mcap::sans_io::indexed_reader::ReadOrder::ReverseLogTime)
                     .ending_before(opts.start)
                     .include_topics(target_topics.iter().cloned()),
@@ -212,7 +213,10 @@ fn filter_indexed<W: Write + Seek>(
     if !(has_topic_filters && included_topics.is_empty()) {
         // The time window and topic filters apply regardless of ordering; the read order is chosen
         // per `opts.order` below.
-        let mut indexed_opts = mcap::sans_io::IndexedReaderOptions::new().starting_at(opts.start);
+        // Reject a damaged chunk instead of copying it out with a fresh, valid CRC.
+        let mut indexed_opts = mcap::sans_io::IndexedReaderOptions::new()
+            .with_validate_chunk_crcs(true)
+            .starting_at(opts.start);
         if opts.end != u64::MAX {
             indexed_opts = indexed_opts.ending_before(opts.end);
         }
@@ -613,16 +617,16 @@ mod tests {
         output.into_inner()
     }
 
-    /// A chunked, uncompressed, summaryless input: it takes the linear path, and a byte inside a
-    /// chunk can be flipped without breaking decompression.
-    fn write_uncompressed_chunked_summaryless_input() -> Vec<u8> {
+    /// A chunked, uncompressed input, so that a byte inside a chunk can be flipped without breaking
+    /// decompression. Without a summary it takes the linear path.
+    fn write_uncompressed_chunked_input(summaryless: bool) -> Vec<u8> {
         let mut output = Cursor::new(Vec::new());
         {
             let mut writer = mcap::WriteOptions::new()
                 .use_chunks(true)
                 .compression(None)
-                .emit_summary_records(false)
-                .emit_summary_offsets(false)
+                .emit_summary_records(!summaryless)
+                .emit_summary_offsets(!summaryless)
                 .create(&mut output)
                 .expect("writer");
             let channel = writer
@@ -646,20 +650,12 @@ mod tests {
         output.into_inner()
     }
 
-    #[test]
-    fn linear_filtering_rejects_a_corrupt_chunk() {
+    fn assert_corrupt_chunk_is_rejected(summaryless: bool, opts: &ResolvedOptions) {
         // A rewrite must fail on a chunk whose CRC does not match, rather than decode it and
         // write it back out with a fresh, valid CRC.
-        let mut input = write_uncompressed_chunked_summaryless_input();
+        let mut input = write_uncompressed_chunked_input(summaryless);
         common::corrupt_first_chunk_message(&mut input);
-        let mut source = MemorySource::new(input);
-        let err = filter_to_writer(
-            &mut source,
-            &mut Cursor::new(Vec::new()),
-            &include_all_options(),
-            false,
-        )
-        .expect_err("a corrupt chunk must fail the rewrite");
+        let err = filter_bytes(&input, opts).expect_err("a corrupt chunk must fail the rewrite");
         assert!(
             err.chain().any(|cause| matches!(
                 cause.downcast_ref::<mcap::McapError>(),
@@ -667,6 +663,39 @@ mod tests {
             )),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn linear_filtering_rejects_a_corrupt_chunk() {
+        assert_corrupt_chunk_is_rejected(true, &include_all_options());
+    }
+
+    #[test]
+    fn indexed_filtering_rejects_a_corrupt_chunk() {
+        assert_corrupt_chunk_is_rejected(false, &include_all_options());
+    }
+
+    #[test]
+    fn indexed_filtering_rejects_a_chunk_that_does_not_match_its_index() {
+        let mut input = write_uncompressed_chunked_input(false);
+        let summary = mcap::Summary::read(&input)
+            .expect("summary")
+            .expect("has a summary");
+        // The uncompressed size follows the opcode, record length, start time and end time.
+        input[summary.chunk_indexes[0].chunk_start_offset as usize + 1 + 8 + 8 + 8] ^= 1;
+        let err = filter_bytes(&input, &include_all_options()).expect_err("the sizes differ");
+        assert!(format!("{err:#}").contains("mcap recover"), "{err:?}");
+    }
+
+    #[test]
+    fn last_per_channel_rejects_a_corrupt_chunk() {
+        // Every message is before the start, so only the read of the earlier messages loads the
+        // chunk.
+        let opts = ResolvedOptions {
+            last_per_channel_topics: vec![Regex::new("camera_a").expect("regex")],
+            ..time_windowed_options(100, u64::MAX)
+        };
+        assert_corrupt_chunk_is_rejected(false, &opts);
     }
 
     #[derive(Default)]
